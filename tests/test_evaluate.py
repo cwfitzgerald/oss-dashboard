@@ -1,0 +1,1120 @@
+from __future__ import annotations
+
+from datetime import datetime
+
+from conftest import at, ev, issue, kind_change, pr
+
+from oss_dashboard.config import Config
+from oss_dashboard.evaluate import Projection, evaluate
+from oss_dashboard.events import (
+    AttentionReason,
+    Event,
+    EventKind,
+    ItemIdentity,
+    ItemState,
+    Priority,
+    RepoKind,
+)
+
+
+def project(
+    identity: ItemIdentity,
+    events: list[Event],
+    config: Config,
+    now: datetime | None = None,
+) -> Projection:
+    return evaluate(identity, events, config, now or at(days=30))
+
+
+# --- reasons -----------------------------------------------------------------
+
+
+def test_review_request_makes_an_item_active(config: Config) -> None:
+    item = pr(1)
+    result = project(
+        item,
+        [
+            ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice", title="Fix it"),
+            ev(item, EventKind.REVIEW_REQUESTED, at(hours=1), actor="alice"),
+        ],
+        config,
+    )
+    assert result.state is ItemState.ACTIVE
+    assert result.reasons == (AttentionReason.REVIEW_REQUESTED,)
+    assert result.waiting_since == at(hours=1)
+    assert result.title == "Fix it"
+
+
+def test_my_action_answers_every_reason_at_once(config: Config) -> None:
+    item = pr(2)
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(item, EventKind.REVIEW_REQUESTED, at(hours=1), actor="alice"),
+        ev(item, EventKind.MENTIONED, at(hours=2), actor="bob"),
+        ev(item, EventKind.ASSIGNED, at(hours=3), actor="alice"),
+    ]
+    assert len(project(item, events, config).reasons) == 3
+
+    events.append(ev(item, EventKind.COMMENT, at(hours=4), by_me=True, actor="me"))
+    answered = project(item, events, config)
+    assert answered.reasons == ()
+    # Answering settles the pills and the clock, and leaves the item where it is.
+    assert answered.state is ItemState.ACTIVE
+    # Answering is not a dismissal: nothing wrote a watermark.
+    assert answered.dismissal_watermark is None
+    assert answered.waiting_since is None
+
+
+def test_a_reason_rearms_after_i_act(config: Config) -> None:
+    item = pr(3)
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(item, EventKind.REVIEW_REQUESTED, at(hours=1), actor="alice"),
+        ev(item, EventKind.REVIEW, at(hours=2), by_me=True, actor="me"),
+        ev(item, EventKind.REVIEW_REQUESTED, at(hours=3), actor="alice"),
+    ]
+    result = project(item, events, config)
+    assert result.reasons == (AttentionReason.REVIEW_REQUESTED,)
+    assert result.waiting_since == at(hours=3)
+
+
+def test_multiple_unanswered_triggers_accumulate(config: Config) -> None:
+    item = pr(4)
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(item, EventKind.REVIEW_REQUESTED, at(hours=1), actor="alice"),
+        ev(item, EventKind.MENTIONED, at(hours=5), actor="bob"),
+        ev(item, EventKind.COMMENT, at(hours=6), actor="carol"),
+    ]
+    result = project(item, events, config)
+    # No thread reply: I never participated in this thread.
+    assert result.reasons == (
+        AttentionReason.REVIEW_REQUESTED,
+        AttentionReason.MENTIONED,
+    )
+    # The clock runs from the oldest still-unanswered trigger.
+    assert result.waiting_since == at(hours=1)
+
+
+def test_thread_reply_needs_my_participation(config: Config) -> None:
+    item = pr(5)
+    base = [ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice")]
+    stranger = base + [ev(item, EventKind.COMMENT, at(hours=1), actor="bob")]
+    assert project(item, stranger, config).reasons == ()
+
+    joined = base + [
+        ev(item, EventKind.COMMENT, at(hours=1), by_me=True, actor="me"),
+        ev(item, EventKind.COMMENT, at(hours=2), actor="bob"),
+    ]
+    assert project(item, joined, config).reasons == (AttentionReason.THREAD_REPLY,)
+
+
+def test_authoring_counts_as_participation(config: Config) -> None:
+    item = pr(6)
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), by_me=True, actor="me"),
+        ev(item, EventKind.COMMENT, at(hours=1), actor="bob"),
+    ]
+    assert project(item, events, config).reasons == (AttentionReason.THREAD_REPLY,)
+
+
+def test_assignment_rearms_when_the_author_pushes(config: Config) -> None:
+    item = pr(7)
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(item, EventKind.ASSIGNED, at(hours=1), actor="alice"),
+        ev(item, EventKind.REVIEW, at(hours=2), by_me=True, actor="me"),
+    ]
+    assert project(item, events, config).reasons == ()
+
+    events.append(ev(item, EventKind.PUSHED, at(hours=3), actor="alice"))
+    result = project(item, events, config)
+    assert result.reasons == (AttentionReason.ASSIGNED,)
+    assert result.waiting_since == at(hours=3)
+
+
+# --- membership --------------------------------------------------------------
+
+
+def test_answering_leaves_an_active_item_on_the_list(config: Config) -> None:
+    item = pr(8)
+    base = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(item, EventKind.REVIEW_REQUESTED, at(hours=1), actor="alice"),
+    ]
+    for answer in (EventKind.REVIEW, EventKind.COMMENT, EventKind.PUSHED):
+        result = project(item, base + [ev(item, answer, at(hours=2), by_me=True)], config)
+        assert result.state is ItemState.ACTIVE, answer
+        assert result.reasons == (), answer
+        assert result.waiting_since is None, answer
+        assert result.waiting_for(at(days=30)) is None, answer
+
+
+def test_only_my_dismissal_or_the_item_ending_takes_it_off_the_list(
+    config: Config,
+) -> None:
+    item = pr(9)
+    base = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(item, EventKind.MENTIONED, at(hours=1), actor="bob"),
+    ]
+    for kind in (EventKind.MARKED_DONE, EventKind.CLOSED, EventKind.MERGED):
+        result = project(item, base + [ev(item, kind, at(hours=2))], config)
+        assert result.state is ItemState.DONE, kind
+        assert result.dismissal_watermark == at(hours=2), kind
+
+    asleep = project(
+        item,
+        base + [ev(item, EventKind.SNOOZED, at(hours=2), wake_at=at(days=90).isoformat())],
+        config,
+    )
+    assert asleep.state is ItemState.DONE
+
+
+def test_one_withdrawn_review_request_leaves_the_others_standing(
+    config: Config,
+) -> None:
+    """Two reviewers asked; one withdrew. The other is still waiting."""
+    item = pr(14)
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(
+            item,
+            EventKind.REVIEW_REQUESTED,
+            at(hours=1),
+            actor="alice",
+            reviewer="cwfitzgerald",
+        ),
+        ev(
+            item,
+            EventKind.REVIEW_REQUESTED,
+            at(hours=2),
+            actor="alice",
+            reviewer="team:gfx-rs/wgpu-core",
+        ),
+    ]
+
+    team_withdrew = project(
+        item,
+        events
+        + [
+            ev(
+                item,
+                EventKind.REVIEW_REQUEST_REMOVED,
+                at(hours=3),
+                actor="alice",
+                reviewer="team:gfx-rs/wgpu-core",
+            )
+        ],
+        config,
+    )
+    assert team_withdrew.reasons == (AttentionReason.REVIEW_REQUESTED,)
+    assert team_withdrew.waiting_since == at(hours=1)
+
+    i_was_dropped = project(
+        item,
+        events
+        + [
+            ev(
+                item,
+                EventKind.REVIEW_REQUEST_REMOVED,
+                at(hours=3),
+                actor="alice",
+                reviewer="cwfitzgerald",
+            )
+        ],
+        config,
+    )
+    assert i_was_dropped.reasons == (AttentionReason.REVIEW_REQUESTED,)
+    assert i_was_dropped.waiting_since == at(hours=2)
+
+    # A removal that names nobody predates the field and retires the lot.
+    unnamed = project(
+        item,
+        events + [ev(item, EventKind.REVIEW_REQUEST_REMOVED, at(hours=3), actor="alice")],
+        config,
+    )
+    assert unnamed.reasons == ()
+
+
+def test_a_withdrawn_request_retires_the_pill_not_the_item(config: Config) -> None:
+    item = pr(12)
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(item, EventKind.REVIEW_REQUESTED, at(hours=1), actor="alice"),
+        ev(item, EventKind.REVIEW_REQUEST_REMOVED, at(hours=2), actor="alice"),
+    ]
+    result = project(item, events, config)
+    assert result.state is ItemState.ACTIVE
+    assert result.reasons == ()
+    assert result.waiting_since is None
+
+
+def test_a_trigger_on_an_answered_item_re_arms_the_pill_and_the_clock(
+    config: Config,
+) -> None:
+    item = pr(13)
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(item, EventKind.REVIEW_REQUESTED, at(hours=1), actor="alice"),
+        ev(item, EventKind.REVIEW, at(hours=2), by_me=True, actor="me"),
+        ev(item, EventKind.PRIORITY_CHANGED, at(hours=3), priority="high"),
+        ev(item, EventKind.MENTIONED, at(hours=4), actor="bob"),
+    ]
+    result = project(item, events, config)
+    assert result.state is ItemState.ACTIVE
+    assert result.reasons == (AttentionReason.MENTIONED,)
+    assert result.waiting_since == at(hours=4)
+    # It never left the list, so nothing reset the priority.
+    assert result.priority is Priority.HIGH
+
+
+# --- watermark ---------------------------------------------------------------
+
+
+def test_marking_done_stops_the_item_reappearing(config: Config) -> None:
+    item = pr(10)
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(item, EventKind.REVIEW_REQUESTED, at(hours=1), actor="alice"),
+        ev(item, EventKind.MENTIONED, at(hours=2), actor="bob"),
+        ev(item, EventKind.MARKED_DONE, at(hours=3)),
+    ]
+    done = project(item, events, config)
+    assert done.state is ItemState.DONE
+    assert done.dismissal_watermark == at(hours=3)
+    assert done.reasons == ()
+
+    # The very same events, re-observed by a later refresh, change nothing.
+    assert project(item, list(events), config).reasons == ()
+
+    events.append(ev(item, EventKind.MENTIONED, at(hours=4), actor="bob"))
+    assert project(item, events, config).state is ItemState.ACTIVE
+
+
+def test_events_at_the_watermark_do_not_count(config: Config) -> None:
+    item = pr(11)
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(item, EventKind.MARKED_DONE, at(hours=3)),
+        ev(item, EventKind.MENTIONED, at(hours=3), actor="bob"),
+    ]
+    assert project(item, events, config).reasons == ()
+
+
+# --- exclusive sweep ---------------------------------------------------------
+
+
+def test_exclusive_sweep_needs_nobody_to_involve_me(config: Config) -> None:
+    item = issue(1)  # connorf/solo is exclusive
+    events = [ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice")]
+    result = project(item, events, config)
+    assert result.reasons == (AttentionReason.EXCLUSIVE_SWEEP,)
+    assert result.waiting_since == at(hours=0)
+
+
+def test_exclusive_sweep_is_not_answered_by_my_activity(config: Config) -> None:
+    item = issue(2)
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(item, EventKind.MENTIONED, at(hours=1), actor="alice"),
+        ev(item, EventKind.COMMENT, at(hours=2), by_me=True, actor="me"),
+    ]
+    result = project(item, events, config)
+    assert result.reasons == (AttentionReason.EXCLUSIVE_SWEEP,)
+    assert result.state is ItemState.ACTIVE
+    # My comment answered the mention but not the sweep, and the clock still
+    # runs from the item's creation.
+    assert result.waiting_since == at(hours=0)
+
+
+def test_exclusive_sweep_is_answered_by_closing(config: Config) -> None:
+    item = issue(3)
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(item, EventKind.CLOSED, at(hours=5), by_me=True, actor="me"),
+    ]
+    result = project(item, events, config)
+    assert result.reasons == ()
+    assert result.state is ItemState.DONE
+    assert result.dismissal_watermark == at(hours=5)
+
+
+def test_exclusive_sweep_is_answered_by_marking_done(config: Config) -> None:
+    item = issue(4)
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(item, EventKind.MARKED_DONE, at(hours=5)),
+    ]
+    assert project(item, events, config).reasons == ()
+
+
+def test_exclusive_sweep_does_not_apply_to_my_own_items(config: Config) -> None:
+    item = issue(5)
+    events = [ev(item, EventKind.ITEM_CREATED, at(hours=0), by_me=True, actor="me")]
+    result = project(item, events, config)
+    assert result.reasons == ()
+    assert result.state is ItemState.DONE
+
+
+def test_exclusive_sweep_does_not_apply_to_shared_repos(config: Config) -> None:
+    item = pr(20)  # gfx-rs/wgpu is shared
+    events = [ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice")]
+    assert project(item, events, config).reasons == ()
+
+
+# --- waiting clock -----------------------------------------------------------
+
+
+def test_in_tool_actions_never_touch_the_waiting_clock(config: Config) -> None:
+    item = pr(30)
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(item, EventKind.REVIEW_REQUESTED, at(hours=1), actor="alice"),
+        ev(item, EventKind.SNOOZED, at(hours=2), wake_at=at(hours=3).isoformat()),
+        ev(item, EventKind.PRIORITY_CHANGED, at(hours=4), priority="high"),
+    ]
+    result = project(item, events, config, now=at(hours=10))
+    assert result.state is ItemState.ACTIVE
+    assert result.waiting_since == at(hours=1)
+
+
+def test_later_activity_does_not_reset_the_clock(config: Config) -> None:
+    item = pr(31)
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(item, EventKind.REVIEW_REQUESTED, at(hours=1), actor="alice"),
+        ev(item, EventKind.MENTIONED, at(hours=9), actor="bob"),
+    ]
+    assert project(item, events, config).waiting_since == at(hours=1)
+
+
+# --- snooze ------------------------------------------------------------------
+
+
+def test_snooze_suppresses_then_restores_reasons_and_priority(config: Config) -> None:
+    item = pr(40)
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(item, EventKind.REVIEW_REQUESTED, at(hours=1), actor="alice"),
+        ev(item, EventKind.PRIORITY_CHANGED, at(hours=2), priority="high"),
+        ev(
+            item,
+            EventKind.SNOOZED,
+            at(hours=3),
+            wake_at=at(hours=20).isoformat(),
+            priority="high",
+        ),
+    ]
+    asleep = project(item, events, config, now=at(hours=10))
+    assert asleep.state is ItemState.DONE
+    assert asleep.snooze is not None
+    assert asleep.snooze.wake_at == at(hours=20)
+    # Snoozing does not advance the watermark.
+    assert asleep.dismissal_watermark is None
+
+    awake = project(item, events, config, now=at(hours=21))
+    assert awake.state is ItemState.ACTIVE
+    assert awake.snooze is None
+    assert awake.reasons == (AttentionReason.REVIEW_REQUESTED,)
+    assert awake.priority is Priority.HIGH  # not reset to Triage
+    assert awake.waiting_since == at(hours=1)
+
+
+def test_snooze_returns_reasons_even_when_nothing_happened(config: Config) -> None:
+    item = pr(41)
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(item, EventKind.MENTIONED, at(hours=1), actor="bob"),
+        ev(item, EventKind.SNOOZED, at(hours=2), wake_at=at(days=7).isoformat()),
+    ]
+    awake = project(item, events, config, now=at(days=8))
+    assert awake.reasons == (AttentionReason.MENTIONED,)
+
+
+def test_a_snooze_wakes_quietly_when_i_acted_while_it_slept(config: Config) -> None:
+    item = pr(43)
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(item, EventKind.REVIEW_REQUESTED, at(hours=1), actor="alice"),
+        ev(item, EventKind.SNOOZED, at(hours=2), wake_at=at(hours=20).isoformat()),
+        ev(item, EventKind.REVIEW, at(hours=10), by_me=True, actor="me"),
+    ]
+    awake = project(item, events, config, now=at(hours=21))
+    assert awake.state is ItemState.DONE
+    assert awake.reasons == ()
+    assert awake.snooze is None
+
+
+def test_reactivating_a_snoozed_item_wakes_it_now(config: Config) -> None:
+    item = pr(44)
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(item, EventKind.REVIEW_REQUESTED, at(hours=1), actor="alice"),
+        ev(item, EventKind.SNOOZED, at(hours=2), wake_at=at(days=7).isoformat()),
+        ev(item, EventKind.MADE_ACTIVE, at(hours=3)),
+    ]
+    awake = project(item, events, config, now=at(hours=4))
+    assert awake.state is ItemState.ACTIVE
+    assert awake.snooze is None
+
+    # And it stays awake once the cancelled wake time goes by.
+    assert project(item, events, config, now=at(days=8)).state is ItemState.ACTIVE
+
+
+def test_a_re_snooze_replaces_the_wake_it_supersedes(config: Config) -> None:
+    item = pr(45)
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(item, EventKind.MENTIONED, at(hours=1), actor="bob"),
+        ev(item, EventKind.SNOOZED, at(hours=2), wake_at=at(days=10).isoformat()),
+        ev(item, EventKind.SNOOZED, at(hours=3), wake_at=at(days=20).isoformat()),
+    ]
+    between = project(item, events, config, now=at(days=15))
+    assert between.state is ItemState.DONE
+    assert between.snooze is not None
+    assert between.snooze.wake_at == at(days=20)
+
+    assert project(item, events, config, now=at(days=21)).state is ItemState.ACTIVE
+
+
+def test_a_snooze_after_a_dismissal_keeps_its_own_wake(config: Config) -> None:
+    item = pr(46)
+    events = [
+        ev(item, EventKind.ITEM_ADDED, at(hours=1), reference="gfx-rs/wgpu#46"),
+        ev(item, EventKind.SNOOZED, at(hours=2), wake_at=at(hours=5).isoformat()),
+        ev(item, EventKind.MARKED_DONE, at(hours=3)),
+        ev(item, EventKind.SNOOZED, at(hours=4), wake_at=at(days=20).isoformat()),
+    ]
+    asleep = project(item, events, config, now=at(hours=10))
+    assert asleep.state is ItemState.DONE
+    assert asleep.snooze is not None
+    assert asleep.snooze.wake_at == at(days=20)
+
+
+def test_recorded_snooze_wake_matches_the_virtual_one(config: Config) -> None:
+    item = pr(42)
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(item, EventKind.MENTIONED, at(hours=1), actor="bob"),
+        ev(item, EventKind.SNOOZED, at(hours=2), wake_at=at(hours=5).isoformat()),
+    ]
+    virtual = project(item, events, config, now=at(hours=6))
+    events.append(ev(item, EventKind.SNOOZE_WOKE, at(hours=5)))
+    recorded = project(item, events, config, now=at(hours=6))
+    assert virtual.state == recorded.state
+    assert virtual.reasons == recorded.reasons
+    assert virtual.priority == recorded.priority
+
+
+# --- priority ----------------------------------------------------------------
+
+
+def test_priority_sticks_while_active(config: Config) -> None:
+    item = pr(50)
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(item, EventKind.REVIEW_REQUESTED, at(hours=1), actor="alice"),
+        ev(item, EventKind.PRIORITY_CHANGED, at(hours=2), priority="low"),
+        ev(item, EventKind.MENTIONED, at(hours=3), actor="bob"),
+    ]
+    assert project(item, events, config).priority is Priority.LOW
+
+
+def test_priority_resets_to_triage_on_a_plain_reactivation(config: Config) -> None:
+    item = pr(51)
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(item, EventKind.REVIEW_REQUESTED, at(hours=1), actor="alice"),
+        ev(item, EventKind.PRIORITY_CHANGED, at(hours=2), priority="high"),
+        ev(item, EventKind.MARKED_DONE, at(hours=3)),
+        ev(item, EventKind.MENTIONED, at(hours=4), actor="bob"),
+    ]
+    result = project(item, events, config)
+    assert result.state is ItemState.ACTIVE
+    assert result.priority is Priority.TRIAGE
+
+
+def test_reactivating_a_snoozed_item_resets_to_triage(config: Config) -> None:
+    """A snoozed item is done, so putting it back on the list by hand is a
+    done -> active transition like any other."""
+    item = pr(53)
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(item, EventKind.REVIEW_REQUESTED, at(hours=1), actor="alice"),
+        ev(item, EventKind.PRIORITY_CHANGED, at(hours=2), priority="high"),
+        ev(
+            item,
+            EventKind.SNOOZED,
+            at(hours=3),
+            wake_at=at(days=7).isoformat(),
+            priority="high",
+        ),
+        ev(item, EventKind.MADE_ACTIVE, at(hours=4)),
+    ]
+    result = project(item, events, config, now=at(hours=5))
+    assert result.state is ItemState.ACTIVE
+    assert result.priority is Priority.TRIAGE
+
+
+def test_a_snooze_wake_keeps_the_priority_it_slept_with(config: Config) -> None:
+    """The one transition that does not reset."""
+    item = pr(54)
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(item, EventKind.REVIEW_REQUESTED, at(hours=1), actor="alice"),
+        ev(item, EventKind.PRIORITY_CHANGED, at(hours=2), priority="medium"),
+        ev(
+            item,
+            EventKind.SNOOZED,
+            at(hours=3),
+            wake_at=at(hours=8).isoformat(),
+            priority="medium",
+        ),
+    ]
+    result = project(item, events, config, now=at(hours=9))
+    assert result.state is ItemState.ACTIVE
+    assert result.priority is Priority.MEDIUM
+
+
+def test_made_active_resets_to_triage(config: Config) -> None:
+    item = pr(52)
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(item, EventKind.MENTIONED, at(hours=1), actor="bob"),
+        ev(item, EventKind.PRIORITY_CHANGED, at(hours=2), priority="medium"),
+        ev(item, EventKind.MARKED_DONE, at(hours=3)),
+        ev(item, EventKind.MADE_ACTIVE, at(hours=4)),
+    ]
+    result = project(item, events, config)
+    assert result.state is ItemState.ACTIVE
+    assert result.reasons == (AttentionReason.MANUALLY_ADDED,)
+    assert result.priority is Priority.TRIAGE
+
+
+# --- merged / closed ---------------------------------------------------------
+
+
+def test_merge_marks_done_at_the_merge_time_and_is_revivable(config: Config) -> None:
+    item = pr(60)
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(item, EventKind.REVIEW_REQUESTED, at(hours=1), actor="alice"),
+        ev(item, EventKind.MERGED, at(hours=6), actor="alice"),
+    ]
+    merged = project(item, events, config)
+    assert merged.state is ItemState.DONE
+    assert merged.dismissal_watermark == at(hours=6)
+    assert merged.is_open is False
+    assert merged.archive_sort_at == at(hours=6)
+
+    events.append(ev(item, EventKind.MENTIONED, at(hours=7), actor="bob"))
+    revived = project(item, events, config)
+    assert revived.state is ItemState.ACTIVE
+    assert revived.reasons == (AttentionReason.MENTIONED,)
+
+
+def test_a_merge_is_distinguished_from_a_plain_close(config: Config) -> None:
+    merged = pr(61)
+    assert project(
+        merged,
+        [
+            ev(merged, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+            ev(merged, EventKind.MERGED, at(hours=2), actor="alice"),
+        ],
+        config,
+    ).is_merged
+
+    # GitHub reports a merge as a close too; the merge is still what it was.
+    both = pr(62)
+    assert project(
+        both,
+        [
+            ev(both, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+            ev(both, EventKind.MERGED, at(hours=2), actor="alice"),
+            ev(both, EventKind.CLOSED, at(hours=2), actor="alice"),
+        ],
+        config,
+    ).is_merged
+
+    shut = pr(63)
+    assert not project(
+        shut,
+        [
+            ev(shut, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+            ev(shut, EventKind.CLOSED, at(hours=2), actor="alice"),
+        ],
+        config,
+    ).is_merged
+
+
+def test_reopening_clears_the_merged_flag(config: Config) -> None:
+    item = pr(64)
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(item, EventKind.MERGED, at(hours=2), actor="alice"),
+        ev(item, EventKind.REOPENED, at(hours=3), actor="alice"),
+    ]
+    reopened = project(item, events, config)
+    assert reopened.is_open is True
+    assert reopened.is_merged is False
+
+    events.append(ev(item, EventKind.CLOSED, at(hours=4), actor="alice"))
+    assert project(item, events, config).is_merged is False
+
+
+def test_close_suppression_is_one_shot_not_permanent(config: Config) -> None:
+    item = issue(70)
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(item, EventKind.CLOSED, at(hours=2), actor="alice"),
+        ev(item, EventKind.REOPENED, at(hours=3), actor="alice"),
+    ]
+    result = project(item, events, config)
+    assert result.is_open is True
+    assert result.reasons == (AttentionReason.EXCLUSIVE_SWEEP,)
+    assert result.waiting_since == at(hours=3)
+
+
+# --- manual items ------------------------------------------------------------
+
+
+def test_a_manually_added_item_stays_until_marked_done(config: Config) -> None:
+    item = ItemIdentity.for_todo("fixed")
+    events = [ev(item, EventKind.ITEM_ADDED, at(hours=1), text="write the docs")]
+    added = project(item, events, config)
+    assert added.state is ItemState.ACTIVE
+    assert added.reasons == (AttentionReason.MANUALLY_ADDED,)
+    assert added.text == "write the docs"
+
+    events.append(ev(item, EventKind.MARKED_DONE, at(hours=2)))
+    assert project(item, events, config).state is ItemState.DONE
+
+
+def test_my_activity_does_not_answer_a_manual_add(config: Config) -> None:
+    item = pr(80)
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(item, EventKind.ITEM_ADDED, at(hours=1), reference="gfx-rs/wgpu#80"),
+        ev(item, EventKind.COMMENT, at(hours=2), by_me=True, actor="me"),
+    ]
+    assert project(item, events, config).reasons == (AttentionReason.MANUALLY_ADDED,)
+
+
+# --- archive sort ------------------------------------------------------------
+
+
+def test_archive_sort_prefers_the_most_recent_in_tool_action(config: Config) -> None:
+    item = pr(90)
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(item, EventKind.MENTIONED, at(hours=1), actor="bob"),
+        ev(item, EventKind.MARKED_DONE, at(hours=2)),
+        ev(item, EventKind.PRIORITY_CHANGED, at(hours=4), priority="low"),
+    ]
+    assert project(item, events, config).archive_sort_at == at(hours=4)
+
+
+def test_archive_sort_ignores_the_add_that_put_it_on_the_list(config: Config) -> None:
+    """Adding an item is not one of the actions the archive sorts by."""
+    item = pr(92)
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(item, EventKind.ITEM_ADDED, at(hours=1), reference="gfx-rs/wgpu#92"),
+        ev(item, EventKind.CLOSED, at(hours=6), actor="alice"),
+    ]
+    assert project(item, events, config).archive_sort_at == at(hours=6)
+
+
+def test_archive_sort_falls_back_to_the_event_that_made_it_done(config: Config) -> None:
+    item = pr(91)
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(item, EventKind.CLOSED, at(hours=3), actor="alice"),
+    ]
+    assert project(item, events, config).archive_sort_at == at(hours=3)
+
+
+# --- ordering ----------------------------------------------------------------
+
+
+def test_events_may_arrive_out_of_order(config: Config) -> None:
+    item = pr(95)
+    ordered = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(item, EventKind.MENTIONED, at(hours=1), actor="bob"),
+        ev(item, EventKind.MARKED_DONE, at(hours=2)),
+    ]
+    shuffled = [ordered[2], ordered[0], ordered[1]]
+    assert project(item, shuffled, config).state is ItemState.DONE
+
+
+# --- reminders ---------------------------------------------------------------
+
+
+def test_a_reminder_brings_a_done_item_back_at_triage(config: Config) -> None:
+    item = pr(400)
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(item, EventKind.REVIEW_REQUESTED, at(hours=1), actor="alice"),
+        ev(item, EventKind.PRIORITY_CHANGED, at(hours=2), priority="high"),
+        ev(item, EventKind.MARKED_DONE, at(hours=3)),
+        ev(item, EventKind.REMINDER_SET, at(hours=4), wake_at=at(days=2).isoformat()),
+    ]
+    assert project(item, events, config, at(days=1)).state is ItemState.DONE
+
+    back = project(item, events, config, at(days=3))
+    assert back.state is ItemState.ACTIVE
+    assert back.reasons == (AttentionReason.REMINDER,)
+    assert back.priority is Priority.TRIAGE
+    assert back.waiting_since == at(days=2)
+    assert back.reminder is None
+
+
+def test_a_reminder_on_an_active_item_adds_nothing(config: Config) -> None:
+    item = pr(401)
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(item, EventKind.MENTIONED, at(hours=1), actor="bob"),
+        ev(item, EventKind.PRIORITY_CHANGED, at(hours=2), priority="high"),
+        ev(item, EventKind.REMINDER_SET, at(hours=3), wake_at=at(days=2).isoformat()),
+    ]
+    after = project(item, events, config, at(days=3))
+    assert after.state is ItemState.ACTIVE
+    assert after.reasons == (AttentionReason.MENTIONED,)
+    assert after.priority is Priority.HIGH
+    assert after.waiting_since == at(hours=1)
+
+
+def test_marking_done_does_not_call_off_a_reminder(config: Config) -> None:
+    item = pr(402)
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(item, EventKind.REMINDER_SET, at(hours=1), wake_at=at(days=2).isoformat()),
+        ev(item, EventKind.MARKED_DONE, at(hours=2)),
+    ]
+    assert project(item, events, config, at(days=1)).reminder is not None
+    assert project(item, events, config, at(days=3)).reasons == (
+        AttentionReason.REMINDER,
+    )
+
+
+def test_a_later_reminder_supersedes_the_one_it_replaces(config: Config) -> None:
+    item = pr(403)
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(item, EventKind.MARKED_DONE, at(hours=1)),
+        ev(item, EventKind.REMINDER_SET, at(hours=2), wake_at=at(days=2).isoformat()),
+        ev(item, EventKind.REMINDER_SET, at(hours=3), wake_at=at(days=5).isoformat()),
+    ]
+    between = project(item, events, config, at(days=3))
+    assert between.state is ItemState.DONE
+    assert between.reminder is not None
+    assert between.reminder.wake_at == at(days=5)
+    assert project(item, events, config, at(days=6)).reasons == (
+        AttentionReason.REMINDER,
+    )
+
+
+def test_a_cancelled_reminder_never_fires(config: Config) -> None:
+    item = pr(404)
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(item, EventKind.MARKED_DONE, at(hours=1)),
+        ev(item, EventKind.REMINDER_SET, at(hours=2), wake_at=at(days=2).isoformat()),
+        ev(item, EventKind.REMINDER_CANCELLED, at(hours=3)),
+    ]
+    result = project(item, events, config, at(days=6))
+    assert result.state is ItemState.DONE
+    assert result.reminder is None
+
+
+def test_a_recorded_reminder_fire_matches_the_virtual_one(config: Config) -> None:
+    item = pr(405)
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(item, EventKind.MARKED_DONE, at(hours=1)),
+        ev(item, EventKind.REMINDER_SET, at(hours=2), wake_at=at(days=2).isoformat()),
+    ]
+    virtual = project(item, events, config, at(days=3))
+
+    events.append(ev(item, EventKind.REMINDER_FIRED, at(days=2)))
+    recorded = project(item, events, config, at(days=3))
+    assert recorded.state is virtual.state
+    assert recorded.reasons == virtual.reasons
+    assert recorded.waiting_since == virtual.waiting_since
+    assert recorded.priority is virtual.priority
+
+
+def test_a_reminder_that_also_snoozes_is_quiet_then_returns(config: Config) -> None:
+    item = pr(406)
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(item, EventKind.MARKED_DONE, at(hours=1)),
+        ev(item, EventKind.SNOOZED, at(hours=2), wake_at=at(days=2).isoformat()),
+        ev(
+            item,
+            EventKind.REMINDER_SET,
+            at(hours=2),
+            wake_at=at(days=2).isoformat(),
+            also_snooze=True,
+        ),
+    ]
+    asleep = project(item, events, config, at(days=1))
+    assert asleep.state is ItemState.DONE
+    assert asleep.snooze is not None
+    assert asleep.reminder is not None
+    assert asleep.reminder.also_snooze is True
+
+    back = project(item, events, config, at(days=3))
+    assert back.state is ItemState.ACTIVE
+    assert back.reasons == (AttentionReason.REMINDER,)
+    assert back.snooze is None
+
+
+def test_activity_does_not_answer_a_reminder(config: Config) -> None:
+    item = pr(407)
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(item, EventKind.MARKED_DONE, at(hours=1)),
+        ev(item, EventKind.REMINDER_SET, at(hours=2), wake_at=at(days=2).isoformat()),
+        ev(item, EventKind.COMMENT, at(days=3), by_me=True, actor="me"),
+    ]
+    assert project(item, events, config, at(days=4)).reasons == (
+        AttentionReason.REMINDER,
+    )
+
+
+def test_a_reminder_fires_through_a_snooze_on_a_done_item(config: Config) -> None:
+    """Snoozed while done, with an earlier reminder: the item comes back at the
+    reminder, not six days later when the snooze would have woken it."""
+    item = pr(408)
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(item, EventKind.PRIORITY_CHANGED, at(hours=1), priority="high"),
+        ev(item, EventKind.MARKED_DONE, at(hours=2)),
+        ev(
+            item,
+            EventKind.SNOOZED,
+            at(hours=3),
+            wake_at=at(days=8).isoformat(),
+            priority="high",
+        ),
+        ev(item, EventKind.REMINDER_SET, at(hours=4), wake_at=at(days=2).isoformat()),
+    ]
+    assert project(item, events, config, at(days=1)).state is ItemState.DONE
+
+    back = project(item, events, config, at(days=3))
+    assert back.state is ItemState.ACTIVE
+    assert back.reasons == (AttentionReason.REMINDER,)
+    # Returning from done is an entry, so the reminder's Triage reset applies.
+    assert back.priority is Priority.TRIAGE
+    assert back.snooze is None
+    assert back.waiting_since == at(days=2)
+
+    # The snooze's own wake, when its time comes, does nothing extra.
+    later = project(item, events, config, at(days=9))
+    assert later.state is ItemState.ACTIVE
+    assert later.reasons == (AttentionReason.REMINDER,)
+    assert later.priority is Priority.TRIAGE
+    assert later.waiting_since == at(days=2)
+
+
+def test_a_reminder_resurfaces_an_item_a_snooze_was_suppressing(
+    config: Config,
+) -> None:
+    """Snoozed while active, with an earlier reminder. The item was not visibly
+    active, so the reminder is not the no-op it is on one I can see: it comes
+    back carrying its still-unanswered reasons and the reminder alongside."""
+    item = pr(409)
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(item, EventKind.REVIEW_REQUESTED, at(hours=1), actor="alice"),
+        ev(item, EventKind.PRIORITY_CHANGED, at(hours=2), priority="high"),
+        ev(
+            item,
+            EventKind.SNOOZED,
+            at(hours=3),
+            wake_at=at(days=8).isoformat(),
+            priority="high",
+        ),
+        ev(item, EventKind.REMINDER_SET, at(hours=4), wake_at=at(days=2).isoformat()),
+    ]
+    assert project(item, events, config, at(days=1)).state is ItemState.DONE
+
+    back = project(item, events, config, at(days=3))
+    assert back.state is ItemState.ACTIVE
+    assert back.reasons == (
+        AttentionReason.REVIEW_REQUESTED,
+        AttentionReason.REMINDER,
+    )
+    # A suppressed item resurfacing returns on the snooze's terms, keeping the
+    # priority it preserved; the Triage reset belongs to a return from done.
+    assert back.priority is Priority.HIGH
+    assert back.snooze is None
+    assert back.waiting_since == at(hours=1)
+
+    later = project(item, events, config, at(days=9))
+    assert later.reasons == back.reasons
+    assert later.priority is Priority.HIGH
+    assert later.waiting_since == at(hours=1)
+
+
+def test_a_recorded_fire_through_a_snooze_matches_the_virtual_one(
+    config: Config,
+) -> None:
+    item = pr(410)
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(item, EventKind.REVIEW_REQUESTED, at(hours=1), actor="alice"),
+        ev(
+            item,
+            EventKind.SNOOZED,
+            at(hours=3),
+            wake_at=at(days=8).isoformat(),
+        ),
+        ev(item, EventKind.REMINDER_SET, at(hours=4), wake_at=at(days=2).isoformat()),
+    ]
+    virtual = project(item, events, config, at(days=9))
+
+    # The fire on its own — what a timer pass between the two instants writes.
+    fired = [*events, ev(item, EventKind.REMINDER_FIRED, at(days=2))]
+    # And with the snooze's own wake recorded behind it, from a later pass.
+    both = [*fired, ev(item, EventKind.SNOOZE_WOKE, at(days=8))]
+    for recorded in (fired, both):
+        result = project(item, recorded, config, at(days=9))
+        assert result.state is virtual.state
+        assert result.reasons == virtual.reasons
+        assert result.priority is virtual.priority
+        assert result.waiting_since == virtual.waiting_since
+        assert result.snooze is None
+
+
+def test_a_reminder_that_also_snoozes_still_adds_nothing_to_an_active_item(
+    config: Config,
+) -> None:
+    """Fire and snooze wake at the same instant: the item is already back when
+    the reminder looks at it, so the combo behaves as it always did."""
+    item = pr(411)
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(item, EventKind.MENTIONED, at(hours=1), actor="bob"),
+        ev(item, EventKind.PRIORITY_CHANGED, at(hours=2), priority="high"),
+        ev(
+            item,
+            EventKind.SNOOZED,
+            at(hours=3),
+            wake_at=at(days=2).isoformat(),
+            priority="high",
+        ),
+        ev(
+            item,
+            EventKind.REMINDER_SET,
+            at(hours=3),
+            wake_at=at(days=2).isoformat(),
+            also_snooze=True,
+        ),
+    ]
+    back = project(item, events, config, at(days=3))
+    assert back.state is ItemState.ACTIVE
+    assert back.reasons == (AttentionReason.MENTIONED,)
+    assert back.priority is Priority.HIGH
+    assert back.waiting_since == at(hours=1)
+
+
+# --- repository kind changes -------------------------------------------------
+
+
+def test_a_repo_going_exclusive_arms_the_sweep_past_a_synthetic_watermark(
+    config: Config,
+) -> None:
+    """The PR-155 shape: settled while the repo was shared, swept once it is not."""
+    item = issue(155)  # connorf/solo
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(item, EventKind.SYNTHETIC_DONE, at(hours=1)),
+        kind_change(item, at(days=4), RepoKind.EXCLUSIVE),
+    ]
+    result = project(item, events, config)
+    assert result.state is ItemState.ACTIVE
+    assert result.reasons == (AttentionReason.EXCLUSIVE_SWEEP,)
+    # The clock still runs from the item's creation, not from the kind change.
+    assert result.waiting_since == at(hours=0)
+
+
+def test_a_repo_going_shared_retires_the_sweep_pill(config: Config) -> None:
+    item = issue(156)
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        kind_change(item, at(days=4), RepoKind.SHARED),
+    ]
+    result = project(item, events, config)
+    # An observed change: the pill and its clock go, the item stays on the list.
+    assert result.state is ItemState.ACTIVE
+    assert result.reasons == ()
+    assert result.waiting_since is None
+
+
+def test_a_kind_change_does_not_sweep_my_own_or_closed_items(config: Config) -> None:
+    mine = issue(157)
+    closed = issue(158)
+    when = at(days=4)
+    assert (
+        project(
+            mine,
+            [
+                ev(mine, EventKind.ITEM_CREATED, at(hours=0), actor="me", by_me=True),
+                ev(mine, EventKind.SYNTHETIC_DONE, at(hours=1)),
+                kind_change(mine, when, RepoKind.EXCLUSIVE),
+            ],
+            config,
+        ).reasons
+        == ()
+    )
+    assert (
+        project(
+            closed,
+            [
+                ev(closed, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+                ev(closed, EventKind.CLOSED, at(hours=1), actor="alice"),
+                kind_change(closed, when, RepoKind.EXCLUSIVE),
+            ],
+            config,
+        ).reasons
+        == ()
+    )
+
+
+# --- the synthetic watermark settles by log order ----------------------------
+
+
+def _recorded(event: Event, seq: int) -> Event:
+    """The same event as the store would hand it back, at a log position."""
+    return event.with_seq(seq, event.occurred_at)
+
+
+def test_a_synthetic_watermark_settles_only_what_was_already_recorded(
+    config: Config,
+) -> None:
+    item = pr(500)
+    events = [
+        _recorded(ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"), 1),
+        _recorded(ev(item, EventKind.SYNTHETIC_DONE, at(hours=6)), 2),
+        # Discovered by a later refresh: it happened before the watermark, but
+        # the tool had not recorded it when it wrote one.
+        _recorded(ev(item, EventKind.ASSIGNED, at(hours=3), actor="alice"), 9),
+    ]
+    result = project(item, events, config)
+    assert result.state is ItemState.ACTIVE
+    assert result.reasons == (AttentionReason.ASSIGNED,)
+    assert result.waiting_since == at(hours=3)
+
+
+def test_a_watermark_i_wrote_myself_still_settles_by_time(config: Config) -> None:
+    item = pr(501)
+    events = [
+        _recorded(ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"), 1),
+        _recorded(ev(item, EventKind.MARKED_DONE, at(hours=6)), 2),
+        _recorded(ev(item, EventKind.ASSIGNED, at(hours=3), actor="alice"), 9),
+    ]
+    assert project(item, events, config).state is ItemState.DONE

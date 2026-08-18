@@ -1,0 +1,5 @@
+/data/
+/.worktrees/
+__pycache__/
+.venv/
+*.py[co]

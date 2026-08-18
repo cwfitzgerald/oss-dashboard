@@ -1,0 +1,131 @@
+from __future__ import annotations
+
+import sqlite3
+from pathlib import Path
+
+import pytest
+from conftest import at, ev, pr
+
+from oss_dashboard.events import (
+    Event,
+    EventKind,
+    ItemIdentity,
+    ItemType,
+    github_natural_key,
+)
+from oss_dashboard.store import MIGRATIONS, Store
+
+
+def test_wal_and_migrations(store: Store) -> None:
+    mode = store.connection.execute("PRAGMA journal_mode").fetchone()[0]
+    assert mode.lower() == "wal"
+    assert store.applied_migrations() == [m.name for m in MIGRATIONS]
+    assert store.pending_migrations() == []
+
+
+def test_migrations_are_not_reapplied(tmp_path: Path) -> None:
+    path = tmp_path / "data.db"
+    with Store(path) as first:
+        first.ensure_item(pr(1))
+    with Store(path) as second:
+        assert second.applied_migrations() == [m.name for m in MIGRATIONS]
+        assert second.get_item(pr(1).item_id) is not None
+
+
+def test_double_append_of_the_same_natural_key_is_a_no_op(store: Store) -> None:
+    identity = store.ensure_item(pr(7))
+    event = ev(identity, EventKind.COMMENT, at(hours=1), key="github.comment:node-1")
+
+    assert store.append(event) is not None
+    assert store.append(event) is None
+    # A second observation of the same activity, freshly constructed, as an
+    # overlapping refresh source would produce it.
+    again = Event(
+        item_id=identity.item_id,
+        kind=EventKind.COMMENT,
+        occurred_at=at(hours=1),
+        natural_key="github.comment:node-1",
+        actor="someone",
+    )
+    assert store.append(again) is None
+    assert store.event_count() == 1
+
+
+def test_append_many_skips_duplicates_and_reports_new(store: Store) -> None:
+    identity = store.ensure_item(pr(8))
+    first = ev(identity, EventKind.COMMENT, at(hours=1), key="k1")
+    second = ev(identity, EventKind.COMMENT, at(hours=2), key="k2")
+
+    assert len(store.append_many([first, second])) == 2
+    assert store.append_many([first, second]) == []
+    assert store.event_count() == 2
+
+
+def test_same_node_id_under_two_kinds_is_two_events(store: Store) -> None:
+    identity = store.ensure_item(pr(9))
+    node = "MDEyOklzc3VlQ29tbWVudDE="
+    comment = ev(
+        identity,
+        EventKind.COMMENT,
+        at(hours=1),
+        key=github_natural_key(EventKind.COMMENT, node),
+    )
+    mention = ev(
+        identity,
+        EventKind.MENTIONED,
+        at(hours=1),
+        key=github_natural_key(EventKind.MENTIONED, node),
+    )
+    assert store.append(comment) is not None
+    assert store.append(mention) is not None
+    assert store.event_count() == 2
+
+
+def test_item_identity_is_stable_and_type_fills_in_later(store: Store) -> None:
+    bare = ItemIdentity.for_github("GFX-RS", "WGPU", 42)
+    assert bare.item_id == "gh:gfx-rs/wgpu#42"
+    stored = store.ensure_item(bare)
+    assert stored.item_type is None
+
+    filled = store.ensure_item(ItemIdentity.for_github("gfx-rs", "wgpu", 42, ItemType.PR))
+    assert filled.item_type is ItemType.PR
+    assert store.item_count() == 1
+
+    # A known type is never overwritten by a later unknown one.
+    assert store.ensure_item(bare).item_type is ItemType.PR
+
+
+def test_todo_identity_is_unique(store: Store) -> None:
+    first = store.ensure_item(ItemIdentity.for_todo())
+    second = store.ensure_item(ItemIdentity.for_todo())
+    assert first.item_id != second.item_id
+    assert store.item_count() == 2
+
+
+def test_events_are_ordered_and_grouped(store: Store) -> None:
+    a = store.ensure_item(pr(1))
+    b = store.ensure_item(pr(2))
+    store.append(ev(a, EventKind.COMMENT, at(hours=3)))
+    store.append(ev(a, EventKind.COMMENT, at(hours=1)))
+    store.append(ev(b, EventKind.COMMENT, at(hours=2)))
+
+    assert [e.occurred_at for e in store.events_for(a.item_id)] == [
+        at(hours=1),
+        at(hours=3),
+    ]
+    grouped = store.events_by_item()
+    assert set(grouped) == {a.item_id, b.item_id}
+    assert len(grouped[b.item_id]) == 1
+
+
+def test_no_delete_statements_in_the_store_module() -> None:
+    source = Path(__file__).parents[1] / "src" / "oss_dashboard" / "store.py"
+    text = source.read_text(encoding="utf-8").upper()
+    assert "DELETE FROM" not in text
+    assert "DROP TABLE" not in text
+
+
+def test_events_require_an_existing_item(store: Store) -> None:
+    orphan = pr(404)
+    with pytest.raises(sqlite3.IntegrityError):
+        store.append(ev(orphan, EventKind.COMMENT, at(hours=1)))

@@ -1,0 +1,57 @@
+{% from "partials/menus.html" import remind_menu with context %}
+{% set g = group_descriptor(item, view.group) %}
+{% set ic = icon_for(item) %}
+{% set waited = item.waiting_for(now) %}
+{% set href = item_href(item) %}
+<div class="row" data-item-id="{{ item.item_id }}" data-group="{{ g.key }}" data-sort="{{ sort_key_string(item, view.sort) }}">
+  <span class="type">{{ icon(ic.name, ic.css) }}</span>
+  <div class="main">
+    <a class="title" data-open-item href="{{ href or '#' }}"{% if href %} target="_blank" rel="noopener"{% endif %}>{{ item_title(item) }}</a>
+    <div class="meta">
+      <span>{{ item_reference(item) }}</span>
+      {% if item.repo_kind == RepoKind.EXTERNAL %}<span class="reason ext">external</span>{% endif %}
+      {% if item.reasons or item.snooze or item.reminder %}<span class="sep">·</span>{% endif %}
+      {% for reason in item.reasons %}<span class="reason {{ reason_class(reason) }}">{{ reason_label(reason) }}</span>{% endfor %}
+      {% if item.snooze %}<span class="reason">asleep until {{ format_when(item.snooze.wake_at) }}</span>{% endif %}
+      {% if item.reminder %}<span class="reason reminder">reminder {{ format_when(item.reminder.wake_at) }}</span>{% endif %}
+    </div>
+  </div>
+  {% if waited is not none %}<span class="wait {{ waiting_tier(waited) }}">{{ format_waiting(waited) }}</span>{% endif %}
+  <div class="side">
+    <details class="dd up">
+      <summary class="prio {{ priority_class(item.priority) }}" title="Priority: {{ priority_label(item.priority) }}" aria-label="Priority"><span class="dot"></span>{{ priority_label(item.priority) }}<span class="caret"></span></summary>
+      <div class="menu">
+        {% for priority in PRIORITY_CHOICES %}
+        <button type="button" class="mi{% if priority == item.priority %} on{% endif %}" data-action="priority" data-priority="{{ priority.value }}">{{ priority_label(priority) }}</button>
+        {% endfor %}
+      </div>
+    </details>
+    <button class="iconbtn" data-action="history" title="History" aria-label="History">{{ icon("history", "sm") }}</button>
+    <span class="split">
+      {% if presets %}
+      <button class="iconbtn" data-action="snooze" data-preset="0" title="Snooze — {{ presets[0].label }}" aria-label="Snooze">{{ icon("snooze", "sm") }}</button>
+      {% else %}
+      <button class="iconbtn" data-action="snooze-menu" title="Snooze" aria-label="Snooze">{{ icon("snooze", "sm") }}</button>
+      {% endif %}
+      <details class="dd up">
+        <summary class="iconbtn caretbtn" aria-label="Snooze options"><span class="caret"></span></summary>
+        <div class="menu">
+          {% for preset in presets %}
+          <button type="button" class="mi" data-action="snooze" data-preset="{{ loop.index0 }}">{{ preset.label }}</button>
+          {% endfor %}
+          <form class="mi-form" data-action="snooze-explicit">
+            <label>Pick a date and time</label>
+            <input type="datetime-local" name="at" required>
+            <button class="btn" type="submit">Snooze</button>
+          </form>
+        </div>
+      </details>
+    </span>
+    {% if item.state == ItemState.ACTIVE %}
+    <button class="iconbtn" data-action="done" title="Done" aria-label="Done">{{ icon("done", "sm") }}</button>
+    {% else %}
+    {{ remind_menu(item, presets) }}
+    <button class="btn" data-action="reactivate">Reactivate</button>
+    {% endif %}
+  </div>
+</div>

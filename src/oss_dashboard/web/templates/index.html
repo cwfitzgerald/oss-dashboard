@@ -1,0 +1,34 @@
+{% extends "base.html" %}
+
+{% block topbar_actions %}
+  <button class="btn primary" id="refresh"{% if not refresh_available %} data-unavailable="1"{% endif %}>Refresh</button>
+  <a class="btn" href="/settings">Settings</a>
+{% endblock %}
+
+{% block body %}
+<div class="wrap">
+
+  <form class="add" id="add-form" method="post" action="/add">
+    <input type="text" id="add-input" name="text" autocomplete="off" spellcheck="false"
+           value="{{ add_text }}"
+           placeholder="#2345 · wg#2345 · owner/name#2345 · a github.com URL · or a plain TODO"
+           aria-label="Add an item">
+    <div class="resolved" id="add-resolved">
+      {% if add_error %}<span class="bad">{{ add_error }}</span>{% endif %}
+    </div>
+  </form>
+
+  <div class="log" id="log" hidden>
+    <div class="log-head">
+      <strong>Refresh</strong>
+      <span class="spacer"></span>
+      <button class="btn" type="button" id="log-dismiss">Dismiss</button>
+    </div>
+    <div class="log-body" id="log-body"></div>
+  </div>
+
+  {% include "partials/filters.html" %}
+  {% include "partials/list.html" %}
+
+</div>
+{% endblock %}

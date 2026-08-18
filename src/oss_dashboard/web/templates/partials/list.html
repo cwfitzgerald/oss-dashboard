@@ -1,0 +1,9 @@
+<div class="list" id="list" data-sort-desc="{{ 1 if sort_descending(view.sort, view.descending) else 0 }}">
+{% for group in groups %}
+  <section class="grp" data-group-key="{{ group.key }}" data-group-sort="{{ group_descriptor(group.items[0], view.group).sort }}">
+    <div class="group"><span class="label">{{ group.label }}</span> <span class="count">{{ group.items|length }}</span></div>
+    {% for item in group.items %}{% include "partials/row.html" %}{% endfor %}
+  </section>
+{% endfor %}
+  <div class="empty"{% if groups %} hidden{% endif %}>Nothing matches these filters.</div>
+</div>

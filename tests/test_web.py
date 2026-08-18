@@ -1,0 +1,1533 @@
+"""Pages, actions, settings writes and the SSE stream.
+
+The app is driven in-process over `httpx.ASGITransport`, which keeps the
+store's single SQLite connection on the thread that opened it. The SSE test
+needs a real socket, because that transport buffers a response to completion
+and an event stream never completes.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import re
+from collections.abc import AsyncIterator
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import httpx
+import pytest
+import uvicorn
+
+from oss_dashboard.bus import Bus
+from oss_dashboard.config import Config
+from oss_dashboard.evaluate import Projection
+from oss_dashboard.events import AttentionReason, ItemState, Priority, RepoKind
+from oss_dashboard.routing import GitHubRef, route
+from oss_dashboard.service import Service
+from oss_dashboard.snooze import local_timezone
+from oss_dashboard.store import Store
+from oss_dashboard.web import create_app
+
+CONFIG_WITH_COMMENTS = """\
+# Kept by hand. This comment must survive every settings write.
+schema_version = 1
+
+[ui]
+theme = "system"  # trailing comment
+
+[unknown_section]
+keep_me = true
+
+[[repositories]]
+owner = "gfx-rs"
+name = "wgpu"
+kind = "shared"
+default = true
+
+[[repositories]]
+owner = "connorf"
+name = "solo"
+kind = "exclusive"
+"""
+
+
+@pytest.fixture
+def anyio_backend() -> str:
+    return "asyncio"
+
+
+@dataclass
+class Harness:
+    app: object
+    service: Service
+    config: Config
+    path: Path
+
+
+@pytest.fixture
+def web(tmp_path: Path) -> Harness:
+    path = tmp_path / "config.toml"
+    path.write_text(CONFIG_WITH_COMMENTS, encoding="utf-8")
+    config = Config.load(path)
+    store = Store(tmp_path / "data.db")
+    service = Service(store, config, Bus())
+    return Harness(
+        app=create_app(service), service=service, config=config, path=path
+    )
+
+
+def client(harness: Harness) -> httpx.AsyncClient:
+    return httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=harness.app), base_url="http://dash"
+    )
+
+
+def form_headers() -> dict[str, str]:
+    return {"accept": "application/json"}
+
+
+def rendered_list(page: str) -> str:
+    """Just the list, so the topbar's own markup cannot answer for a row."""
+    return page[page.index('id="list"') :]
+
+
+def add_repository_form(page: str) -> str:
+    """Just the add-repository form, not the per-repo ones above it."""
+    start = page.index('action="/settings/repositories/add"')
+    return page[start : page.index("</form>", start)]
+
+
+# --- pages --------------------------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_index_and_settings_render(web: Harness) -> None:
+    async with client(web) as http:
+        index = await http.get("/")
+        assert index.status_code == 200
+        assert "Maintainership" in index.text
+        assert 'id="list"' in index.text
+        settings = await http.get("/settings")
+        assert settings.status_code == 200
+        assert "gfx-rs/wgpu" in settings.text
+
+
+@pytest.mark.anyio
+async def test_pages_are_never_cached(web: Harness) -> None:
+    """Back/forward must refetch: a bfcache snapshot goes stale the moment the
+    event log changes underneath it."""
+    async with client(web) as http:
+        index = await http.get("/")
+        settings = await http.get("/settings")
+        assert index.headers["cache-control"] == "no-store"
+        assert settings.headers["cache-control"] == "no-store"
+
+
+@pytest.mark.anyio
+async def test_main_list_shows_only_active_items(web: Harness) -> None:
+    active = web.service.add_manual_item("still waiting on me")
+    done = web.service.add_manual_item("already handled")
+    web.service.mark_done(done.item_id)
+
+    async with client(web) as http:
+        page = (await http.get("/")).text
+        assert "still waiting on me" in page
+        assert "already handled" not in page
+
+        archive = (await http.get("/?state=done")).text
+        assert "already handled" in archive
+        assert "still waiting on me" not in archive
+
+        both = (await http.get("/?state=all")).text
+        assert "already handled" in both and "still waiting on me" in both
+    assert web.service.projection(active.item_id).state is ItemState.ACTIVE
+
+
+@pytest.mark.anyio
+async def test_a_snooze_filter_overrides_a_conflicting_state(web: Harness) -> None:
+    item = web.service.add_manual_item("wide awake")
+    async with client(web) as http:
+        page = (await http.get("/?state=active&snooze=pending")).text
+    assert "wide awake" not in page
+    assert web.service.projection(item.item_id).state is ItemState.ACTIVE
+
+
+@pytest.mark.anyio
+async def test_title_search_and_priority_filter(web: Harness) -> None:
+    web.service.add_manual_item("occlusion query support")
+    other = web.service.add_manual_item("wayland surface loss")
+    web.service.set_priority(other.item_id, Priority.HIGH)
+
+    async with client(web) as http:
+        found = (await http.get("/?q=occlusion")).text
+        assert "occlusion query support" in found
+        assert "wayland surface loss" not in found
+        high = (await http.get("/?priority=high")).text
+        assert "wayland surface loss" in high
+        assert "occlusion query support" not in high
+
+
+# --- the add field ------------------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_resolve_reports_what_the_field_would_do(web: Harness) -> None:
+    async with client(web) as http:
+        bare = (await http.get("/api/resolve", params={"q": "#2345"})).json()
+        assert bare == {"kind": "github", "display": "gfx-rs/wgpu#2345"}
+
+        exact = (await http.get("/api/resolve", params={"q": "bevyengine/bevy#19204"})).json()
+        assert exact["display"] == "bevyengine/bevy#19204"
+
+        todo = (await http.get("/api/resolve", params={"q": "write the audit scope"})).json()
+        assert todo == {"kind": "todo", "display": "write the audit scope"}
+
+        url = (
+            await http.get(
+                "/api/resolve", params={"q": "https://github.com/gfx-rs/wgpu/pull/7331"}
+            )
+        ).json()
+        assert url == {"kind": "github", "display": "gfx-rs/wgpu#7331"}
+
+        empty = (await http.get("/api/resolve", params={"q": "  "})).json()
+        assert empty == {"kind": "empty"}
+
+
+@pytest.mark.anyio
+async def test_resolve_surfaces_routing_errors(web: Harness) -> None:
+    web.config.add_repository("gfx-rs", "wgsl", RepoKind.SHARED)
+    async with client(web) as http:
+        ambiguous = (await http.get("/api/resolve", params={"q": "w#12"})).json()
+        assert ambiguous["kind"] == "error"
+        assert ambiguous["code"] == "ambiguous_prefix"
+        assert set(ambiguous["candidates"]) == {"gfx-rs/wgpu", "gfx-rs/wgsl"}
+
+        missing = (await http.get("/api/resolve", params={"q": "zzz#12"})).json()
+        assert missing["code"] == "no_matching_repository"
+
+        malformed = (await http.get("/api/resolve", params={"q": "wg#notanumber"})).json()
+        assert malformed["code"] == "malformed_reference"
+
+
+@pytest.mark.anyio
+async def test_adding_items(web: Harness) -> None:
+    async with client(web) as http:
+        todo = await http.post("/add", data={"text": "write the audit scope"}, headers=form_headers())
+        assert todo.status_code == 200
+        gh = await http.post("/add", data={"text": "wg#7412"}, headers=form_headers())
+        assert gh.json() == {"kind": "github", "display": "gfx-rs/wgpu#7412"}
+        bad = await http.post("/add", data={"text": "zzz#1"}, headers=form_headers())
+        assert bad.status_code == 400
+        assert bad.json()["code"] == "no_matching_repository"
+
+        page = (await http.get("/")).text
+    assert "write the audit scope" in page
+    assert "gfx-rs/wgpu#7412" in page
+    assert web.service.store.item_count() == 2
+
+
+@pytest.mark.anyio
+async def test_a_failed_add_comes_back_to_the_same_view_carrying_the_error(
+    web: Harness,
+) -> None:
+    """Without JavaScript the error still lands in the field, and the view holds."""
+    async with client(web) as http:
+        response = await http.post(
+            "/add",
+            data={"text": "zzz#1"},
+            headers={"referer": "http://dash/?priority=high&group=repository"},
+            follow_redirects=True,
+        )
+        assert response.status_code == 200
+        assert "priority=high" in str(response.url)
+        assert "group=repository" in str(response.url)
+        assert "no configured repository matches" in response.text
+        assert 'value="zzz#1"' in response.text
+        assert web.service.store.item_count() == 0
+
+        # The same view survives a successful add, without the error tagging along.
+        added = await http.post(
+            "/add",
+            data={"text": "write the audit scope"},
+            headers={"referer": "http://dash/?priority=high&add_error=stale"},
+        )
+    assert added.headers["location"] == "/?priority=high"
+
+
+@pytest.mark.anyio
+async def test_adding_a_github_item_fetches_nothing_without_an_integration(
+    web: Harness,
+) -> None:
+    """No `fetch_item_fn`: the item is tracked and fills in on the next refresh."""
+    async with client(web) as http:
+        await http.post("/add", data={"text": "wg#7412"}, headers=form_headers())
+    kinds = {event.kind.value for event in web.service.store.all_events()}
+    assert kinds == {"tool.item_added"}
+
+
+@dataclass
+class FetchOutcome:
+    """Stands in for `ItemFetchResult`, which this package knows nothing about."""
+
+    ok: bool
+    error: str | None = None
+
+
+def with_fetch(tmp_path: Path, outcome: object) -> tuple[Harness, list]:
+    """A harness whose add field fetches, and the refs the fetch was handed.
+
+    `outcome` is returned by the stub, or raised if it is an exception.
+    """
+    path = tmp_path / "config.toml"
+    path.write_text(CONFIG_WITH_COMMENTS, encoding="utf-8")
+    config = Config.load(path)
+    service = Service(Store(tmp_path / "data.db"), config, Bus())
+    calls: list = []
+
+    async def fetch_item_fn(ref):
+        calls.append(ref)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    return (
+        Harness(
+            app=create_app(service, fetch_item_fn=fetch_item_fn),
+            service=service,
+            config=config,
+            path=path,
+        ),
+        calls,
+    )
+
+
+@pytest.mark.anyio
+async def test_adding_a_github_item_fetches_that_one_item(tmp_path: Path) -> None:
+    web, calls = with_fetch(tmp_path, FetchOutcome(ok=True))
+    async with client(web) as http:
+        added = await http.post(
+            "/add", data={"text": "wg#7412"}, headers=form_headers()
+        )
+        await http.post(
+            "/add", data={"text": "write the audit scope"}, headers=form_headers()
+        )
+
+    assert added.status_code == 200
+    assert "add_error" not in added.json()
+    assert [str(ref) for ref in calls] == ["gfx-rs/wgpu#7412"]  # not the TODO
+    assert web.service.store.item_count() == 2
+
+
+@pytest.mark.anyio
+async def test_a_failed_fetch_still_leaves_the_item_added(tmp_path: Path) -> None:
+    web, _ = with_fetch(
+        tmp_path, FetchOutcome(ok=False, error="no such issue or pull request")
+    )
+    async with client(web) as http:
+        added = await http.post(
+            "/add", data={"text": "wg#7412"}, headers=form_headers()
+        )
+        assert added.status_code == 200
+        assert added.json()["add_error"] == (
+            "added; fetch failed: no such issue or pull request"
+        )
+        assert "gfx-rs/wgpu#7412" in (await http.get("/")).text
+
+        # Without JavaScript the same complaint rides back on the URL, and the
+        # view holds.
+        redirected = await http.post(
+            "/add",
+            data={"text": "wg#7413"},
+            headers={"referer": "http://dash/?priority=high"},
+        )
+
+    location = redirected.headers["location"]
+    assert "priority=high" in location
+    assert "add_error=added" in location
+    assert "add_text" not in location  # the item is added; do not offer a retry
+    assert web.service.store.item_count() == 2
+
+
+@pytest.mark.anyio
+async def test_a_fetch_that_raises_does_not_lose_the_add(tmp_path: Path) -> None:
+    web, _ = with_fetch(tmp_path, RuntimeError("the network fell over"))
+    async with client(web) as http:
+        added = await http.post(
+            "/add", data={"text": "wg#7412"}, headers=form_headers()
+        )
+    assert added.status_code == 200
+    assert "the network fell over" in added.json()["add_error"]
+    assert web.service.store.item_count() == 1
+
+
+# --- row actions --------------------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_done_and_reactivate(web: Harness) -> None:
+    item = web.service.add_manual_item("mark me")
+    async with client(web) as http:
+        assert (
+            await http.post("/items/done", data={"item_id": item.item_id})
+        ).status_code == 204
+        assert "mark me" not in (await http.get("/")).text
+        assert web.service.projection(item.item_id).state is ItemState.DONE
+
+        assert (
+            await http.post("/items/reactivate", data={"item_id": item.item_id})
+        ).status_code == 204
+        assert "mark me" in (await http.get("/")).text
+
+
+@pytest.mark.anyio
+async def test_priority_change(web: Harness) -> None:
+    item = web.service.add_manual_item("triage me")
+    async with client(web) as http:
+        assert (
+            await http.post(
+                "/items/priority", data={"item_id": item.item_id, "priority": "high"}
+            )
+        ).status_code == 204
+        assert web.service.projection(item.item_id).priority is Priority.HIGH
+        assert "High" in (await http.get("/?group=repository")).text
+        bad = await http.post(
+            "/items/priority", data={"item_id": item.item_id, "priority": "urgent"}
+        )
+        assert bad.status_code == 400
+
+
+@pytest.mark.anyio
+async def test_snooze_by_preset_and_by_explicit_time(web: Harness) -> None:
+    item = web.service.add_manual_item("later")
+    other = web.service.add_manual_item("much later")
+    async with client(web) as http:
+        assert (
+            await http.post(
+                "/items/snooze", data={"item_id": item.item_id, "preset": "0"}
+            )
+        ).status_code == 204
+        projection = web.service.projection(item.item_id)
+        assert projection.state is ItemState.DONE
+        assert projection.snooze is not None
+
+        assert (
+            await http.post(
+                "/items/snooze",
+                data={"item_id": other.item_id, "at": "2027-01-01T09:00"},
+            )
+        ).status_code == 204
+        assert web.service.projection(other.item_id).snooze is not None
+
+        assert (
+            await http.post(
+                "/items/snooze", data={"item_id": item.item_id, "preset": "99"}
+            )
+        ).status_code == 400
+        # A snoozed item is done, and shows under the pending-wake filter.
+        assert "later" in (await http.get("/?snooze=pending")).text
+
+
+@pytest.mark.anyio
+async def test_a_wake_time_in_the_past_is_refused(web: Harness) -> None:
+    item = web.service.add_manual_item("later")
+    async with client(web) as http:
+        response = await http.post(
+            "/items/snooze", data={"item_id": item.item_id, "at": "2020-01-01T09:00"}
+        )
+    assert response.status_code == 400
+    assert "future" in response.json()["error"]
+    assert web.service.projection(item.item_id).snooze is None
+    assert web.service.projection(item.item_id).state is ItemState.ACTIVE
+
+
+@pytest.mark.anyio
+async def test_a_done_item_can_still_be_snoozed(web: Harness) -> None:
+    """Suppression until the time, then a re-evaluation — useful on a done item
+    that keeps coming back, so the split button renders there too."""
+    item = web.service.add_manual_item("done but noisy")
+    web.service.mark_done(item.item_id)
+    async with client(web) as http:
+        assert (
+            await http.post(
+                "/items/snooze", data={"item_id": item.item_id, "preset": "0"}
+            )
+        ).status_code == 204
+    projection = web.service.projection(item.item_id)
+    assert projection.state is ItemState.DONE
+    assert projection.snooze is not None
+
+
+@pytest.mark.anyio
+async def test_actions_on_an_unknown_item_are_404(web: Harness) -> None:
+    async with client(web) as http:
+        assert (await http.post("/items/done", data={"item_id": "todo:nope"})).status_code == 404
+        assert (await http.get("/items/history", params={"id": "todo:nope"})).status_code == 404
+        assert (await http.get("/items/modal", params={"id": "todo:nope"})).status_code == 404
+        assert (
+            await http.post("/items/remind", data={"item_id": "todo:nope", "preset": "0"})
+        ).status_code == 404
+        assert (
+            await http.post("/items/remind/cancel", data={"item_id": "todo:nope"})
+        ).status_code == 404
+
+
+# --- remind me ----------------------------------------------------------------
+
+
+class Clock:
+    """A hand-wound clock, so a reminder can be made due without waiting."""
+
+    def __init__(self, at: datetime) -> None:
+        self.at = at
+
+    def __call__(self) -> datetime:
+        return self.at
+
+    def advance(self, **offset: float) -> None:
+        self.at += timedelta(**offset)
+
+
+def wound(tmp_path: Path) -> tuple[Harness, Clock]:
+    path = tmp_path / "config.toml"
+    path.write_text(CONFIG_WITH_COMMENTS, encoding="utf-8")
+    config = Config.load(path)
+    clock = Clock(datetime(2027, 3, 2, 9, 0, tzinfo=timezone.utc))
+    service = Service(Store(tmp_path / "data.db"), config, Bus(), clock)
+    return (
+        Harness(app=create_app(service), service=service, config=config, path=path),
+        clock,
+    )
+
+
+def local_form_time(moment: datetime) -> str:
+    """What a `datetime-local` input would post for this instant."""
+    return moment.astimezone(local_timezone()).strftime("%Y-%m-%dT%H:%M")
+
+
+def done_item(harness: Harness, text: str) -> str:
+    item = harness.service.add_manual_item(text)
+    harness.service.mark_done(item.item_id)
+    return item.item_id
+
+
+@pytest.mark.anyio
+async def test_a_reminder_by_preset_fires_the_item_back_onto_the_list(
+    tmp_path: Path,
+) -> None:
+    web, clock = wound(tmp_path)
+    item_id = done_item(web, "come back to this")
+
+    async with client(web) as http:
+        assert (
+            await http.post(
+                "/items/remind", data={"item_id": item_id, "preset": "0"}
+            )
+        ).status_code == 204
+
+    pending = web.service.projection(item_id)
+    assert pending.state is ItemState.DONE
+    assert pending.reminder is not None
+    assert pending.reminder.wake_at == clock.at + timedelta(hours=4)
+    # A reminder suppresses nothing; only the "also snooze" switch writes one.
+    assert pending.snooze is None
+
+    clock.advance(hours=5)
+    fired = web.service.projection(item_id)
+    assert fired.state is ItemState.ACTIVE
+    assert AttentionReason.REMINDER in fired.reasons
+
+
+@pytest.mark.anyio
+async def test_a_reminder_at_an_explicit_time(tmp_path: Path) -> None:
+    web, clock = wound(tmp_path)
+    item_id = done_item(web, "just remind me")
+    at = clock.at + timedelta(days=2)
+
+    async with client(web) as http:
+        assert (
+            await http.post(
+                "/items/remind", data={"item_id": item_id, "at": local_form_time(at)}
+            )
+        ).status_code == 204
+
+    projection = web.service.projection(item_id)
+    assert projection.reminder is not None
+    assert projection.reminder.wake_at == at
+    assert projection.reminder.also_snooze is False
+    assert projection.snooze is None
+
+
+@pytest.mark.anyio
+async def test_also_snooze_writes_both_a_snooze_and_a_reminder(tmp_path: Path) -> None:
+    """Quiet until the time, a guaranteed return at it."""
+    web, clock = wound(tmp_path)
+    item_id = done_item(web, "quiet until then")
+    at = clock.at + timedelta(days=3)
+
+    async with client(web) as http:
+        assert (
+            await http.post(
+                "/items/remind",
+                data={
+                    "item_id": item_id,
+                    "at": local_form_time(at),
+                    "also_snooze": "1",
+                },
+            )
+        ).status_code == 204
+
+    both = web.service.projection(item_id)
+    assert both.reminder is not None and both.reminder.also_snooze is True
+    assert both.snooze is not None
+    assert both.snooze.wake_at == both.reminder.wake_at == at
+
+    clock.advance(days=4)
+    returned = web.service.projection(item_id)
+    assert returned.state is ItemState.ACTIVE
+    assert AttentionReason.REMINDER in returned.reasons
+
+
+@pytest.mark.anyio
+async def test_a_reminder_time_in_the_past_is_refused(web: Harness) -> None:
+    item_id = done_item(web, "not backwards")
+    async with client(web) as http:
+        response = await http.post(
+            "/items/remind", data={"item_id": item_id, "at": "2020-01-01T09:00"}
+        )
+        assert response.status_code == 400
+        assert "future" in response.json()["error"]
+
+        assert (
+            await http.post("/items/remind", data={"item_id": item_id, "preset": "99"})
+        ).status_code == 400
+        assert (
+            await http.post("/items/remind", data={"item_id": item_id})
+        ).status_code == 400
+    assert web.service.projection(item_id).reminder is None
+
+
+@pytest.mark.anyio
+async def test_cancelling_a_reminder_leaves_a_snooze_it_was_set_with(
+    tmp_path: Path,
+) -> None:
+    """Only the reminder is called off; the suppression I asked for separately
+    stands."""
+    web, clock = wound(tmp_path)
+    item_id = done_item(web, "cancel just the return")
+
+    async with client(web) as http:
+        await http.post(
+            "/items/remind",
+            data={"item_id": item_id, "preset": "0", "also_snooze": "1"},
+        )
+        assert (
+            await http.post("/items/remind/cancel", data={"item_id": item_id})
+        ).status_code == 204
+
+    cancelled = web.service.projection(item_id)
+    assert cancelled.reminder is None
+    assert cancelled.snooze is not None
+
+    clock.advance(hours=5)
+    assert web.service.projection(item_id).state is ItemState.DONE
+
+
+@pytest.mark.anyio
+async def test_setting_or_cancelling_a_reminder_pokes_the_timer(web: Harness) -> None:
+    """A reminder nearer than the pending wake is missed unless the timer re-arms."""
+    item_id = done_item(web, "poke the timer")
+    async with client(web) as http:
+        web.app.state.snooze_poke.clear()
+        await http.post("/items/remind", data={"item_id": item_id, "preset": "0"})
+        assert web.app.state.snooze_poke.is_set()
+
+        web.app.state.snooze_poke.clear()
+        await http.post("/items/remind/cancel", data={"item_id": item_id})
+        assert web.app.state.snooze_poke.is_set()
+
+
+@pytest.mark.anyio
+async def test_the_reminder_reason_is_a_filter_value(tmp_path: Path) -> None:
+    web, clock = wound(tmp_path)
+    item_id = done_item(web, "bell rang here")
+    web.service.add_manual_item("nothing scheduled")
+
+    async with client(web) as http:
+        await http.post("/items/remind", data={"item_id": item_id, "preset": "0"})
+        offered = (await http.get("/")).text
+        assert 'href="?reason=reminder"' in offered
+
+        clock.advance(hours=5)
+        selected = (await http.get("/?state=all&reason=reminder")).text
+
+    assert "bell rang here" in selected
+    assert "nothing scheduled" not in selected
+
+
+@pytest.mark.anyio
+async def test_a_done_row_offers_snooze_and_remind_me(web: Harness) -> None:
+    done_item(web, "filed away")
+    async with client(web) as http:
+        rows = rendered_list((await http.get("/?state=done")).text)
+
+    assert 'data-action="snooze" data-preset="0"' in rows
+    assert 'data-action="snooze-explicit"' in rows
+    assert 'aria-label="Remind me"' in rows
+    assert 'data-action="remind" data-preset="0"' in rows
+    assert 'data-action="remind-explicit"' in rows
+    assert 'name="also_snooze"' in rows
+    # Nothing to cancel until something is pending.
+    assert 'data-action="cancel-reminder"' not in rows
+
+
+@pytest.mark.anyio
+async def test_a_pending_reminder_shows_as_a_pill_and_offers_cancel(
+    tmp_path: Path,
+) -> None:
+    web, _ = wound(tmp_path)
+    item_id = done_item(web, "pill me")
+
+    async with client(web) as http:
+        await http.post("/items/remind", data={"item_id": item_id, "preset": "0"})
+        rows = rendered_list((await http.get("/?state=done")).text)
+        modal = (await http.get("/items/modal", params={"id": item_id})).text
+
+    assert '<span class="reason reminder">reminder ' in rows
+    assert 'data-action="cancel-reminder"' in rows
+    # The done-item modal carries the same two controls.
+    assert 'data-action="remind" data-preset="0"' in modal
+    assert 'data-action="snooze" data-preset="0"' in modal
+    assert 'data-action="cancel-reminder"' in modal
+
+
+def test_the_remind_menu_posts_the_also_snooze_switch() -> None:
+    js = _app_js()
+    assert "post('/items/remind', fields)" in js
+    assert "post('/items/remind/cancel'" in js
+    assert "input[name=also_snooze]" in js
+    assert "case 'remind':" in js
+    assert "remind-explicit" in js
+
+
+@pytest.mark.anyio
+async def test_history_and_item_modal_fragments(web: Harness) -> None:
+    item = web.service.add_manual_item("audit scope")
+    web.service.set_priority(item.item_id, Priority.HIGH)
+    web.service.mark_done(item.item_id)
+
+    async with client(web) as http:
+        history = await http.get("/items/history", params={"id": item.item_id})
+        assert history.status_code == 200
+        assert "Added to the list by hand" in history.text
+        assert "Priority set to High" in history.text
+        assert "Marked done" in history.text
+
+        modal = await http.get("/items/modal", params={"id": item.item_id})
+        assert modal.status_code == 200
+        assert 'data-action="dismiss"' in modal.text
+        assert 'data-action="reactivate"' in modal.text
+
+
+@pytest.mark.anyio
+async def test_the_modal_omits_the_waiting_phrase_when_no_clock_runs(
+    web: Harness,
+) -> None:
+    """Same as a row: no clock means no clock, not "waiting —"."""
+    pending = web.service.add_manual_item("someone is on the hook")
+    settled = web.service.add_manual_item("nobody is on the hook")
+    web.service.mark_done(settled.item_id)
+
+    async with client(web) as http:
+        done = (await http.get("/items/modal", params={"id": settled.item_id})).text
+        active = (await http.get("/items/modal", params={"id": pending.item_id})).text
+
+    assert "waiting" not in done
+    assert "—" not in done
+    assert "· waiting " in active
+
+
+@pytest.mark.anyio
+async def test_the_row_offers_every_priority_at_once(web: Harness) -> None:
+    """A menu, not a cycle: with grouping on, cycling moves the row out from
+    under the pointer before the second click lands."""
+    from oss_dashboard.web.display import PRIORITY_CHOICES
+
+    web.service.add_manual_item("pick a priority")
+    async with client(web) as http:
+        rows = rendered_list((await http.get("/")).text)
+
+    for priority in PRIORITY_CHOICES:
+        assert f'data-action="priority" data-priority="{priority.value}"' in rows
+    assert rows.count('data-action="priority"') == len(PRIORITY_CHOICES)
+    # The one it is on now is ticked, so the menu says where you are.
+    assert (
+        '<button type="button" class="mi on" data-action="priority" '
+        'data-priority="triage"'
+    ) in rows
+
+
+@pytest.mark.anyio
+async def test_a_row_with_no_waiting_clock_renders_nothing_in_its_place(
+    web: Harness,
+) -> None:
+    """Not a dash: a done item has no clock, so the slot is empty."""
+    web.service.add_manual_item("someone is waiting")
+    done = web.service.add_manual_item("nothing is waiting")
+    web.service.mark_done(done.item_id)
+
+    async with client(web) as http:
+        active = rendered_list((await http.get("/")).text)
+        archive = rendered_list((await http.get("/?state=done")).text)
+
+    assert "someone is waiting" in active and 'class="wait' in active
+    assert "nothing is waiting" in archive
+    assert 'class="wait' not in archive
+
+
+# --- refresh ------------------------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_refresh_reports_unavailable_without_an_integration(web: Harness) -> None:
+    async with client(web) as http:
+        response = await http.post("/refresh")
+    assert response.status_code == 503
+    assert response.json()["status"] == "unavailable"
+
+
+@pytest.mark.anyio
+async def test_refresh_starts_once_and_refuses_a_second(tmp_path: Path) -> None:
+    config = Config.defaults(tmp_path / "config.toml")
+    service = Service(Store(tmp_path / "data.db"), config, Bus())
+    gate = asyncio.Event()
+    calls = 0
+
+    async def refresh_fn() -> None:
+        nonlocal calls
+        calls += 1
+        await gate.wait()
+
+    app = create_app(service, refresh_fn=refresh_fn)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://dash"
+    ) as http:
+        first = await http.post("/refresh")
+        assert first.json()["status"] == "started"
+        second = await http.post("/refresh")
+        assert second.status_code == 409
+        assert second.json()["status"] == "already_running"
+        gate.set()
+        await asyncio.sleep(0)
+        await app.state.refresh_task
+        assert (await http.post("/refresh")).json()["status"] == "started"
+        await app.state.refresh_task
+    assert calls == 2
+
+
+# --- settings -----------------------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_theme_write_preserves_comments_and_unknown_keys(web: Harness) -> None:
+    async with client(web) as http:
+        response = await http.post("/settings/theme", data={"theme": "dark"})
+    assert response.status_code == 303
+
+    written = web.path.read_text(encoding="utf-8")
+    assert "# Kept by hand. This comment must survive every settings write." in written
+    assert "# trailing comment" in written
+    assert "[unknown_section]" in written
+    assert "keep_me = true" in written
+    assert 'theme = "dark"' in written
+    assert Config.load(web.path).theme.value == "dark"
+
+
+@pytest.mark.anyio
+async def test_theme_reaches_the_rendered_page(web: Harness) -> None:
+    async with client(web) as http:
+        assert 'data-theme' not in (await http.get("/")).text
+        await http.post("/settings/theme", data={"theme": "light"})
+        assert 'data-theme="light"' in (await http.get("/")).text
+
+
+@pytest.mark.anyio
+async def test_repository_table_edits(web: Harness) -> None:
+    async with client(web) as http:
+        await http.post(
+            "/settings/repositories/add",
+            data={"full_name": "bevyengine/bevy", "kind": "shared"},
+        )
+        assert any(
+            repo.full_name == "bevyengine/bevy" for repo in Config.load(web.path).repositories
+        )
+
+        await http.post(
+            "/settings/repositories/kind",
+            data={"full_name": "bevyengine/bevy", "kind": "exclusive"},
+        )
+        reloaded = Config.load(web.path)
+        assert reloaded.find_repository("bevyengine", "bevy").kind is RepoKind.EXCLUSIVE
+
+        await http.post(
+            "/settings/repositories/default", data={"full_name": "connorf/solo"}
+        )
+        assert Config.load(web.path).default_repository.full_name == "connorf/solo"
+
+        await http.post(
+            "/settings/repositories/remove", data={"full_name": "bevyengine/bevy"}
+        )
+        assert Config.load(web.path).find_repository("bevyengine", "bevy") is None
+        # Still a comment-preserving round trip after four writes.
+        assert "[unknown_section]" in web.path.read_text(encoding="utf-8")
+
+
+@pytest.mark.anyio
+async def test_removing_the_default_repository_promotes_another(web: Harness) -> None:
+    async with client(web) as http:
+        page = (
+            await http.post(
+                "/settings/repositories/remove",
+                data={"full_name": "gfx-rs/wgpu"},
+                follow_redirects=True,
+            )
+        ).text
+    written = Config.load(web.path)
+    assert written.find_repository("gfx-rs", "wgpu") is None
+    assert written.default_repository.full_name == "connorf/solo"
+    assert written.validate() == []
+    # Visible in the table straight away, not just in the file.
+    assert '<button class="btn primary" type="submit">default</button>' in page
+    assert ">make default<" not in page
+
+
+@pytest.mark.anyio
+async def test_the_first_repository_added_becomes_the_default(
+    tmp_path: Path,
+) -> None:
+    """With the box unticked and nothing else configured: one repo is the
+    default, or a bare `#2345` resolves against nothing and the app is stuck."""
+    path = tmp_path / "config.toml"
+    path.write_text("# mine\nschema_version = 1\n", encoding="utf-8")
+    config = Config.load(path)
+    service = Service(Store(tmp_path / "data.db"), config, Bus())
+    bare = Harness(app=create_app(service), service=service, config=config, path=path)
+
+    async with client(bare) as http:
+        await http.post(
+            "/settings/repositories/add",
+            data={"full_name": "gfx-rs/wgpu", "kind": "shared"},
+        )
+
+    written = Config.load(path)
+    assert written.default_repository is not None
+    assert written.default_repository.full_name == "gfx-rs/wgpu"
+    assert written.validate() == []
+    assert "# mine" in path.read_text(encoding="utf-8")
+
+
+@pytest.mark.anyio
+async def test_the_add_repository_kind_starts_on_exclusive(web: Harness) -> None:
+    async with client(web) as http:
+        form = add_repository_form((await http.get("/settings")).text)
+    assert '<option value="exclusive" selected>exclusive</option>' in form
+    assert '<option value="shared">shared</option>' in form
+
+
+@pytest.mark.anyio
+async def test_the_add_repository_kind_survives_the_add(web: Harness) -> None:
+    """Adding a run of shared repos should not mean re-picking every time."""
+    async with client(web) as http:
+        added = await http.post(
+            "/settings/repositories/add",
+            data={"full_name": "bevyengine/bevy", "kind": "shared"},
+        )
+        assert added.headers["location"] == "/settings?add_kind=shared"
+        form = add_repository_form((await http.get(added.headers["location"])).text)
+
+    assert '<option value="shared" selected>shared</option>' in form
+    assert Config.load(web.path).find_repository("bevyengine", "bevy").kind is (
+        RepoKind.SHARED
+    )
+
+
+@pytest.mark.anyio
+async def test_a_derived_kind_cannot_be_carried_into_the_picker(
+    web: Harness,
+) -> None:
+    """External and n/a are derived; the picker falls back rather than offering
+    a kind nobody may choose."""
+    async with client(web) as http:
+        for raw in ("external", "n/a", "nonsense", ""):
+            form = add_repository_form(
+                (await http.get(f"/settings?add_kind={raw}")).text
+            )
+            assert '<option value="exclusive" selected>' in form
+
+
+@pytest.mark.anyio
+async def test_a_kind_carried_back_by_a_failed_add_is_kept(web: Harness) -> None:
+    async with client(web) as http:
+        failed = await http.post(
+            "/settings/repositories/add", data={"full_name": "bevy", "kind": "shared"}
+        )
+    assert "add_kind=shared" in failed.headers["location"]
+    assert "error=" in failed.headers["location"]
+
+
+@pytest.mark.anyio
+async def test_the_repository_kind_select_saves_itself(web: Harness) -> None:
+    """The select posts on change; the button behind it is the no-JS way in."""
+    async with client(web) as http:
+        page = (await http.get("/settings")).text
+    assert '<select name="kind" data-submit-on-change>' in page
+    assert '<button class="btn nojs" type="submit">Set</button>' in page
+    js = _app_js()
+    assert "[data-submit-on-change]" in js
+    assert "select.form.requestSubmit()" in js
+    assert ".js .nojs { display:none; }" in _app_css()
+
+
+@pytest.mark.anyio
+async def test_adding_a_repository_fetches_nothing(web: Harness) -> None:
+    async with client(web) as http:
+        await http.post(
+            "/settings/repositories/add",
+            data={"full_name": "bevyengine/bevy", "kind": "exclusive"},
+        )
+    assert web.service.store.event_count() == 0
+    assert web.service.store.item_count() == 0
+
+
+# --- the repository existence check -------------------------------------------
+
+
+@dataclass
+class RepoCheckOutcome:
+    """Stands in for `RepoCheckResult`, which this package knows nothing about."""
+
+    exists: bool = False
+    not_found: bool = False
+    unreachable: bool = False
+    name_with_owner: str | None = None
+    error: str | None = None
+
+
+def with_repo_check(tmp_path: Path, outcome: object) -> tuple[Harness, list]:
+    """A harness whose add-repository route checks, and the pairs it was asked."""
+    path = tmp_path / "config.toml"
+    path.write_text(CONFIG_WITH_COMMENTS, encoding="utf-8")
+    config = Config.load(path)
+    service = Service(Store(tmp_path / "data.db"), config, Bus())
+    calls: list = []
+
+    async def check_repo_fn(owner: str, name: str):
+        calls.append((owner, name))
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    return (
+        Harness(
+            app=create_app(service, check_repo_fn=check_repo_fn),
+            service=service,
+            config=config,
+            path=path,
+        ),
+        calls,
+    )
+
+
+@pytest.mark.anyio
+async def test_a_repository_github_has_never_heard_of_is_rejected(
+    tmp_path: Path,
+) -> None:
+    web, calls = with_repo_check(tmp_path, RepoCheckOutcome(not_found=True))
+    async with client(web) as http:
+        refused = await http.post(
+            "/settings/repositories/add",
+            data={"full_name": "bevyengine/bevvy", "kind": "shared"},
+        )
+        page = (await http.get(refused.headers["location"])).text
+        form = add_repository_form(page)
+
+    assert calls == [("bevyengine", "bevvy")]
+    assert Config.load(web.path).find_repository("bevyengine", "bevvy") is None
+    assert "bevyengine/bevvy not found on GitHub" in page
+    assert 'id="repo-error"' in page
+    # The form comes back as it was left: the name typed and the kind chosen.
+    assert 'value="bevyengine/bevvy"' in form
+    assert '<option value="shared" selected>shared</option>' in form
+
+
+@pytest.mark.anyio
+async def test_a_repository_that_exists_is_stored_as_github_spells_it(
+    tmp_path: Path,
+) -> None:
+    web, calls = with_repo_check(
+        tmp_path, RepoCheckOutcome(exists=True, name_with_owner="bevyengine/bevy")
+    )
+    async with client(web) as http:
+        added = await http.post(
+            "/settings/repositories/add",
+            data={"full_name": "BevyEngine/Bevy", "kind": "exclusive"},
+        )
+        page = (await http.get(added.headers["location"])).text
+
+    assert calls == [("BevyEngine", "Bevy")]
+    written = web.path.read_text(encoding="utf-8")
+    assert 'owner = "bevyengine"' in written
+    assert 'name = "bevy"' in written
+    assert "BevyEngine" not in written
+    assert 'id="repo-warning"' not in page
+    assert 'id="repo-error"' not in page
+
+
+@pytest.mark.anyio
+async def test_an_unreachable_check_adds_the_repository_with_a_warning(
+    tmp_path: Path,
+) -> None:
+    """A repository is not missing just because the network is."""
+    web, _ = with_repo_check(
+        tmp_path, RepoCheckOutcome(unreachable=True, error="no gh token")
+    )
+    async with client(web) as http:
+        added = await http.post(
+            "/settings/repositories/add",
+            data={"full_name": "bevyengine/bevy", "kind": "shared"},
+        )
+        page = (await http.get(added.headers["location"])).text
+
+    assert Config.load(web.path).find_repository("bevyengine", "bevy") is not None
+    assert 'id="repo-warning"' in page
+    assert "could not verify bevyengine/bevy: no gh token — added unverified" in page
+
+
+@pytest.mark.anyio
+async def test_a_checker_that_falls_over_still_adds_the_repository(
+    tmp_path: Path,
+) -> None:
+    web, _ = with_repo_check(tmp_path, RuntimeError("the network fell over"))
+    async with client(web) as http:
+        added = await http.post(
+            "/settings/repositories/add",
+            data={"full_name": "bevyengine/bevy", "kind": "shared"},
+        )
+        page = (await http.get(added.headers["location"])).text
+
+    assert Config.load(web.path).find_repository("bevyengine", "bevy") is not None
+    assert "the network fell over" in page
+    assert "added unverified" in page
+
+
+@pytest.mark.anyio
+async def test_without_a_checker_a_repository_is_added_unremarked(
+    web: Harness,
+) -> None:
+    """Tests and offline builds: accept, and no warning noise."""
+    async with client(web) as http:
+        added = await http.post(
+            "/settings/repositories/add",
+            data={"full_name": "bevyengine/bevy", "kind": "shared"},
+        )
+        assert added.headers["location"] == "/settings?add_kind=shared"
+        page = (await http.get(added.headers["location"])).text
+
+    assert Config.load(web.path).find_repository("bevyengine", "bevy") is not None
+    assert 'id="repo-warning"' not in page
+
+
+@pytest.mark.anyio
+async def test_the_make_default_tick_survives_a_rejected_add(tmp_path: Path) -> None:
+    """The form comes back as it was left, the tick included."""
+    web, _ = with_repo_check(tmp_path, RepoCheckOutcome(not_found=True))
+    async with client(web) as http:
+        refused = await http.post(
+            "/settings/repositories/add",
+            data={
+                "full_name": "bevyengine/bevvy",
+                "kind": "shared",
+                "make_default": "1",
+            },
+        )
+        assert "add_default=1" in refused.headers["location"]
+        form = add_repository_form((await http.get(refused.headers["location"])).text)
+    assert 'name="make_default" value="1" checked' in form
+
+
+@pytest.mark.anyio
+async def test_a_make_default_left_unticked_comes_back_unticked(web: Harness) -> None:
+    async with client(web) as http:
+        refused = await http.post(
+            "/settings/repositories/add", data={"full_name": "bevy", "kind": "shared"}
+        )
+        assert "add_default" not in refused.headers["location"]
+        form = add_repository_form((await http.get(refused.headers["location"])).text)
+    assert "checked" not in form
+
+
+@pytest.mark.anyio
+async def test_changing_a_repository_kind_leaves_the_add_picker_alone(
+    web: Harness,
+) -> None:
+    """The kind rows share the page with the add form; changing one must not
+    quietly reset the other."""
+    async with client(web) as http:
+        page = (await http.get("/settings?add_kind=shared")).text
+        assert '<input type="hidden" name="add_kind" value="shared">' in page
+        changed = await http.post(
+            "/settings/repositories/kind",
+            data={"full_name": "gfx-rs/wgpu", "kind": "shared", "add_kind": "shared"},
+        )
+        assert "add_kind=shared" in changed.headers["location"]
+        form = add_repository_form((await http.get(changed.headers["location"])).text)
+    assert '<option value="shared" selected>shared</option>' in form
+
+
+@pytest.mark.anyio
+async def test_removing_a_repository_leaves_the_add_picker_alone(
+    web: Harness,
+) -> None:
+    """The remove row shares the page with the add form; removing a repo must
+    not quietly reset the picker."""
+    async with client(web) as http:
+        page = (await http.get("/settings?add_kind=shared")).text
+        assert '<input type="hidden" name="add_kind" value="shared">' in page
+        changed = await http.post(
+            "/settings/repositories/remove",
+            data={"full_name": "connorf/solo", "add_kind": "shared"},
+        )
+        assert "add_kind=shared" in changed.headers["location"]
+        form = add_repository_form((await http.get(changed.headers["location"])).text)
+    assert '<option value="shared" selected>shared</option>' in form
+
+
+@pytest.mark.anyio
+async def test_making_a_repository_default_leaves_the_add_picker_alone(
+    web: Harness,
+) -> None:
+    """The make-default row shares the page with the add form; making a repo
+    default must not quietly reset the picker."""
+    async with client(web) as http:
+        page = (await http.get("/settings?add_kind=shared")).text
+        assert '<input type="hidden" name="add_kind" value="shared">' in page
+        changed = await http.post(
+            "/settings/repositories/default",
+            data={"full_name": "connorf/solo", "add_kind": "shared"},
+        )
+        assert "add_kind=shared" in changed.headers["location"]
+        form = add_repository_form((await http.get(changed.headers["location"])).text)
+    assert '<option value="shared" selected>shared</option>' in form
+
+
+@pytest.mark.anyio
+async def test_making_a_repository_exclusive_sweeps_its_tracked_items_over_sse(
+    web: Harness,
+) -> None:
+    """The settings route, `_persist`, `reload_config`, `reconcile_repo_kinds`
+    and the bus, end to end: a done item in a repo that just went exclusive
+    arrives back on the list carrying the sweep."""
+    from oss_dashboard.service import TOPIC_ITEM
+    from oss_dashboard.web.sse import item_message
+    from oss_dashboard.web.urlstate import parse_view
+    from starlette.datastructures import QueryParams
+
+    ref = route("gfx-rs/wgpu#7412", web.config)
+    assert isinstance(ref, GitHubRef)
+    item = web.service.add_github_item(ref)
+    web.service.mark_done(item.item_id)
+    assert web.service.projection(item.item_id).state is ItemState.DONE
+
+    subscription = web.service.bus.subscribe([TOPIC_ITEM])
+    async with client(web) as http:
+        response = await http.post(
+            "/settings/repositories/kind",
+            data={"full_name": "gfx-rs/wgpu", "kind": "exclusive"},
+        )
+    assert response.status_code == 303
+
+    published = []
+    while not subscription._queue.empty():
+        published.append(await anext(subscription))
+    subscription.close()
+
+    swept = next(m.payload for m in published if m.payload.item_id == item.item_id)
+    assert swept.state is ItemState.ACTIVE
+    assert AttentionReason.EXCLUSIVE_SWEEP in swept.reasons
+
+    payload = item_message(
+        web.app.state.templates,
+        web.service,
+        swept,
+        parse_view(QueryParams("")),
+        web.service.now(),
+    )
+    assert payload["match"] is True
+    assert "exclusive sweep" in payload["html"]
+
+
+@pytest.mark.anyio
+async def test_snooze_preset_editor_reorders_renames_and_removes(web: Harness) -> None:
+    async with client(web) as http:
+        await http.post(
+            "/settings/snooze",
+            data={
+                "count": "3",
+                "default_wake_time": "08:30",
+                # Reorder: the named day comes first.
+                "p0_order": "2",
+                "p0_label": "Tomorrow morning",
+                "p0_kind": "offset",
+                "p0_amount": "1",
+                "p0_unit": "days",
+                "p1_order": "9",
+                "p1_label": "dropped",
+                "p1_kind": "offset",
+                "p1_amount": "3",
+                "p1_unit": "days",
+                "p1_remove": "1",
+                "p2_order": "1",
+                "p2_label": "Next Friday",
+                "p2_kind": "named_day",
+                "p2_weekday": "friday",
+                "p2_time": "11:00",
+            },
+        )
+    reloaded = Config.load(web.path)
+    labels = [preset.label for preset in reloaded.snooze_presets]
+    assert labels == ["Next Friday", "Tomorrow morning"]
+    assert reloaded.default_wake_time.strftime("%H:%M") == "08:30"
+    assert reloaded.snooze_presets[0].at_time.strftime("%H:%M") == "11:00"
+    assert "[unknown_section]" in web.path.read_text(encoding="utf-8")
+
+
+# --- SSE ----------------------------------------------------------------------
+
+
+async def serve(app) -> AsyncIterator[int]:
+    config = uvicorn.Config(app, host="127.0.0.1", port=0, log_level="error")
+    server = uvicorn.Server(config)
+    task = asyncio.create_task(server.serve())
+    while not server.started:
+        await asyncio.sleep(0.01)
+    port = server.servers[0].sockets[0].getsockname()[1]
+    try:
+        yield port
+    finally:
+        server.should_exit = True
+        await task
+
+
+@pytest.mark.anyio
+async def test_sse_delivers_a_rendered_row_and_refresh_progress(web: Harness) -> None:
+    item = web.service.add_manual_item("stream me")
+    frames: list[str] = []
+
+    async def collect() -> None:
+        async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}") as http:
+            async with http.stream("GET", "/events") as response:
+                assert response.status_code == 200
+                web.service.set_priority(item.item_id, Priority.HIGH)
+                web.service.bus.publish(
+                    _refresh_message("source_done", "notifications", 12)
+                )
+                buffer = ""
+                async for chunk in response.aiter_text():
+                    buffer += chunk
+                    while "\r\n\r\n" in buffer or "\n\n" in buffer:
+                        separator = "\r\n\r\n" if "\r\n\r\n" in buffer else "\n\n"
+                        frame, buffer = buffer.split(separator, 1)
+                        frames.append(frame)
+                    if len(frames) >= 2:
+                        return
+
+    server = serve(web.app)
+    port = await anext(server)
+    try:
+        await asyncio.wait_for(collect(), timeout=10)
+    finally:
+        with pytest.raises(StopAsyncIteration):
+            await anext(server)
+
+    item_frame = next(f for f in frames if "event: item" in f)
+    assert "stream me" in item_frame
+    assert '\\"match\\": true' in item_frame or '"match": true' in item_frame
+    refresh_frame = next(f for f in frames if "event: refresh" in f)
+    assert "notifications" in refresh_frame
+
+
+def _refresh_message(kind: str, source: str, count: int):
+    from oss_dashboard.bus import Message
+    from oss_dashboard.service import TOPIC_REFRESH
+
+    return Message(
+        topic=TOPIC_REFRESH,
+        payload={
+            "type": kind,
+            "source": source,
+            "detail": f"{source} finished",
+            "count": count,
+            "rate_limit": {"remaining": 4812, "limit": 5000},
+            "at": datetime.now(timezone.utc).isoformat(),
+        },
+    )
+
+
+@pytest.mark.anyio
+async def test_sse_closes_its_subscription_when_the_client_goes(web: Harness) -> None:
+    server = serve(web.app)
+    port = await anext(server)
+    try:
+        async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}") as http:
+            async with http.stream("GET", "/events") as response:
+                assert response.status_code == 200
+                await asyncio.sleep(0.05)
+                assert web.service.bus.subscriber_count == 1
+        for _ in range(100):
+            if web.service.bus.subscriber_count == 0:
+                break
+            await asyncio.sleep(0.05)
+        assert web.service.bus.subscriber_count == 0
+    finally:
+        with pytest.raises(StopAsyncIteration):
+            await anext(server)
+
+
+@pytest.mark.anyio
+async def test_an_overrun_connection_is_told_it_is_stale(web: Harness) -> None:
+    """A dropped message may have been "this row is gone"; nothing corrects it later."""
+    from oss_dashboard.bus import Message
+    from oss_dashboard.service import TOPIC_ITEM
+    from oss_dashboard.web.sse import event_stream
+    from oss_dashboard.web.templating import build_templates
+    from oss_dashboard.web.urlstate import parse_view
+    from starlette.datastructures import QueryParams
+
+    item = web.service.add_manual_item("stream me")
+    bus = Bus(maxsize=2)
+    subscription = bus.subscribe([TOPIC_ITEM])
+    for _ in range(6):
+        bus.publish(Message(topic=TOPIC_ITEM, payload=item))
+    assert subscription.dropped == 4
+
+    stream = event_stream(
+        build_templates(), web.service, subscription, parse_view(QueryParams(""))
+    )
+    frames = [await anext(stream), await anext(stream)]
+    subscription.close()
+    frames.extend([frame async for frame in stream])
+
+    # One warning, not one per dropped message, and the rows still flow.
+    assert [frame["event"] for frame in frames] == ["stale", "item", "item"]
+    assert subscription.dropped == 0
+
+
+def _app_js() -> str:
+    from oss_dashboard.web.routes import STATIC_DIR
+
+    return (STATIC_DIR / "app.js").read_text(encoding="utf-8")
+
+
+def _app_css() -> str:
+    from oss_dashboard.web.routes import STATIC_DIR
+
+    return (STATIC_DIR / "app.css").read_text(encoding="utf-8")
+
+
+def _rule(css: str, selector: str) -> str:
+    match = re.search(re.escape(selector) + r"\s*\{([^}]*)\}", css)
+    assert match is not None, f"no rule for {selector}"
+    return match.group(1)
+
+
+def test_opening_a_dropdown_closes_every_other_one() -> None:
+    js = _app_js()
+    assert "addEventListener('toggle'" in js
+    assert "closeMenus(dd)" in js
+    assert "if (event.key === 'Escape') { closeModal(); closeMenus(); }" in js
+    assert "if (!event.target.closest('details.dd')) closeMenus();" in js
+
+
+def test_an_open_menu_is_pinned_to_the_viewport() -> None:
+    """The list rounds its own corners and the modal scrolls its body, so an
+    absolutely positioned menu is clipped by one or the other."""
+    js = _app_js()
+    assert "menu.style.position = 'fixed';" in js
+    css = _app_css()
+    assert "overflow" not in _rule(css, ".list")
+    # A transformed ancestor would become the containing block for a fixed menu
+    # and clip it against `overflow` all over again.
+    assert "transform" not in _rule(css, ".modal")
+
+
+def test_a_pinned_menu_is_clamped_to_the_space_it_has() -> None:
+    """On a short viewport a long preset list fits neither above nor below; the
+    menu scrolls rather than running its last entry off screen."""
+    js = _app_js()
+    assert "up = roomAbove > roomBelow;" in js
+    assert "menu.style.maxHeight = room + 'px';" in js
+    assert "menu.style.overflowY = 'auto';" in js
+    # Measured unclamped, or a repin would keep the previous pass's ceiling.
+    assert "menu.style.maxHeight = '';" in js
+
+
+def test_a_menu_outranks_the_modal_it_may_be_opened_inside() -> None:
+    css = _app_css()
+    menu_z = int(re.search(r"z-index:(\d+)", _rule(css, ".dd > .menu")).group(1))
+    modal_z = int(re.search(r"z-index:(\d+)", _rule(css, ".modal")).group(1))
+    scrim_z = int(re.search(r"z-index:(\d+)", _rule(css, ".scrim")).group(1))
+    assert menu_z > modal_z > scrim_z
+
+
+def test_the_topbar_spans_the_window_but_its_contents_share_the_column() -> None:
+    css = _app_css()
+    assert "max-width" not in _rule(css, ".topbar")
+    assert "max-width:1012px" in _rule(css, ".topbar-inner")
+    assert "max-width:1012px" in _rule(css, ".wrap")
+
+
+@pytest.mark.anyio
+async def test_the_topbar_wraps_its_contents(web: Harness) -> None:
+    async with client(web) as http:
+        for path in ("/", "/settings"):
+            assert '<div class="topbar-inner">' in (await http.get(path)).text
+
+
+def test_the_page_reloads_itself_when_the_stream_says_it_is_stale() -> None:
+    js = _app_js()
+    assert "addEventListener('stale'" in js
+    assert "window.location.reload()" in js
+
+
+def test_the_refresh_button_locks_itself_while_a_refresh_runs() -> None:
+    """A second click only earns a 409; the button says so by being disabled."""
+    js = _app_js()
+    assert "refreshBtn.disabled = busy;" in js
+    assert "if (refreshBtn.disabled) return;" in js
+    assert "setRefreshBusy(true);" in js
+    assert "if (isDone || msg.type === 'refresh_error') setRefreshBusy(false);" in js
+
+
+@pytest.mark.anyio
+async def test_a_row_that_stops_matching_is_sent_as_a_removal(web: Harness) -> None:
+    """The stream says "no longer on this page", never "deleted"."""
+    from oss_dashboard.web.sse import item_message
+    from oss_dashboard.web.templating import build_templates
+    from oss_dashboard.web.urlstate import parse_view
+    from starlette.datastructures import QueryParams
+
+    item = web.service.add_manual_item("about to be done")
+    templates = build_templates()
+    view = parse_view(QueryParams(""))
+    now = web.service.now()
+
+    live = item_message(templates, web.service, item, view, now)
+    assert live["match"] is True
+    assert "about to be done" in live["html"]
+    assert live["group"]["key"] == "triage"
+
+    done: Projection = web.service.mark_done(item.item_id)
+    gone = item_message(templates, web.service, done, view, now)
+    assert gone["match"] is False
+    assert "html" not in gone
+    assert web.service.store.get_item(item.item_id) is not None

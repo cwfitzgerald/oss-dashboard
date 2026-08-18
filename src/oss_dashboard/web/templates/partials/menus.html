@@ -1,0 +1,22 @@
+{# Remind me. Only ever offered on a done item: it schedules a guaranteed
+   return, where snooze suppresses. Same presets and explicit date-time as
+   snooze, plus the switch that applies both. #}
+{% macro remind_menu(item, presets, dd_class="dd up", summary_class="iconbtn", label="") %}
+<details class="{{ dd_class }} remind">
+  <summary class="{{ summary_class }}" title="Remind me" aria-label="Remind me">{% if label %}{{ label }}{% else %}{{ icon("bell", "sm") }}{% endif %}</summary>
+  <div class="menu">
+    {% if item.reminder %}
+    <button type="button" class="mi quiet" data-action="cancel-reminder">Cancel reminder</button>
+    {% endif %}
+    <label class="mi-check"><input type="checkbox" name="also_snooze" value="1"> also snooze until then</label>
+    {% for preset in presets %}
+    <button type="button" class="mi" data-action="remind" data-preset="{{ loop.index0 }}">{{ preset.label }}</button>
+    {% endfor %}
+    <form class="mi-form" data-action="remind-explicit">
+      <label>Pick a date and time</label>
+      <input type="datetime-local" name="at" required>
+      <button class="btn" type="submit">Remind me</button>
+    </form>
+  </div>
+</details>
+{% endmacro %}

@@ -1,0 +1,186 @@
+"""Presentation: the type glyph a projection gets, and the row it renders into."""
+
+from __future__ import annotations
+
+import re
+
+from conftest import at, ev, issue, pr
+
+from oss_dashboard.config import Config
+from oss_dashboard.evaluate import Projection, evaluate
+from oss_dashboard.events import Event, EventKind, ItemIdentity, ItemState
+from oss_dashboard.service import Service, SortKey
+from oss_dashboard.web.display import icon_for
+from oss_dashboard.web.templating import build_templates, render_row
+from oss_dashboard.web.urlstate import View
+
+NOW = at(days=30)
+
+
+def project(identity: ItemIdentity, events: list[Event], config: Config) -> Projection:
+    return evaluate(identity, events, config, NOW)
+
+
+def row(projection: Projection) -> str:
+    return render_row(build_templates(), projection, View(), NOW)
+
+
+# --- the type glyph -----------------------------------------------------------
+
+
+def test_an_open_pull_request_is_the_green_pull_request_glyph(config: Config) -> None:
+    item = pr(1)
+    icon = icon_for(project(item, [ev(item, EventKind.ITEM_CREATED, at())], config))
+    assert (icon.name, icon.css) == ("pr", "open")
+
+
+def test_a_merged_pull_request_is_the_purple_merge_glyph(config: Config) -> None:
+    item = pr(2)
+    icon = icon_for(
+        project(
+            item,
+            [
+                ev(item, EventKind.ITEM_CREATED, at()),
+                ev(item, EventKind.MERGED, at(hours=1), actor="alice"),
+            ],
+            config,
+        )
+    )
+    assert (icon.name, icon.css) == ("merged", "merged")
+
+
+def test_a_pull_request_closed_without_merging_stays_muted(config: Config) -> None:
+    item = pr(3)
+    icon = icon_for(
+        project(
+            item,
+            [
+                ev(item, EventKind.ITEM_CREATED, at()),
+                ev(item, EventKind.CLOSED, at(hours=1), actor="alice"),
+            ],
+            config,
+        )
+    )
+    assert (icon.name, icon.css) == ("pr", "closed")
+
+
+def test_issues_use_the_open_and_closed_issue_glyphs(config: Config) -> None:
+    open_issue = issue(4)
+    icon = icon_for(
+        project(open_issue, [ev(open_issue, EventKind.ITEM_CREATED, at())], config)
+    )
+    assert (icon.name, icon.css) == ("issue", "open")
+
+    shut = issue(5)
+    icon = icon_for(
+        project(
+            shut,
+            [
+                ev(shut, EventKind.ITEM_CREATED, at()),
+                ev(shut, EventKind.CLOSED, at(hours=1), actor="alice"),
+            ],
+            config,
+        )
+    )
+    assert (icon.name, icon.css) == ("issue-closed", "closed")
+
+
+def test_a_todo_and_an_unfetched_item_keep_their_own_glyphs(config: Config) -> None:
+    todo = ItemIdentity.for_todo()
+    added = ev(todo, EventKind.ITEM_ADDED, at(), text="write it up")
+    icon = icon_for(project(todo, [added], config))
+    assert (icon.name, icon.css) == ("todo", "todo")
+
+    # Typed in by hand, no refresh has seen it: the neutral ring, not an issue.
+    unfetched = ItemIdentity.for_github("gfx-rs", "wgpu", 6)
+    icon = icon_for(
+        project(unfetched, [ev(unfetched, EventKind.ITEM_ADDED, at())], config)
+    )
+    assert (icon.name, icon.css) == ("unknown", "unknown")
+
+
+# --- the row ------------------------------------------------------------------
+
+
+def test_the_row_draws_a_merged_pull_request_with_the_merge_glyph(
+    config: Config,
+) -> None:
+    item = pr(10)
+    merged = row(
+        project(
+            item,
+            [
+                ev(item, EventKind.ITEM_CREATED, at(), title="Occlusion queries"),
+                ev(item, EventKind.MERGED, at(hours=1), actor="alice"),
+            ],
+            config,
+        )
+    )
+    assert 'class="icon merged"' in merged
+
+    shut = pr(11)
+    closed = row(
+        project(
+            shut,
+            [
+                ev(shut, EventKind.ITEM_CREATED, at(), title="Abandoned"),
+                ev(shut, EventKind.CLOSED, at(hours=1), actor="alice"),
+            ],
+            config,
+        )
+    )
+    assert 'class="icon closed"' in closed
+    assert "merged" not in closed
+
+
+def test_the_browsers_sort_key_agrees_with_the_servers(
+    service: Service, config: Config
+) -> None:
+    """A repo name that is another one's prefix must not sort differently.
+
+    The browser slots a live row in by comparing the `data-sort` strings, so
+    they have to order rows exactly as `Service.sort_items` does.
+    """
+    wgpu = pr(1, owner="gfx-rs", repo="wgpu")
+    native = pr(1, owner="gfx-rs", repo="wgpu-native")
+    projections = [
+        project(item, [ev(item, EventKind.ITEM_CREATED, at(), actor="alice")], config)
+        for item in (native, wgpu)
+    ]
+
+    server = [p.item_id for p in service.sort_items(projections, SortKey.REPOSITORY)]
+    assert server == [wgpu.item_id, native.item_id]
+
+    view = View(sort=SortKey.REPOSITORY)
+    keys = {
+        p.item_id: _data_sort(render_row(build_templates(), p, view, NOW))
+        for p in projections
+    }
+    assert sorted(keys, key=keys.__getitem__) == server
+
+
+def _data_sort(html: str) -> str:
+    match = re.search(r'data-sort="([^"]*)"', html)
+    assert match is not None
+    return match.group(1)
+
+
+def test_an_answered_active_row_renders_bare(config: Config) -> None:
+    """Everything answered, still on the list: no pills, no clock, no separator."""
+    item = pr(12)
+    answered = project(
+        item,
+        [
+            ev(item, EventKind.ITEM_CREATED, at(), actor="alice", title="Handled"),
+            ev(item, EventKind.REVIEW_REQUESTED, at(hours=1), actor="alice"),
+            ev(item, EventKind.REVIEW, at(hours=2), by_me=True, actor="me"),
+        ],
+        config,
+    )
+    assert answered.state is ItemState.ACTIVE
+    assert answered.reasons == ()
+    assert answered.waiting_since is None
+
+    html = row(answered)
+    assert 'class="sep"' not in html
+    assert 'class="reason' not in html

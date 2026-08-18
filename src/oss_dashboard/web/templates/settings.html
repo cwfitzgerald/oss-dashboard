@@ -1,0 +1,150 @@
+{% extends "base.html" %}
+{% block title %}Settings{% endblock %}
+
+{% block topbar_actions %}
+  <a class="btn" href="/">Back to the list</a>
+{% endblock %}
+
+{% block body %}
+<div class="wrap">
+
+  {% if problems %}
+  <div class="notice bad">
+    <strong>The configuration file has problems.</strong>
+    <ul>{% for problem in problems %}<li>{{ problem }}</li>{% endfor %}</ul>
+  </div>
+  {% endif %}
+  {% if error %}<div class="notice bad">{{ error }}</div>{% endif %}
+  <p class="note">Written to <code>{{ config_path }}</code>. Hand edits, comments and unknown keys survive everything on this page.</p>
+
+  <h2>Theme</h2>
+  <form method="post" action="/settings/theme" class="inline">
+    {% for option in ["light", "dark", "system"] %}
+    <label class="opt"><input type="radio" name="theme" value="{{ option }}"{% if theme.value == option %} checked{% endif %}> {{ option }}</label>
+    {% endfor %}
+    <button class="btn primary" type="submit">Save</button>
+  </form>
+
+  <h2>Repositories</h2>
+  <p class="note">Adding a repository asks GitHub once whether it exists, and nothing else. An exclusive repo imports on the next refresh you press.</p>
+  {% if repo_error %}<div class="notice bad" id="repo-error">{{ repo_error }}</div>{% endif %}
+  {% if repo_warning %}<div class="notice warn" id="repo-warning">{{ repo_warning }}</div>{% endif %}
+  <table class="tbl">
+    <thead><tr><th>Repository</th><th>Kind</th><th>Default</th><th></th></tr></thead>
+    <tbody>
+      {% for repo in repositories %}
+      <tr>
+        <td><code>{{ repo.full_name }}</code></td>
+        <td>
+          <form method="post" action="/settings/repositories/kind" class="inline">
+            <input type="hidden" name="full_name" value="{{ repo.full_name }}">
+            <input type="hidden" name="add_kind" value="{{ add_kind.value }}">
+            <select name="kind" data-submit-on-change>
+              <option value="exclusive"{% if repo.kind == RepoKind.EXCLUSIVE %} selected{% endif %}>exclusive</option>
+              <option value="shared"{% if repo.kind == RepoKind.SHARED %} selected{% endif %}>shared</option>
+            </select>
+            <button class="btn nojs" type="submit">Set</button>
+          </form>
+        </td>
+        <td>
+          <form method="post" action="/settings/repositories/default" class="inline">
+            <input type="hidden" name="full_name" value="{{ repo.full_name }}">
+            <input type="hidden" name="add_kind" value="{{ add_kind.value }}">
+            <button class="btn{% if repo.is_default %} primary{% endif %}" type="submit">{{ "default" if repo.is_default else "make default" }}</button>
+          </form>
+        </td>
+        <td>
+          <form method="post" action="/settings/repositories/remove" class="inline">
+            <input type="hidden" name="full_name" value="{{ repo.full_name }}">
+            <input type="hidden" name="add_kind" value="{{ add_kind.value }}">
+            <button class="btn" type="submit">Remove</button>
+          </form>
+        </td>
+      </tr>
+      {% else %}
+      <tr><td colspan="4" class="note">No repositories configured. A bare <code>#2345</code> needs one marked default.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+
+  <form method="post" action="/settings/repositories/add" class="inline">
+    <input type="text" name="full_name" value="{{ add_name }}" placeholder="owner/name" aria-label="owner/name" required>
+    <select name="kind">
+      <option value="exclusive"{% if add_kind == RepoKind.EXCLUSIVE %} selected{% endif %}>exclusive</option>
+      <option value="shared"{% if add_kind == RepoKind.SHARED %} selected{% endif %}>shared</option>
+    </select>
+    <label class="opt"><input type="checkbox" name="make_default" value="1"{% if add_default %} checked{% endif %}> make default</label>
+    <button class="btn primary" type="submit">Add repository</button>
+  </form>
+
+  <h2>Snooze presets</h2>
+  <p class="note">The row menu offers these in order, and always an explicit date and time as well. A preset resolves when you snooze; editing one never moves anything already asleep.</p>
+  <form method="post" action="/settings/snooze" class="presets">
+    <label class="opt">Default wake time
+      <input type="time" name="default_wake_time" value="{{ default_wake_time.strftime('%H:%M') }}">
+    </label>
+    <table class="tbl">
+      <thead><tr><th>Order</th><th>Label</th><th>Kind</th><th>Offset</th><th>Weekday</th><th>Time</th><th>Remove</th></tr></thead>
+      <tbody>
+        {% for preset in presets %}
+        {% set i = loop.index0 %}
+        <tr>
+          <td><input type="number" name="p{{ i }}_order" value="{{ loop.index }}" min="1" step="1" class="num"></td>
+          <td><input type="text" name="p{{ i }}_label" value="{{ preset.label }}"></td>
+          <td>
+            <select name="p{{ i }}_kind">
+              <option value="offset"{% if preset.kind.value == 'offset' %} selected{% endif %}>offset</option>
+              <option value="named_day"{% if preset.kind.value == 'named_day' %} selected{% endif %}>named day</option>
+            </select>
+          </td>
+          <td>
+            <input type="number" name="p{{ i }}_amount" value="{{ preset.amount if preset.kind.value == 'offset' else 1 }}" min="1" step="1" class="num">
+            <select name="p{{ i }}_unit">
+              {% for unit in ["minutes", "hours", "days", "weeks"] %}
+              <option value="{{ unit }}"{% if preset.kind.value == 'offset' and preset.unit.value == unit %} selected{% endif %}>{{ unit }}</option>
+              {% endfor %}
+            </select>
+          </td>
+          <td>
+            <select name="p{{ i }}_weekday">
+              {% for day in weekdays %}
+              <option value="{{ day.name|lower }}"{% if preset.kind.value == 'named_day' and preset.weekday == day %} selected{% endif %}>{{ day.label }}</option>
+              {% endfor %}
+            </select>
+          </td>
+          <td><input type="time" name="p{{ i }}_time" value="{{ preset.at_time.strftime('%H:%M') if preset.kind.value == 'named_day' and preset.at_time else '' }}"></td>
+          <td><input type="checkbox" name="p{{ i }}_remove" value="1"></td>
+        </tr>
+        {% endfor %}
+        {% set n = presets|length %}
+        <tr class="new">
+          <td><input type="number" name="p{{ n }}_order" value="{{ n + 1 }}" min="1" step="1" class="num"></td>
+          <td><input type="text" name="p{{ n }}_label" placeholder="new preset"></td>
+          <td>
+            <select name="p{{ n }}_kind">
+              <option value="offset">offset</option>
+              <option value="named_day">named day</option>
+            </select>
+          </td>
+          <td>
+            <input type="number" name="p{{ n }}_amount" value="1" min="1" step="1" class="num">
+            <select name="p{{ n }}_unit">
+              {% for unit in ["minutes", "hours", "days", "weeks"] %}<option value="{{ unit }}"{% if unit == 'days' %} selected{% endif %}>{{ unit }}</option>{% endfor %}
+            </select>
+          </td>
+          <td>
+            <select name="p{{ n }}_weekday">
+              {% for day in weekdays %}<option value="{{ day.name|lower }}">{{ day.label }}</option>{% endfor %}
+            </select>
+          </td>
+          <td><input type="time" name="p{{ n }}_time" value=""></td>
+          <td></td>
+        </tr>
+      </tbody>
+    </table>
+    <input type="hidden" name="count" value="{{ presets|length + 1 }}">
+    <button class="btn primary" type="submit">Save presets</button>
+  </form>
+
+</div>
+{% endblock %}

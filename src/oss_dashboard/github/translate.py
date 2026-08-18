@@ -1,0 +1,797 @@
+"""GitHub's answers, turned into events.
+
+Pure: dictionaries in, `Event` objects out. Nothing here fetches, nothing here
+writes, and every function is total on the shapes GitHub actually returns —
+including the null reviewers, null commit authors and missing timestamps it
+returns in practice.
+
+Two rules govern everything below.
+
+`occurred_at` is always GitHub's timestamp, never "now". An event recorded three
+refreshes late still sorts where it belongs.
+
+`by_me` is set here and nowhere else, by comparing the actor's login to the
+viewer login fetched once per refresh. It is the only "was this me" signal the
+evaluator sees.
+
+Natural keys use genuinely stable ids so a repeated refresh appends nothing:
+a comment, review or timeline event keys off its own node id. Close, merge and
+reopen key off the *item's* node id plus the instant, because the same close is
+visible both as a timeline event (which knows who did it) and as a field on the
+item (which does not) — one key means the richer of the two wins and the other
+is dropped as a duplicate.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timezone
+
+from ..events import (
+    Event,
+    EventKind,
+    ItemIdentity,
+    ItemType,
+    github_event,
+    github_natural_key,
+)
+
+__all__ = [
+    "NOTIFICATION_REASONS",
+    "TEAM_REVIEWER_PREFIX",
+    "ItemSnapshot",
+    "NotificationTrigger",
+    "TeamMention",
+    "dedupe",
+    "events_from_snapshot",
+    "events_from_timeline",
+    "parse_item_node",
+    "parse_notification",
+    "parse_subject_url",
+    "parse_timestamp",
+    "reviewer_name",
+    "team_mention_event",
+    "team_reviewer_slug",
+    "unattributed_team_request",
+]
+
+#: Notification reasons this app acts on. Anything else still names an item —
+#: which is all a trigger is — but carries no extra meaning.
+NOTIFICATION_REASONS: frozenset[str] = frozenset(
+    {
+        "mention",
+        "team_mention",
+        "review_requested",
+        "assign",
+        "comment",
+        "author",
+        "subscribed",
+        "state_change",
+    }
+)
+
+#: `subject.type` values that name an item this app tracks.
+_TRACKED_SUBJECT_TYPES: frozenset[str] = frozenset({"Issue", "PullRequest"})
+
+
+def parse_timestamp(raw: object) -> datetime | None:
+    """GitHub's ISO-8601, as a tz-aware UTC datetime. None stays None."""
+    if isinstance(raw, datetime):
+        moment = raw
+    elif isinstance(raw, str) and raw.strip():
+        text = raw.strip()
+        if text.endswith(("Z", "z")):
+            text = text[:-1] + "+00:00"
+        try:
+            moment = datetime.fromisoformat(text)
+        except ValueError:
+            return None
+    else:
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone(timezone.utc)
+
+
+def _iso(moment: datetime) -> str:
+    return moment.astimezone(timezone.utc).isoformat()
+
+
+def _is_me(login: str | None, viewer: str) -> bool:
+    return login is not None and login.lower() == viewer.lower()
+
+
+def _login(raw: object) -> str | None:
+    if isinstance(raw, Mapping):
+        value = raw.get("login")
+        return value if isinstance(value, str) and value else None
+    return None
+
+
+def _commit_user(raw: object) -> str | None:
+    """The login behind a commit's `author` or `committer`, if GitHub linked one."""
+    return _login(raw.get("user")) if isinstance(raw, Mapping) else None
+
+
+# --- notifications -----------------------------------------------------------
+
+
+def parse_subject_url(url: object) -> tuple[str, str, int, ItemType] | None:
+    """Split a notification `subject.url` into owner, repo, number and type.
+
+    `/repos/{owner}/{repo}/pulls/{number}` is a pull request;
+    `/repos/{owner}/{repo}/issues/{number}` is an issue. The URL is never
+    fetched — it is read for the reference it already contains.
+    """
+    if not isinstance(url, str):
+        return None
+    parts = [segment for segment in url.split("/") if segment]
+    if len(parts) < 5:
+        return None
+    kind, number_text = parts[-2], parts[-1]
+    if kind == "pulls":
+        item_type = ItemType.PR
+    elif kind == "issues":
+        item_type = ItemType.ISSUE
+    else:
+        return None
+    if not number_text.isdigit():
+        return None
+    try:
+        repos_at = len(parts) - 1 - parts[::-1].index("repos")
+    except ValueError:
+        return None
+    if repos_at + 2 >= len(parts):
+        return None
+    owner, repo = parts[repos_at + 1], parts[repos_at + 2]
+    return owner, repo, int(number_text), item_type
+
+
+@dataclass(frozen=True, slots=True)
+class NotificationTrigger:
+    """One notification, reduced to the item it names and why it arrived."""
+
+    owner: str
+    repo: str
+    number: int
+    item_type: ItemType
+    reason: str
+    thread_id: str
+    updated_at: datetime
+
+    @property
+    def identity(self) -> ItemIdentity:
+        return ItemIdentity.for_github(
+            self.owner, self.repo, self.number, self.item_type
+        )
+
+    @property
+    def is_team_mention(self) -> bool:
+        return self.reason == "team_mention"
+
+    @property
+    def is_review_requested(self) -> bool:
+        return self.reason == "review_requested"
+
+
+def parse_notification(raw: Mapping[str, object]) -> NotificationTrigger | None:
+    """One notification thread, or None when it names nothing this app tracks.
+
+    Discussions, releases, check suites and bare commits are skipped: they are
+    not items.
+    """
+    subject = raw.get("subject")
+    if not isinstance(subject, Mapping):
+        return None
+    if subject.get("type") not in _TRACKED_SUBJECT_TYPES:
+        return None
+    reference = parse_subject_url(subject.get("url"))
+    if reference is None:
+        return None
+    owner, repo, number, item_type = reference
+
+    updated_at = parse_timestamp(raw.get("updated_at"))
+    if updated_at is None:
+        return None
+    thread_id = raw.get("id")
+    reason = raw.get("reason")
+    return NotificationTrigger(
+        owner=owner,
+        repo=repo,
+        number=number,
+        item_type=item_type,
+        reason=reason if isinstance(reason, str) else "",
+        thread_id=str(thread_id) if thread_id is not None else "",
+        updated_at=updated_at,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class TeamMention:
+    """A mention that reached me through a team.
+
+    `MentionedEvent` does not fire for team mentions, so the notification is the
+    only evidence there is, and the thread id is the only stable thing on it.
+    The key is that id alone.
+
+    The thread's `updated_at` is deliberately not in the key. It moves every
+    time anything happens on the thread, so keying on it re-mints the same
+    mention on every refresh that touched the thread — re-arming the reason and
+    dragging a done item back with no new mention behind it.
+
+    The cost of that choice, accepted: a *second* team mention on the same
+    thread records nothing, because it is indistinguishable from a re-read of
+    the first. `occurred_at` is the thread's `updated_at` as it stood when the
+    mention was first seen — approximate, but written once and never revised.
+    """
+
+    thread_id: str
+    occurred_at: datetime
+
+    @property
+    def node_id(self) -> str:
+        return f"team_mention:{self.thread_id}"
+
+
+def team_mention_event(identity: ItemIdentity, mention: TeamMention) -> Event:
+    return github_event(
+        identity,
+        EventKind.MENTIONED,
+        mention.occurred_at,
+        mention.node_id,
+        payload={"via": "team", "thread_id": mention.thread_id},
+    )
+
+
+# --- item state --------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class ItemSnapshot:
+    """An issue or pull request as GraphQL last described it."""
+
+    node_id: str
+    owner: str
+    repo: str
+    number: int
+    item_type: ItemType
+    title: str | None
+    url: str | None
+    author: str | None
+    created_at: datetime | None
+    updated_at: datetime | None
+    closed_at: datetime | None
+    merged_at: datetime | None
+    is_open: bool
+    is_draft: bool = False
+    assignees: tuple[str, ...] = ()
+    requested_users: tuple[str, ...] = ()
+    requested_teams: tuple[str, ...] = ()
+
+    @property
+    def identity(self) -> ItemIdentity:
+        return ItemIdentity.for_github(
+            self.owner, self.repo, self.number, self.item_type
+        )
+
+    def assigned_to(self, viewer: str) -> bool:
+        return any(_is_me(login, viewer) for login in self.assignees)
+
+    def review_requested_of(self, viewer: str) -> bool:
+        return any(_is_me(login, viewer) for login in self.requested_users)
+
+
+def parse_item_node(node: Mapping[str, object] | None) -> ItemSnapshot | None:
+    """An `Issue` or `PullRequest` node. None for anything else, including the
+    nulls `nodes(ids:)` returns for ids that no longer resolve."""
+    if not isinstance(node, Mapping):
+        return None
+    typename = node.get("__typename")
+    if typename == "PullRequest":
+        item_type = ItemType.PR
+    elif typename == "Issue":
+        item_type = ItemType.ISSUE
+    else:
+        return None
+
+    node_id = node.get("id")
+    number = node.get("number")
+    repository = node.get("repository")
+    if not isinstance(node_id, str) or not isinstance(number, int):
+        return None
+    if not isinstance(repository, Mapping):
+        return None
+    owner = _login(repository.get("owner"))
+    name = repository.get("name")
+    if owner is None or not isinstance(name, str):
+        return None
+
+    state = node.get("state")
+    merged_at = parse_timestamp(node.get("mergedAt"))
+    closed_at = parse_timestamp(node.get("closedAt"))
+    is_open = state == "OPEN" if isinstance(state, str) else closed_at is None
+
+    return ItemSnapshot(
+        node_id=node_id,
+        owner=owner,
+        repo=name,
+        number=number,
+        item_type=item_type,
+        title=node.get("title") if isinstance(node.get("title"), str) else None,
+        url=node.get("url") if isinstance(node.get("url"), str) else None,
+        author=_login(node.get("author")),
+        created_at=parse_timestamp(node.get("createdAt")),
+        updated_at=parse_timestamp(node.get("updatedAt")),
+        closed_at=closed_at,
+        merged_at=merged_at,
+        is_open=is_open,
+        is_draft=bool(node.get("isDraft")),
+        assignees=_connection_logins(node.get("assignees")),
+        requested_users=_requested(node.get("reviewRequests"), "User"),
+        requested_teams=_requested(node.get("reviewRequests"), "Team"),
+    )
+
+
+def _connection_logins(raw: object) -> tuple[str, ...]:
+    if not isinstance(raw, Mapping):
+        return ()
+    nodes = raw.get("nodes")
+    if not isinstance(nodes, Sequence):
+        return ()
+    out = [_login(entry) for entry in nodes if isinstance(entry, Mapping)]
+    return tuple(login for login in out if login is not None)
+
+
+def _requested(raw: object, typename: str) -> tuple[str, ...]:
+    """Requested reviewers of one kind.
+
+    `requestedReviewer` is null for bots, mannequins and teams the token cannot
+    see, so every level is checked before it is read.
+    """
+    if not isinstance(raw, Mapping):
+        return ()
+    nodes = raw.get("nodes")
+    if not isinstance(nodes, Sequence):
+        return ()
+    out: list[str] = []
+    for entry in nodes:
+        if not isinstance(entry, Mapping):
+            continue
+        reviewer = entry.get("requestedReviewer")
+        if not isinstance(reviewer, Mapping):
+            continue
+        if reviewer.get("__typename") != typename:
+            continue
+        name = reviewer.get("login") if typename == "User" else reviewer.get(
+            "combinedSlug"
+        )
+        if isinstance(name, str) and name:
+            out.append(name)
+    return tuple(out)
+
+
+def events_from_snapshot(snapshot: ItemSnapshot, viewer: str) -> list[Event]:
+    """State-derived events: creation, current metadata, and close or merge.
+
+    The metadata event keys off the item's `updatedAt`, so an unchanged item
+    contributes nothing on the next refresh and a retitled one contributes one
+    new row.
+    """
+    identity = snapshot.identity
+    events: list[Event] = []
+
+    if snapshot.created_at is not None:
+        events.append(
+            github_event(
+                identity,
+                EventKind.ITEM_CREATED,
+                snapshot.created_at,
+                snapshot.node_id,
+                actor=snapshot.author,
+                by_me=_is_me(snapshot.author, viewer),
+                payload={
+                    "title": snapshot.title,
+                    "url": snapshot.url,
+                    "item_type": snapshot.item_type.value,
+                },
+            )
+        )
+
+    metadata_at = snapshot.updated_at or snapshot.created_at
+    if metadata_at is not None:
+        events.append(
+            github_event(
+                identity,
+                EventKind.ITEM_METADATA,
+                metadata_at,
+                f"{snapshot.node_id}:{_iso(metadata_at)}",
+                payload={
+                    "title": snapshot.title,
+                    "url": snapshot.url,
+                    "item_type": snapshot.item_type.value,
+                    "is_open": snapshot.is_open,
+                    "is_draft": snapshot.is_draft,
+                },
+            )
+        )
+
+    if snapshot.merged_at is not None:
+        events.append(
+            github_event(
+                identity,
+                EventKind.MERGED,
+                snapshot.merged_at,
+                f"{snapshot.node_id}:{_iso(snapshot.merged_at)}",
+            )
+        )
+    elif snapshot.closed_at is not None:
+        events.append(
+            github_event(
+                identity,
+                EventKind.CLOSED,
+                snapshot.closed_at,
+                f"{snapshot.node_id}:{_iso(snapshot.closed_at)}",
+            )
+        )
+    return events
+
+
+# --- timeline ----------------------------------------------------------------
+
+
+#: `payload["reviewer"]` spells a team with this prefix; anything else is a
+#: user login. Consumers of `github.review_requested` and
+#: `github.review_request_removed` read it back with `team_reviewer_slug`.
+TEAM_REVIEWER_PREFIX = "team:"
+
+
+def reviewer_name(typename: str | None, name: str | None) -> str | None:
+    """The `payload["reviewer"]` value for one reviewer.
+
+    A login as it stands, a team as `team:owner/slug`, and None when GitHub
+    would not name the reviewer at all — which is how a team invisible to this
+    token arrives.
+    """
+    if name is None:
+        return None
+    return f"{TEAM_REVIEWER_PREFIX}{name}" if typename == "Team" else name
+
+
+def team_reviewer_slug(reviewer: object) -> str | None:
+    """The team slug behind a `payload["reviewer"]`, or None for a user."""
+    if isinstance(reviewer, str) and reviewer.startswith(TEAM_REVIEWER_PREFIX):
+        return reviewer[len(TEAM_REVIEWER_PREFIX) :] or None
+    return None
+
+
+@dataclass(frozen=True, slots=True)
+class _Reviewer:
+    typename: str | None
+    name: str | None
+
+
+def _reviewer(raw: object) -> _Reviewer:
+    if not isinstance(raw, Mapping):
+        return _Reviewer(None, None)
+    typename = raw.get("__typename")
+    name = raw.get("login") if typename == "User" else raw.get("combinedSlug")
+    return _Reviewer(
+        typename if isinstance(typename, str) else None,
+        name if isinstance(name, str) else None,
+    )
+
+
+def events_from_timeline(
+    snapshot: ItemSnapshot,
+    nodes: Iterable[Mapping[str, object]],
+    viewer: str,
+    *,
+    review_request_attributed: bool = False,
+    team_requests_seen: Iterable[str] = (),
+) -> list[Event]:
+    """Translate one item's timeline items.
+
+    `review_requested`, `assigned` and `mentioned` are emitted only when they
+    target me: the evaluator does not filter, so anything emitted here becomes a
+    reason the item is on my list.
+
+    Team-routed review requests are the hard case, because the timeline never
+    says which team is mine. `review_request_attributed` — something else in
+    this refresh established that a review is requested of me here — is the only
+    evidence available, and it is used narrowly:
+
+    * A request naming a team falls back to it only when the timeline holds no
+      request aimed at me by name. One that does explains the attribution on its
+      own, and any team alongside it is somebody else's.
+    * A *removal* never falls back to it. Attribution says a review is wanted
+      from me; it says nothing about which team's request is being withdrawn, so
+      believing it lets a foreign team's removal cancel my real one. A team
+      removal is emitted only for a team whose request this tool already
+      recorded — `team_requests_seen` for earlier refreshes, plus whatever this
+      call emits as it goes.
+
+    `payload["reviewer"]` carries the user login, or the team's slug prefixed
+    `team:`, and is None when GitHub would not name the reviewer at all.
+    """
+    identity = snapshot.identity
+    events: list[Event] = []
+    entries = [node for node in nodes if isinstance(node, Mapping)]
+    my_teams = {slug.lower() for slug in team_requests_seen}
+    attributed = review_request_attributed and not _requests_me_by_name(
+        entries, viewer
+    )
+
+    for node in entries:
+        typename = node.get("__typename")
+        node_id = node.get("id")
+        node_id = node_id if isinstance(node_id, str) else None
+        at = parse_timestamp(node.get("createdAt"))
+
+        match typename:
+            case "IssueComment":
+                if node_id is None or at is None:
+                    continue
+                actor = _login(node.get("author"))
+                events.append(
+                    github_event(
+                        identity,
+                        EventKind.COMMENT,
+                        at,
+                        node_id,
+                        actor=actor,
+                        by_me=_is_me(actor, viewer),
+                    )
+                )
+
+            case "PullRequestReview":
+                submitted = parse_timestamp(node.get("submittedAt"))
+                if node_id is None or submitted is None:
+                    continue  # a pending review has not been submitted
+                actor = _login(node.get("author"))
+                state = node.get("state")
+                events.append(
+                    github_event(
+                        identity,
+                        EventKind.REVIEW,
+                        submitted,
+                        node_id,
+                        actor=actor,
+                        by_me=_is_me(actor, viewer),
+                        payload={"state": state} if isinstance(state, str) else None,
+                    )
+                )
+
+            case "PullRequestCommit":
+                commit = node.get("commit")
+                if node_id is None or not isinstance(commit, Mapping):
+                    continue
+                # `pushedDate` is dead, so the commit date is the best available
+                # stand-in for when the push happened.
+                committed = parse_timestamp(commit.get("committedDate"))
+                if committed is None:
+                    continue
+                # Both sides are read because either can be the one GitHub
+                # linked to an account: a rebase or a squash-merge keeps my
+                # authorship while somebody else commits it, and a commit I
+                # made under an email my account does not know resolves only
+                # through the committer. A commit whose *both* addresses are
+                # unlinked stays anonymous — nothing here can recover that.
+                author = _commit_user(commit.get("author"))
+                committer = _commit_user(commit.get("committer"))
+                actor = author or committer
+                events.append(
+                    github_event(
+                        identity,
+                        EventKind.PUSHED,
+                        committed,
+                        node_id,
+                        actor=actor,
+                        by_me=_is_me(author, viewer) or _is_me(committer, viewer),
+                        payload={"commit": commit.get("oid")},
+                    )
+                )
+
+            case "HeadRefForcePushedEvent":
+                if node_id is None or at is None:
+                    continue
+                actor = _login(node.get("actor"))
+                events.append(
+                    github_event(
+                        identity,
+                        EventKind.PUSHED,
+                        at,
+                        node_id,
+                        actor=actor,
+                        by_me=_is_me(actor, viewer),
+                        payload={"force": True},
+                    )
+                )
+
+            case "ReviewRequestedEvent" | "ReviewRequestRemovedEvent":
+                if node_id is None or at is None:
+                    continue
+                reviewer = _reviewer(node.get("requestedReviewer"))
+                removal = typename == "ReviewRequestRemovedEvent"
+                if not _targets_me(
+                    reviewer,
+                    viewer,
+                    attributed=attributed,
+                    removal=removal,
+                    my_teams=my_teams,
+                ):
+                    continue
+                if not removal and reviewer.typename == "Team" and reviewer.name:
+                    my_teams.add(reviewer.name.lower())
+                kind = (
+                    EventKind.REVIEW_REQUEST_REMOVED
+                    if removal
+                    else EventKind.REVIEW_REQUESTED
+                )
+                actor = _login(node.get("actor"))
+                events.append(
+                    github_event(
+                        identity,
+                        kind,
+                        at,
+                        node_id,
+                        actor=actor,
+                        by_me=_is_me(actor, viewer),
+                        payload={
+                            "reviewer_type": reviewer.typename,
+                            "reviewer": reviewer_name(reviewer.typename, reviewer.name),
+                        },
+                    )
+                )
+
+            case "AssignedEvent" | "UnassignedEvent":
+                if node_id is None or at is None:
+                    continue
+                assignee = _login(node.get("assignee"))
+                if not _is_me(assignee, viewer):
+                    continue
+                kind = (
+                    EventKind.ASSIGNED
+                    if typename == "AssignedEvent"
+                    else EventKind.UNASSIGNED
+                )
+                actor = _login(node.get("actor"))
+                events.append(
+                    github_event(
+                        identity,
+                        kind,
+                        at,
+                        node_id,
+                        actor=actor,
+                        by_me=_is_me(actor, viewer),
+                    )
+                )
+
+            case "MentionedEvent":
+                # `actor` on a MentionedEvent is the person mentioned, not the
+                # person who wrote the mention: matching it against the viewer
+                # finds my mentions without parsing any comment bodies. Whoever
+                # did the mentioning is not in the payload, so `actor` is left
+                # unset rather than filled in with me.
+                if node_id is None or at is None:
+                    continue
+                if not _is_me(_login(node.get("actor")), viewer):
+                    continue
+                events.append(
+                    github_event(identity, EventKind.MENTIONED, at, node_id)
+                )
+
+            case "ClosedEvent" | "MergedEvent" | "ReopenedEvent":
+                if at is None:
+                    continue
+                kind = {
+                    "ClosedEvent": EventKind.CLOSED,
+                    "MergedEvent": EventKind.MERGED,
+                    "ReopenedEvent": EventKind.REOPENED,
+                }[typename]
+                actor = _login(node.get("actor"))
+                events.append(
+                    github_event(
+                        identity,
+                        kind,
+                        at,
+                        f"{snapshot.node_id}:{_iso(at)}",
+                        actor=actor,
+                        by_me=_is_me(actor, viewer),
+                    )
+                )
+
+    return events
+
+
+def _targets_me(
+    reviewer: _Reviewer,
+    viewer: str,
+    *,
+    attributed: bool,
+    removal: bool,
+    my_teams: set[str],
+) -> bool:
+    """Whether a review request or its removal is one aimed at me.
+
+    A `User` reviewer is decided outright, in both directions. A `Team` reviewer
+    — or a null one, which is what a team this token cannot see looks like —
+    cannot be resolved from the timeline, so the two directions part company:
+    a request may fall back to attribution, a removal may only match a team this
+    tool has already recorded a request for. See `events_from_timeline`.
+    """
+    if reviewer.typename == "User":
+        return _is_me(reviewer.name, viewer)
+    if removal:
+        return reviewer.name is not None and reviewer.name.lower() in my_teams
+    return attributed
+
+
+def unattributed_team_request(
+    nodes: Iterable[Mapping[str, object]], events: Iterable[Event]
+) -> datetime | None:
+    """When the oldest unemitted team-routed review request in this window came.
+
+    A request naming a team is emitted only when something else established that
+    a review is wanted from me here. Without that evidence the window holds a
+    request this tool cannot yet call mine, and moving the item's timeline
+    watermark past it would put it beyond every later refresh — the one refresh
+    with notifications and search behind it included. Answering *when* is what
+    lets the watermark stop short of it instead.
+
+    None when every team-routed request in the window was emitted, which
+    includes a window that held none.
+    """
+    emitted = {
+        event.natural_key
+        for event in events
+        if event.kind is EventKind.REVIEW_REQUESTED
+    }
+    oldest: datetime | None = None
+    for node in nodes:
+        if not isinstance(node, Mapping):
+            continue
+        if node.get("__typename") != "ReviewRequestedEvent":
+            continue
+        # A null reviewer is a team this token cannot see, so it counts too.
+        if _reviewer(node.get("requestedReviewer")).typename == "User":
+            continue
+        node_id = node.get("id")
+        at = parse_timestamp(node.get("createdAt"))
+        if not isinstance(node_id, str) or at is None:
+            continue
+        if github_natural_key(EventKind.REVIEW_REQUESTED, node_id) in emitted:
+            continue
+        if oldest is None or at < oldest:
+            oldest = at
+    return oldest
+
+
+def _requests_me_by_name(
+    entries: Sequence[Mapping[str, object]], viewer: str
+) -> bool:
+    """Whether the timeline holds a review request naming me, not a team."""
+    for node in entries:
+        if node.get("__typename") != "ReviewRequestedEvent":
+            continue
+        reviewer = _reviewer(node.get("requestedReviewer"))
+        if reviewer.typename == "User" and _is_me(reviewer.name, viewer):
+            return True
+    return False
+
+
+def dedupe(events: Iterable[Event]) -> list[Event]:
+    """Drop repeats of a natural key, keeping the first.
+
+    Order matters at the call site: timeline-derived close and merge events come
+    first so the version that knows who did it survives, and the state-derived
+    fallback fills in only when the timeline window did not reach back that far.
+    """
+    seen: set[str] = set()
+    out: list[Event] = []
+    for event in events:
+        if event.natural_key in seen:
+            continue
+        seen.add(event.natural_key)
+        out.append(event)
+    return out

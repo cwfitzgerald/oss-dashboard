@@ -1,0 +1,20 @@
+<div class="modal-body" data-item-id="{{ item.item_id }}">
+  <div class="modal-head">
+    <h3>History{% if item.item_type != ItemType.TODO %} — {{ item_reference(item) }}{% endif %}</h3>
+    <button class="iconbtn" type="button" data-action="dismiss" aria-label="Dismiss">&times;</button>
+  </div>
+  <p class="sub">{{ item_title(item) }}</p>
+  {% if events %}
+  <ol class="history">
+    {% for event in events %}
+    <li{% if event.kind.is_tool %} class="tool"{% endif %}>
+      <span class="when">{{ format_when(event.occurred_at) }}</span>
+      <span class="what">{{ history_line(event) }}</span>
+    </li>
+    {% endfor %}
+  </ol>
+  {% else %}
+  <p class="sub">Nothing recorded yet.</p>
+  {% endif %}
+  <button class="act quiet" type="button" data-action="dismiss">Close</button>
+</div>

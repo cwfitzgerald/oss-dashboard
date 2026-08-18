@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="en"{% if theme_attr %} data-theme="{{ theme_attr }}"{% endif %}>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{% block title %}Maintainership{% endblock %}</title>
+<link rel="stylesheet" href="/static/app.css">
+<script>document.documentElement.classList.add('js');</script>
+</head>
+<body>
+
+<div class="topbar">
+  <div class="topbar-inner">
+    {{ icon("check-circle") }}
+    <h1>Maintainership</h1>
+    <span class="wait" id="ratelimit"></span>
+    {% block topbar_actions %}{% endblock %}
+  </div>
+</div>
+
+{% block body %}{% endblock %}
+
+<div class="scrim" id="scrim" hidden></div>
+<div class="modal" id="modal" role="dialog" aria-modal="true" hidden></div>
+
+<script src="/static/app.js" defer></script>
+</body>
+</html>

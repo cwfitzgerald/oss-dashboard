@@ -1,0 +1,111 @@
+{% set f = view.filters %}
+<div class="filters">
+
+  {% set state_all = f.states|length > 1 %}
+  {% set state_done = not state_all and ItemState.DONE in f.states %}
+  {% set state_active = not state_all and not state_done %}
+  <details class="dd">
+    <summary class="btn">State: {{ "done" if f.snooze_axis_active else ("all" if state_all else ("done" if state_done else "active")) }} <span class="caret"></span></summary>
+    <div class="menu">
+      <a class="mi{% if state_active and not f.snooze_axis_active %} on{% endif %}" href="?{{ set_query(view, 'state', None) }}">Active</a>
+      <a class="mi{% if state_done or f.snooze_axis_active %} on{% endif %}" href="?{{ set_query(view, 'state', 'done') }}">Done</a>
+      <a class="mi{% if state_all and not f.snooze_axis_active %} on{% endif %}" href="?{{ set_query(view, 'state', 'all') }}">All</a>
+    </div>
+  </details>
+
+  <details class="dd">
+    <summary class="btn">Snooze{% if f.snooze_axis_active %} <span class="badge">{{ f.snooze|length + (1 if f.waking_before else 0) }}</span>{% endif %} <span class="caret"></span></summary>
+    <div class="menu">
+      <a class="mi{% if SnoozeFilter.PENDING in f.snooze %} on{% endif %}" href="?{{ toggle_query(view, 'snooze', 'pending') }}">Has a pending wake</a>
+      <a class="mi{% if SnoozeFilter.PLAIN_DONE in f.snooze %} on{% endif %}" href="?{{ toggle_query(view, 'snooze', 'plain_done') }}">Plain done</a>
+      <form class="mi-form" method="get">
+        {{ hidden_inputs(view, ('waking_before',)) }}
+        <label>Waking before</label>
+        <input type="datetime-local" name="waking_before" value="{{ local_form_value(f.waking_before) }}">
+        <button class="btn" type="submit">Apply</button>
+      </form>
+      {% if f.snooze_axis_active %}<a class="mi quiet" href="?{{ set_query(view, 'state', None) }}">Clear snooze filter</a>{% endif %}
+    </div>
+  </details>
+
+  <details class="dd">
+    <summary class="btn">Priority{% if f.priorities %} <span class="badge">{{ f.priorities|length }}</span>{% endif %} <span class="caret"></span></summary>
+    <div class="menu">
+      {% for priority in PRIORITY_CHOICES %}
+      <a class="mi{% if priority in f.priorities %} on{% endif %}" href="?{{ toggle_query(view, 'priority', priority.value) }}">{{ priority_label(priority) }}</a>
+      {% endfor %}
+    </div>
+  </details>
+
+  <details class="dd">
+    <summary class="btn">Repository{% if f.repositories %} <span class="badge">{{ f.repositories|length }}</span>{% endif %} <span class="caret"></span></summary>
+    <div class="menu">
+      {% for repo in repositories %}
+      <a class="mi{% if repo.full_name|lower in f.repositories %} on{% endif %}" href="?{{ toggle_query(view, 'repo', repo.full_name|lower) }}">{{ repo.full_name }}</a>
+      {% endfor %}
+      <a class="mi{% if EXTERNAL_REPOSITORY_BUCKET in f.repositories %} on{% endif %}" href="?{{ toggle_query(view, 'repo', EXTERNAL_REPOSITORY_BUCKET) }}">external one-offs</a>
+    </div>
+  </details>
+
+  <details class="dd">
+    <summary class="btn">Repo kind{% if f.repo_kinds %} <span class="badge">{{ f.repo_kinds|length }}</span>{% endif %} <span class="caret"></span></summary>
+    <div class="menu">
+      {% for kind in [RepoKind.EXCLUSIVE, RepoKind.SHARED, RepoKind.EXTERNAL, RepoKind.NA] %}
+      <a class="mi{% if kind in f.repo_kinds %} on{% endif %}" href="?{{ toggle_query(view, 'kind', kind.value) }}">{{ kind.value }}</a>
+      {% endfor %}
+    </div>
+  </details>
+
+  <details class="dd">
+    <summary class="btn">Type{% if f.item_types %} <span class="badge">{{ f.item_types|length }}</span>{% endif %} <span class="caret"></span></summary>
+    <div class="menu">
+      <a class="mi{% if ItemType.PR in f.item_types %} on{% endif %}" href="?{{ toggle_query(view, 'type', 'pr') }}">PR</a>
+      <a class="mi{% if ItemType.ISSUE in f.item_types %} on{% endif %}" href="?{{ toggle_query(view, 'type', 'issue') }}">Issue</a>
+      <a class="mi{% if ItemType.TODO in f.item_types %} on{% endif %}" href="?{{ toggle_query(view, 'type', 'todo') }}">TODO</a>
+    </div>
+  </details>
+
+  <details class="dd">
+    <summary class="btn">Reason{% if f.reasons %} <span class="badge">{{ f.reasons|length }}</span>{% endif %} <span class="caret"></span></summary>
+    <div class="menu">
+      {% for reason in REASON_ORDER %}
+      <a class="mi{% if reason in f.reasons %} on{% endif %}" href="?{{ toggle_query(view, 'reason', reason.value) }}">{{ reason_label(reason) }}</a>
+      {% endfor %}
+    </div>
+  </details>
+
+  <details class="dd">
+    <summary class="btn">Waiting &gt;{% if f.waiting_longer_than %} <span class="badge">1</span>{% endif %} <span class="caret"></span></summary>
+    <div class="menu">
+      {% for label in WAITING_THRESHOLDS %}
+      <a class="mi{% if f.waiting_longer_than == WAITING_THRESHOLDS[label] %} on{% endif %}" href="?{{ set_query(view, 'waiting', label) }}">{{ label }}</a>
+      {% endfor %}
+      <a class="mi quiet" href="?{{ set_query(view, 'waiting', None) }}">Any</a>
+    </div>
+  </details>
+
+  <span class="spacer"></span>
+
+  <form method="get" class="search">
+    {{ hidden_inputs(view, ('q',)) }}
+    <input type="search" name="q" value="{{ f.title_contains or '' }}" placeholder="Title contains…" aria-label="Title contains">
+  </form>
+
+  <details class="dd keep">
+    <summary class="btn keep">Group: {{ view.group.value }} <span class="caret"></span></summary>
+    <div class="menu">
+      <a class="mi{% if view.group == GroupKey.PRIORITY %} on{% endif %}" href="?{{ set_query(view, 'group', 'priority') }}">Priority</a>
+      <a class="mi{% if view.group == GroupKey.REPOSITORY %} on{% endif %}" href="?{{ set_query(view, 'group', 'repository') }}">Repository</a>
+    </div>
+  </details>
+
+  <details class="dd keep">
+    <summary class="btn keep">Sort: {{ view.sort.value }} <span class="caret"></span></summary>
+    <div class="menu">
+      {% for key in [SortKey.PRIORITY, SortKey.REPOSITORY, SortKey.WAITING, SortKey.ARCHIVED] %}
+      <a class="mi{% if view.sort == key %} on{% endif %}" href="?{{ set_query(view, 'sort', key.value) }}">{{ key.value }}</a>
+      {% endfor %}
+    </div>
+  </details>
+
+</div>

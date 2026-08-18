@@ -1,0 +1,52 @@
+{% from "partials/menus.html" import remind_menu with context %}
+{% set href = item_href(item) %}
+<div class="modal-body" data-item-id="{{ item.item_id }}">
+  <div class="modal-head">
+    <h3>{% if href %}<a href="{{ href }}" target="_blank" rel="noopener">{{ item_reference(item) }}</a>{% else %}TODO{% endif %}</h3>
+    <button class="iconbtn" type="button" data-action="dismiss" aria-label="Dismiss">&times;</button>
+  </div>
+  <p class="sub">{{ item_title(item) }}</p>
+  {% set waited = item.waiting_for(now) %}
+  <p class="sub">
+    {% if href %}Opened in GitHub · {% endif %}
+    {% if item.reasons %}{% for reason in item.reasons %}{{ reason_label(reason) }}{% if not loop.last %}, {% endif %}{% endfor %}{% else %}no attention reasons{% endif %}
+    {% if waited is not none %} · waiting {{ format_waiting(waited) }}{% endif %}
+    {% if item.snooze %} · asleep until {{ format_when(item.snooze.wake_at) }}{% endif %}
+    {% if item.reminder %} · reminder {{ format_when(item.reminder.wake_at) }}{% endif %}
+  </p>
+
+  {% if item.state == ItemState.ACTIVE %}
+  <button class="act primary" type="button" data-action="done">Done</button>
+  {% else %}
+  <button class="act primary" type="button" data-action="reactivate">Reactivate</button>
+  {% endif %}
+  <div class="rowline">
+    <details class="dd">
+      <summary class="act">Snooze…</summary>
+      <div class="menu">
+        {% for preset in presets %}
+        <button type="button" class="mi" data-action="snooze" data-preset="{{ loop.index0 }}">{{ preset.label }}</button>
+        {% endfor %}
+        <form class="mi-form" data-action="snooze-explicit">
+          <label>Pick a date and time</label>
+          <input type="datetime-local" name="at" required>
+          <button class="btn" type="submit">Snooze</button>
+        </form>
+      </div>
+    </details>
+    {% if item.state == ItemState.ACTIVE %}
+    <details class="dd">
+      <summary class="act">Priority: {{ priority_label(item.priority) }}</summary>
+      <div class="menu">
+        {% for priority in PRIORITY_CHOICES %}
+        <button type="button" class="mi{% if priority == item.priority %} on{% endif %}" data-action="priority" data-priority="{{ priority.value }}">{{ priority_label(priority) }}</button>
+        {% endfor %}
+      </div>
+    </details>
+    {% else %}
+    {{ remind_menu(item, presets, dd_class="dd", summary_class="act", label="Remind me…") }}
+    {% endif %}
+  </div>
+
+  <button class="act quiet" type="button" data-action="dismiss">Dismiss</button>
+</div>

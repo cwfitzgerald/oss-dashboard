@@ -1,0 +1,916 @@
+"""Orchestration over the store and the evaluator.
+
+Thin by design: it appends events, projects them, and publishes what changed.
+Every rule lives in `evaluate`; every write lives in `store`.
+
+Nothing here contacts GitHub. `record_observed` is where the GitHub layer hands
+over what a refresh saw, and it is the only way observed activity enters the log.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass
+from datetime import datetime, time, timedelta, timezone
+from enum import StrEnum
+
+from .bus import Bus, Message
+from .config import Config
+from .evaluate import Projection, ReminderInfo, SnoozeInfo, evaluate
+from .events import (
+    PRIORITY_ORDER,
+    REMINDER_ENDING_KINDS,
+    SNOOZE_ENDING_KINDS,
+    AttentionReason,
+    Event,
+    EventKind,
+    ItemIdentity,
+    ItemState,
+    ItemType,
+    Priority,
+    RepoKind,
+    repo_kind_change_natural_key,
+    tool_event,
+    utcnow,
+)
+from .routing import GitHubRef
+from .snooze import SnoozePreset, resolve_preset
+from .store import Store
+
+__all__ = [
+    "EXTERNAL_REPOSITORY_BUCKET",
+    "REPO_KINDS_KEY",
+    "TOPIC_ITEM",
+    "TOPIC_REFRESH",
+    "WAITING_THRESHOLDS",
+    "Filters",
+    "GroupKey",
+    "ItemGroup",
+    "Service",
+    "SnoozeFilter",
+    "SortKey",
+    "Wake",
+    "WakeKind",
+]
+
+#: Bus topics published by this module. Refresh progress uses TOPIC_REFRESH and
+#: is published by the GitHub layer, not here.
+TOPIC_ITEM = "item"
+TOPIC_REFRESH = "refresh"
+
+#: Repository filter value for items in repos that are not configured.
+EXTERNAL_REPOSITORY_BUCKET = "external"
+
+#: Where the configured kind of each repository was last seen, so a change made
+#: while nothing was running is noticed on the next boot. Beside the log, not in
+#: it: the log holds what happened to items, this holds what the tool last read.
+REPO_KINDS_KEY = "config:repo_kinds"
+
+#: The "waiting longer than" filter offers exactly these.
+WAITING_THRESHOLDS: dict[str, timedelta] = {
+    "1d": timedelta(days=1),
+    "3d": timedelta(days=3),
+    "1w": timedelta(weeks=1),
+}
+
+
+class SnoozeFilter(StrEnum):
+    """Snooze axis. Any value here implies done and overrides the State axis."""
+
+    PENDING = "pending"  # has a pending wake
+    PLAIN_DONE = "plain_done"  # done with no pending wake
+
+
+class SortKey(StrEnum):
+    PRIORITY = "priority"
+    REPOSITORY = "repository"
+    WAITING = "waiting"
+    ARCHIVED = "archived"
+
+
+class GroupKey(StrEnum):
+    PRIORITY = "priority"
+    REPOSITORY = "repository"
+
+
+@dataclass(frozen=True, slots=True)
+class Filters:
+    """One filter selection. Axes combine with AND, values within an axis with OR.
+
+    An empty set on an axis means "no constraint on this axis".
+    """
+
+    states: frozenset[ItemState] = frozenset({ItemState.ACTIVE})
+    snooze: frozenset[SnoozeFilter] = frozenset()
+    waking_before: datetime | None = None
+    priorities: frozenset[Priority] = frozenset()
+    repositories: frozenset[str] = frozenset()
+    repo_kinds: frozenset[RepoKind] = frozenset()
+    item_types: frozenset[ItemType] = frozenset()
+    reasons: frozenset[AttentionReason] = frozenset()
+    waiting_longer_than: timedelta | None = None
+    title_contains: str | None = None
+
+    @property
+    def snooze_axis_active(self) -> bool:
+        return bool(self.snooze) or self.waking_before is not None
+
+
+@dataclass(frozen=True, slots=True)
+class ItemGroup:
+    label: str
+    key: str
+    items: tuple[Projection, ...]
+
+
+class WakeKind(StrEnum):
+    SNOOZE = "snooze"
+    REMINDER = "reminder"
+
+
+@dataclass(frozen=True, slots=True)
+class Wake:
+    """One local timer that came due and was processed."""
+
+    item_id: str
+    wake_at: datetime
+    projection: Projection
+    kind: WakeKind = WakeKind.SNOOZE
+
+
+class Service:
+    def __init__(
+        self,
+        store: Store,
+        config: Config,
+        bus: Bus | None = None,
+        clock: Callable[[], datetime] = utcnow,
+    ) -> None:
+        self._store = store
+        self._config = config
+        self._bus = bus
+        self._clock = clock
+
+    @property
+    def store(self) -> Store:
+        return self._store
+
+    @property
+    def config(self) -> Config:
+        return self._config
+
+    @property
+    def bus(self) -> Bus | None:
+        return self._bus
+
+    def now(self) -> datetime:
+        return self._clock()
+
+    def reload_config(self, config: Config) -> None:
+        """Swap in a re-read configuration. Projections re-derive on next read.
+
+        Repository kinds are reconciled here, so a kind changed on the settings
+        screen is recorded against the items in that repo at the moment it
+        changes rather than waiting for the next boot.
+        """
+        self._config = config
+        self.reconcile_repo_kinds()
+
+    # -- reading --------------------------------------------------------------
+
+    def projection(self, item_id: str, now: datetime | None = None) -> Projection | None:
+        identity = self._store.get_item(item_id)
+        if identity is None:
+            return None
+        return evaluate(
+            identity, self._store.events_for(item_id), self._config, now or self.now()
+        )
+
+    def projections(self, now: datetime | None = None) -> list[Projection]:
+        """Project every tracked item. One pass over the log."""
+        moment = now or self.now()
+        grouped = self._store.events_by_item()
+        out: list[Projection] = []
+        for identity in self._store.list_items():
+            out.append(
+                evaluate(
+                    identity, grouped.get(identity.item_id, []), self._config, moment
+                )
+            )
+        return out
+
+    def history(self, item_id: str) -> list[Event]:
+        """The item's event log, oldest first. The history modal is a view of this."""
+        return self._store.events_for(item_id)
+
+    # -- in-tool actions ------------------------------------------------------
+
+    def add_manual_item(self, text: str, now: datetime | None = None) -> Projection:
+        """Add a plain TODO, stored verbatim."""
+        moment = now or self.now()
+        identity = self._store.ensure_item(ItemIdentity.for_todo())
+        self._append(
+            tool_event(identity, EventKind.ITEM_ADDED, moment, payload={"text": text})
+        )
+        return self._publish(identity.item_id, moment)
+
+    def add_github_item(
+        self,
+        ref: GitHubRef,
+        now: datetime | None = None,
+        title: str | None = None,
+    ) -> Projection:
+        """Track a GitHub item I named by hand.
+
+        Adds nothing but the in-tool event: this never contacts GitHub. The
+        item's title, type, author and activity arrive as observed events,
+        whether from the single-item fetch the caller may run next or from a
+        later refresh. The add stands either way.
+        """
+        moment = now or self.now()
+        identity = self._store.ensure_item(
+            ItemIdentity.for_github(ref.owner, ref.name, ref.number, ref.item_type)
+        )
+        payload: dict[str, object] = {"reference": str(ref)}
+        if title is not None:
+            payload["title"] = title
+        self._append(
+            tool_event(identity, EventKind.ITEM_ADDED, moment, payload=payload)
+        )
+        return self._publish(identity.item_id, moment)
+
+    def mark_done(self, item_id: str, now: datetime | None = None) -> Projection:
+        moment = now or self.now()
+        identity = self._require(item_id)
+        self._append(tool_event(identity, EventKind.MARKED_DONE, moment))
+        return self._publish(item_id, moment)
+
+    def snooze(
+        self, item_id: str, wake_at: datetime, now: datetime | None = None
+    ) -> Projection:
+        """Snooze until an absolute instant.
+
+        The instant is stored as given; it is never re-resolved. This marks the
+        item done without advancing the dismissal watermark, so it returns
+        carrying its original attention reasons.
+
+        A wake time that has already passed is refused. Such a snooze is due the
+        moment it is written and never stops being due, so the timer would wake
+        it again on every pass and the log would grow without bound.
+        """
+        moment = now or self.now()
+        if wake_at <= moment:
+            raise ValueError("the wake time must be in the future")
+        identity = self._require(item_id)
+        current = self.projection(item_id, moment)
+        priority = current.priority if current is not None else Priority.TRIAGE
+        self._append(
+            tool_event(
+                identity,
+                EventKind.SNOOZED,
+                moment,
+                payload={
+                    "wake_at": wake_at.isoformat(),
+                    "priority": priority.value,
+                },
+            )
+        )
+        return self._publish(item_id, moment)
+
+    def snooze_with_preset(
+        self,
+        item_id: str,
+        preset: SnoozePreset,
+        now: datetime | None = None,
+        default_wake_time: time | None = None,
+    ) -> Projection:
+        """Resolve a preset against the clock and snooze to the resulting instant."""
+        moment = now or self.now()
+        wake_at = resolve_preset(
+            preset,
+            moment,
+            default_wake_time=default_wake_time or self._config.default_wake_time,
+        )
+        return self.snooze(item_id, wake_at, now=moment)
+
+    def set_reminder(
+        self,
+        item_id: str,
+        wake_at: datetime,
+        *,
+        also_snooze: bool = False,
+        now: datetime | None = None,
+    ) -> Projection:
+        """Schedule the item to become active at an absolute instant.
+
+        Where a snooze suppresses, this guarantees a return: it fires whatever
+        the item's state, marking it done does not call it off, and only
+        cancelling it or setting another ends it early. It suppresses nothing,
+        so activity can still bring the item back sooner, and it fires through a
+        standing snooze, ending the suppression that snooze had left.
+
+        `also_snooze` applies both — quiet until the instant, a guaranteed
+        return at it — by writing the snooze alongside the reminder.
+
+        A time that has already passed is refused, for the same reason a snooze
+        into the past is: it would be due the moment it is written.
+        """
+        moment = now or self.now()
+        if wake_at <= moment:
+            raise ValueError("the reminder time must be in the future")
+        identity = self._require(item_id)
+        if also_snooze:
+            current = self.projection(item_id, moment)
+            priority = current.priority if current is not None else Priority.TRIAGE
+            self._append(
+                tool_event(
+                    identity,
+                    EventKind.SNOOZED,
+                    moment,
+                    payload={
+                        "wake_at": wake_at.isoformat(),
+                        "priority": priority.value,
+                    },
+                )
+            )
+        self._append(
+            tool_event(
+                identity,
+                EventKind.REMINDER_SET,
+                moment,
+                payload={
+                    "wake_at": wake_at.isoformat(),
+                    "also_snooze": bool(also_snooze),
+                },
+            )
+        )
+        return self._publish(item_id, moment)
+
+    def set_reminder_with_preset(
+        self,
+        item_id: str,
+        preset: SnoozePreset,
+        *,
+        also_snooze: bool = False,
+        now: datetime | None = None,
+        default_wake_time: time | None = None,
+    ) -> Projection:
+        """Resolve a preset against the clock and remind at the resulting instant.
+
+        The remind-me menu offers the snooze presets, so this resolves them the
+        same way: once, now, to a stored instant that is never re-resolved.
+        """
+        moment = now or self.now()
+        wake_at = resolve_preset(
+            preset,
+            moment,
+            default_wake_time=default_wake_time or self._config.default_wake_time,
+        )
+        return self.set_reminder(
+            item_id, wake_at, also_snooze=also_snooze, now=moment
+        )
+
+    def cancel_reminder(self, item_id: str, now: datetime | None = None) -> Projection:
+        """Call off a pending reminder.
+
+        Only the reminder: a snooze written alongside it keeps its own
+        suppression, which is the thing I asked for separately. With nothing
+        pending this writes nothing.
+        """
+        moment = now or self.now()
+        identity = self._require(item_id)
+        if _open_reminder(self._store.events_for(item_id)) is not None:
+            self._append(tool_event(identity, EventKind.REMINDER_CANCELLED, moment))
+        return self._publish(item_id, moment)
+
+    def set_priority(
+        self, item_id: str, priority: Priority, now: datetime | None = None
+    ) -> Projection:
+        moment = now or self.now()
+        identity = self._require(item_id)
+        self._append(
+            tool_event(
+                identity,
+                EventKind.PRIORITY_CHANGED,
+                moment,
+                payload={"priority": Priority(priority).value},
+            )
+        )
+        return self._publish(item_id, moment)
+
+    def make_active(self, item_id: str, now: datetime | None = None) -> Projection:
+        """Put a done item back on the list, at Triage."""
+        moment = now or self.now()
+        identity = self._require(item_id)
+        self._append(tool_event(identity, EventKind.MADE_ACTIVE, moment))
+        return self._publish(item_id, moment)
+
+    # -- repository kinds -----------------------------------------------------
+
+    def record_repo_kind_change(
+        self,
+        owner: str,
+        name: str,
+        kind: RepoKind | str,
+        now: datetime | None = None,
+    ) -> list[Projection]:
+        """Record a repository's new kind against every item tracked in it.
+
+        Contacts nothing. A repo becoming exclusive arms the sweep on the open
+        items already tracked: the event is later in the log than any watermark
+        written while the repo was still shared, so it reaches items the tool
+        had settled, and the waiting clock still runs from each item's creation.
+        Becoming anything else retires the pill and leaves the item where it is.
+        """
+        moment = now or self.now()
+        resolved = RepoKind(kind)
+        full_name = f"{owner.lower()}/{name.lower()}"
+        out: list[Projection] = []
+        for identity in self._store.items_in_repo(owner, name):
+            self._append(
+                tool_event(
+                    identity,
+                    EventKind.REPO_KIND_CHANGED,
+                    moment,
+                    payload={"kind": resolved.value, "repository": full_name},
+                    natural_key=repo_kind_change_natural_key(
+                        identity.item_id, resolved, moment
+                    ),
+                )
+            )
+            out.append(self._publish(identity.item_id, moment))
+        return out
+
+    def reconcile_repo_kinds(self, now: datetime | None = None) -> list[Projection]:
+        """Catch up on repository kinds that moved while nothing was running.
+
+        Reads the configuration and the log and contacts nothing, so it is safe
+        on startup. The first run over a database written before kinds were
+        recorded is the repair: every configured exclusive repo records its
+        kind, which recovers the items settled back when it was not exclusive.
+        """
+        moment = now or self.now()
+        recorded = self._recorded_repo_kinds()
+        current = {
+            repo.full_name.lower(): repo.kind.value
+            for repo in self._config.repositories
+        }
+        changed: list[Projection] = []
+        for full_name, kind in current.items():
+            was = recorded.get(full_name)
+            if was == kind:
+                continue
+            if was is None and kind != RepoKind.EXCLUSIVE.value:
+                # Nothing to repair: a repo that has only ever been shared armed
+                # no sweep, so there is no pill to retire and none to arm.
+                continue
+            changed.extend(self._record_kind_of(full_name, RepoKind(kind), moment))
+        for full_name, kind in recorded.items():
+            # Dropping a repo from the configuration drops its exclusivity, so
+            # its sweep pills retire. Nothing else about a removal reaches the log.
+            if full_name in current or kind != RepoKind.EXCLUSIVE.value:
+                continue
+            changed.extend(
+                self._record_kind_of(full_name, RepoKind.EXTERNAL, moment)
+            )
+        self._store.set_fetch_state(REPO_KINDS_KEY, json.dumps(current, sort_keys=True))
+        return changed
+
+    def _record_kind_of(
+        self, full_name: str, kind: RepoKind, moment: datetime
+    ) -> list[Projection]:
+        owner, _, name = full_name.partition("/")
+        return self.record_repo_kind_change(owner, name, kind, now=moment)
+
+    def _recorded_repo_kinds(self) -> dict[str, str]:
+        raw = self._store.get_fetch_state(REPO_KINDS_KEY)
+        if not raw:
+            return {}
+        try:
+            loaded = json.loads(raw)
+        except ValueError:
+            return {}
+        if not isinstance(loaded, dict):
+            return {}
+        return {str(key): str(value) for key, value in loaded.items()}
+
+    # -- observed GitHub activity ---------------------------------------------
+
+    def record_observed(
+        self,
+        identity: ItemIdentity,
+        events: Sequence[Event],
+        now: datetime | None = None,
+    ) -> Projection:
+        """Record what a refresh saw for one item.
+
+        Duplicate natural keys are dropped, so calling this again with the same
+        observations changes nothing.
+
+        Whether the item was done before the batch is what decides the synthetic
+        watermark. A done item returns only for a trigger nothing answered, so
+        one that ends the batch on the list with nothing outstanding never really
+        returned: it is written done at `now`, which is also how an item seen for
+        the first time and needing nothing arrives done. An item that was already
+        on the list keeps its place — observed activity settles its reasons and
+        its clock but never takes it off.
+        """
+        moment = now or self.now()
+        stored_identity = self._store.ensure_item(identity)
+        if (
+            identity.item_type is not None
+            and stored_identity.item_type is not identity.item_type
+        ):
+            # The stored type may be what an `/issues/N` URL claimed. GitHub has
+            # now said what the item is, and that outranks the claim.
+            stored_identity = (
+                self._store.update_item_type(identity.item_id, identity.item_type)
+                or stored_identity
+            )
+        was_done = self._was_done(stored_identity, moment)
+        self._store.append_many(events)
+        projection = evaluate(
+            stored_identity,
+            self._store.events_for(stored_identity.item_id),
+            self._config,
+            moment,
+        )
+        if was_done and _needs_synthetic_watermark(projection):
+            self._store.append(
+                tool_event(stored_identity, EventKind.SYNTHETIC_DONE, moment)
+            )
+            projection = evaluate(
+                stored_identity,
+                self._store.events_for(stored_identity.item_id),
+                self._config,
+                moment,
+            )
+        self._publish_projection(projection)
+        return projection
+
+    def _was_done(self, identity: ItemIdentity, moment: datetime) -> bool:
+        """Whether the item was off the list before this batch.
+
+        An item with no events at all is done: it has never been evaluated, so
+        nothing has ever put it on the list.
+        """
+        before = evaluate(
+            identity, self._store.events_for(identity.item_id), self._config, moment
+        )
+        return before.state is ItemState.DONE and before.snooze is None
+
+    # -- local timers ---------------------------------------------------------
+
+    def due_snoozes(self, now: datetime | None = None) -> list[tuple[str, SnoozeInfo]]:
+        """Snoozes whose wake time has passed and that have not been woken yet."""
+        moment = now or self.now()
+        return [
+            (item_id, info)
+            for item_id, events in self._store.events_by_item().items()
+            if (info := _open_snooze(events)) is not None and info.wake_at <= moment
+        ]
+
+    def due_reminders(
+        self, now: datetime | None = None
+    ) -> list[tuple[str, ReminderInfo]]:
+        """Reminders whose time has passed and that have not fired yet."""
+        moment = now or self.now()
+        return [
+            (item_id, info)
+            for item_id, events in self._store.events_by_item().items()
+            if (info := _open_reminder(events)) is not None and info.wake_at <= moment
+        ]
+
+    def next_wake_at(self, now: datetime | None = None) -> datetime | None:
+        """The earliest future snooze wake or reminder, for whoever owns the timer.
+
+        This module does not run a timer. Nothing here is on a schedule.
+        """
+        moment = now or self.now()
+        wakes: list[datetime] = []
+        for events in self._store.events_by_item().values():
+            for info in (_open_snooze(events), _open_reminder(events)):
+                if info is not None and info.wake_at > moment:
+                    wakes.append(info.wake_at)
+        return min(wakes) if wakes else None
+
+    def process_due_wakes(self, now: datetime | None = None) -> list[Wake]:
+        """Fire every local timer whose instant has passed and report what changed.
+
+        Local only: neither a snooze wake nor a reminder needs an API call.
+        Repeating this is a no-op because both are recorded in the log.
+
+        Snoozes go first, so an item holding both — what the remind-me "also
+        snooze" switch writes — returns from its snooze before the reminder
+        looks at it, exactly as the projection folds the two.
+        """
+        moment = now or self.now()
+        due: list[tuple[WakeKind, str, datetime]] = [
+            (WakeKind.SNOOZE, item_id, info.wake_at)
+            for item_id, info in self.due_snoozes(moment)
+        ]
+        due += [
+            (WakeKind.REMINDER, item_id, info.wake_at)
+            for item_id, info in self.due_reminders(moment)
+        ]
+        woken: list[Wake] = []
+        for kind, item_id, wake_at in due:
+            identity = self._require(item_id)
+            self._store.append(
+                tool_event(
+                    identity,
+                    _WAKE_EVENT_KINDS[kind],
+                    wake_at,
+                    payload={"wake_at": wake_at.isoformat()},
+                )
+            )
+            woken.append(
+                Wake(
+                    item_id=item_id,
+                    wake_at=wake_at,
+                    projection=self._publish(item_id, moment),
+                    kind=kind,
+                )
+            )
+        return woken
+
+    def process_due_snoozes(self, now: datetime | None = None) -> list[Wake]:
+        """The name the web layer's timer calls; both timers, one pass."""
+        return self.process_due_wakes(now)
+
+    # -- filtering, sorting, grouping -----------------------------------------
+
+    def matches(
+        self, projection: Projection, filters: Filters, now: datetime | None = None
+    ) -> bool:
+        return _matches(projection, filters, now or self.now())
+
+    def filter_items(
+        self,
+        projections: Iterable[Projection],
+        filters: Filters,
+        now: datetime | None = None,
+    ) -> list[Projection]:
+        moment = now or self.now()
+        return [p for p in projections if _matches(p, filters, moment)]
+
+    def sort_items(
+        self,
+        projections: Iterable[Projection],
+        key: SortKey = SortKey.WAITING,
+        *,
+        descending: bool = False,
+        now: datetime | None = None,
+    ) -> list[Projection]:
+        """Sort for display.
+
+        Triage sorts highest, longest-waiting sorts first, and `ARCHIVED` sorts
+        most-recently-acted-on first — the archive default. `descending` reverses
+        whichever order the key produces.
+        """
+        del now
+        items = list(projections)
+        match key:
+            case SortKey.PRIORITY:
+                items.sort(key=lambda p: (PRIORITY_ORDER[p.priority], _waiting_key(p)))
+            case SortKey.REPOSITORY:
+                items.sort(key=lambda p: (_repository_key(p), _waiting_key(p)))
+            case SortKey.WAITING:
+                items.sort(key=_waiting_key)
+            case SortKey.ARCHIVED:
+                items.sort(key=_archive_key, reverse=True)
+        if descending:
+            items.reverse()
+        return items
+
+    def group_items(
+        self,
+        projections: Iterable[Projection],
+        key: GroupKey = GroupKey.PRIORITY,
+    ) -> list[ItemGroup]:
+        items = list(projections)
+        groups: dict[str, list[Projection]] = {}
+        labels: dict[str, str] = {}
+        for projection in items:
+            match key:
+                case GroupKey.PRIORITY:
+                    group_key = projection.priority.value
+                    label = projection.priority.value.capitalize()
+                case GroupKey.REPOSITORY:
+                    group_key = (
+                        projection.identity.full_name or EXTERNAL_REPOSITORY_BUCKET
+                    )
+                    label = group_key
+                case _:  # pragma: no cover - GroupKey is closed
+                    raise ValueError(f"unknown group key {key!r}")
+            groups.setdefault(group_key, []).append(projection)
+            labels[group_key] = label
+
+        if key is GroupKey.PRIORITY:
+            order = sorted(groups, key=lambda k: PRIORITY_ORDER[Priority(k)])
+        else:
+            order = sorted(groups)
+        return [
+            ItemGroup(label=labels[k], key=k, items=tuple(groups[k])) for k in order
+        ]
+
+    # -- internals ------------------------------------------------------------
+
+    def _require(self, item_id: str) -> ItemIdentity:
+        identity = self._store.get_item(item_id)
+        if identity is None:
+            raise KeyError(f"no such item: {item_id}")
+        return identity
+
+    def _append(self, event: Event) -> Event | None:
+        return self._store.append(event)
+
+    def _publish(self, item_id: str, now: datetime) -> Projection:
+        projection = self.projection(item_id, now)
+        if projection is None:  # pragma: no cover - item guaranteed to exist
+            raise KeyError(f"no such item: {item_id}")
+        self._publish_projection(projection)
+        return projection
+
+    def _publish_projection(self, projection: Projection) -> None:
+        if self._bus is not None:
+            self._bus.publish(
+                Message(topic=TOPIC_ITEM, payload=projection, meta={"item_id": projection.item_id})
+            )
+
+
+# --- helpers -----------------------------------------------------------------
+
+_WAKE_EVENT_KINDS: dict[WakeKind, EventKind] = {
+    WakeKind.SNOOZE: EventKind.SNOOZE_WOKE,
+    WakeKind.REMINDER: EventKind.REMINDER_FIRED,
+}
+
+
+def _needs_synthetic_watermark(projection: Projection) -> bool:
+    """Whether an item that was done needs writing done again at this evaluation.
+
+    Only for an item with nothing outstanding: either it came back on the list
+    for triggers that turned out to be answered, or it has never been dismissed
+    at all. An item that ends done at a real watermark — closed, merged, already
+    marked — keeps that watermark and its place in the archive.
+    """
+    if projection.reasons or projection.snooze is not None:
+        return False
+    return (
+        projection.state is ItemState.ACTIVE
+        or projection.dismissal_watermark is None
+    )
+
+
+def _open_snooze(events: Sequence[Event]) -> SnoozeInfo | None:
+    """The snooze in force at the end of `events`, whether or not it is due.
+
+    Anything that marks the item done, an explicit wake, putting the item back
+    on the list by hand, or a reminder firing through it ends it. `evaluate`
+    reads the log the same way, so the timer and the projection never disagree
+    about which snooze is live.
+    """
+    ordered = sorted(events, key=lambda e: (e.occurred_at, e.seq or 0))
+    info: SnoozeInfo | None = None
+    priority = Priority.TRIAGE
+    for event in ordered:
+        match event.kind:
+            case EventKind.PRIORITY_CHANGED:
+                raw = event.payload.get("priority")
+                if isinstance(raw, str):
+                    try:
+                        priority = Priority(raw)
+                    except ValueError:
+                        pass
+            case EventKind.SNOOZED:
+                raw_wake = event.payload.get("wake_at")
+                if not isinstance(raw_wake, str):
+                    continue
+                try:
+                    wake_at = datetime.fromisoformat(raw_wake)
+                except ValueError:
+                    continue
+                raw_priority = event.payload.get("priority")
+                preserved = priority
+                if isinstance(raw_priority, str):
+                    try:
+                        preserved = Priority(raw_priority)
+                    except ValueError:
+                        pass
+                info = SnoozeInfo(
+                    snoozed_at=event.occurred_at,
+                    wake_at=wake_at,
+                    preserved_priority=preserved,
+                )
+            case kind if kind in SNOOZE_ENDING_KINDS:
+                info = None
+    return info
+
+
+def _open_reminder(events: Sequence[Event]) -> ReminderInfo | None:
+    """The reminder in force at the end of `events`, whether or not it is due.
+
+    Only firing or cancelling ends one, and a later set supersedes an earlier.
+    Marking the item done deliberately does not: a reminder guarantees a return.
+    `evaluate` reads the log the same way, so the timer and the projection never
+    disagree about which reminder is live.
+    """
+    ordered = sorted(events, key=lambda e: (e.occurred_at, e.seq or 0))
+    info: ReminderInfo | None = None
+    for event in ordered:
+        if event.kind is EventKind.REMINDER_SET:
+            raw = event.payload.get("wake_at")
+            if not isinstance(raw, str):
+                continue
+            try:
+                wake_at = datetime.fromisoformat(raw)
+            except ValueError:
+                continue
+            info = ReminderInfo(
+                set_at=event.occurred_at,
+                wake_at=wake_at,
+                also_snooze=bool(event.payload.get("also_snooze", False)),
+            )
+        elif event.kind in REMINDER_ENDING_KINDS:
+            info = None
+    return info
+
+
+_FAR_PAST = datetime.min.replace(tzinfo=timezone.utc)
+_FAR_FUTURE = datetime.max.replace(tzinfo=timezone.utc)
+
+
+def _repository_key(projection: Projection) -> str:
+    # No repo sorts last; "￿" is above any owner/name.
+    return projection.identity.full_name or "￿"
+
+
+def _waiting_key(projection: Projection) -> datetime:
+    """Longest-waiting first; items nobody is waiting on go last."""
+    return projection.waiting_since or _FAR_FUTURE
+
+
+def _archive_key(projection: Projection) -> datetime:
+    return projection.archive_sort_at or _FAR_PAST
+
+
+def _matches(projection: Projection, filters: Filters, now: datetime) -> bool:
+    if filters.snooze_axis_active:
+        # Any snooze value implies done and overrides a conflicting State
+        # selection rather than intersecting to nothing. Within the axis the
+        # values are alternatives, as on every other axis.
+        if projection.state is not ItemState.DONE:
+            return False
+        snooze = projection.snooze
+        selected = (
+            (SnoozeFilter.PENDING in filters.snooze and snooze is not None)
+            or (SnoozeFilter.PLAIN_DONE in filters.snooze and snooze is None)
+            or (
+                filters.waking_before is not None
+                and snooze is not None
+                and snooze.wake_at < filters.waking_before
+            )
+        )
+        if not selected:
+            return False
+    elif filters.states and projection.state not in filters.states:
+        return False
+
+    if filters.priorities and projection.priority not in filters.priorities:
+        return False
+
+    if filters.repositories:
+        full_name = projection.identity.full_name
+        bucket = full_name if full_name is not None else None
+        configured = bucket is not None and projection.repo_kind in (
+            RepoKind.EXCLUSIVE,
+            RepoKind.SHARED,
+        )
+        selected = (bucket in filters.repositories) if configured else False
+        if not selected and projection.repo_kind is RepoKind.EXTERNAL:
+            selected = EXTERNAL_REPOSITORY_BUCKET in filters.repositories
+        if not selected:
+            return False
+
+    if filters.repo_kinds and projection.repo_kind not in filters.repo_kinds:
+        return False
+
+    if filters.item_types and projection.item_type not in filters.item_types:
+        return False
+
+    if filters.reasons and not (set(projection.reasons) & filters.reasons):
+        return False
+
+    if filters.waiting_longer_than is not None:
+        waited = projection.waiting_for(now)
+        if waited is None or waited < filters.waiting_longer_than:
+            return False
+
+    if filters.title_contains:
+        haystack = (projection.title or projection.text or "").lower()
+        if filters.title_contains.lower() not in haystack:
+            return False
+
+    return True
