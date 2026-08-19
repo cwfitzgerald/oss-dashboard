@@ -77,8 +77,8 @@
     <button class="btn primary" type="submit">Add repository</button>
   </form>
 
-  <h2>Snooze presets</h2>
-  <p class="note">The row menu offers these in order, and always an explicit date and time as well. A preset resolves when you snooze; editing one never moves anything already asleep.</p>
+  <h2>Time presets</h2>
+  <p class="note">The snooze and remind-me menus offer these in order, and always an explicit date and time as well. A preset resolves when you press the button; editing one never moves anything already scheduled.</p>
   <form method="post" action="/settings/snooze" class="presets">
     <label class="opt">Default wake time
       <input type="time" name="default_wake_time" value="{{ default_wake_time.strftime('%H:%M') }}">

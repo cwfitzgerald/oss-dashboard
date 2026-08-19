@@ -44,14 +44,15 @@
       <a class="mi{% if repo.full_name|lower in f.repositories %} on{% endif %}" href="?{{ toggle_query(view, 'repo', repo.full_name|lower) }}">{{ repo.full_name }}</a>
       {% endfor %}
       <a class="mi{% if EXTERNAL_REPOSITORY_BUCKET in f.repositories %} on{% endif %}" href="?{{ toggle_query(view, 'repo', EXTERNAL_REPOSITORY_BUCKET) }}">external one-offs</a>
+      <a class="mi{% if TODO_REPOSITORY_BUCKET in f.repositories %} on{% endif %}" href="?{{ toggle_query(view, 'repo', TODO_REPOSITORY_BUCKET) }}">TODO</a>
     </div>
   </details>
 
   <details class="dd">
     <summary class="btn">Repo kind{% if f.repo_kinds %} <span class="badge">{{ f.repo_kinds|length }}</span>{% endif %} <span class="caret"></span></summary>
     <div class="menu">
-      {% for kind in [RepoKind.EXCLUSIVE, RepoKind.SHARED, RepoKind.EXTERNAL, RepoKind.NA] %}
-      <a class="mi{% if kind in f.repo_kinds %} on{% endif %}" href="?{{ toggle_query(view, 'kind', kind.value) }}">{{ kind.value }}</a>
+      {% for kind in [RepoKind.EXCLUSIVE, RepoKind.SHARED, RepoKind.EXTERNAL, RepoKind.TODO] %}
+      <a class="mi{% if kind in f.repo_kinds %} on{% endif %}" href="?{{ toggle_query(view, 'kind', kind.value) }}">{{ repo_kind_label(kind) }}</a>
       {% endfor %}
     </div>
   </details>

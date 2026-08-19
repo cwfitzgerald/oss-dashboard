@@ -535,9 +535,9 @@ def test_priority_resets_to_triage_on_a_plain_reactivation(config: Config) -> No
     assert result.priority is Priority.TRIAGE
 
 
-def test_reactivating_a_snoozed_item_resets_to_triage(config: Config) -> None:
-    """A snoozed item is done, so putting it back on the list by hand is a
-    done -> active transition like any other."""
+def test_reactivating_a_snoozed_item_keeps_the_priority(config: Config) -> None:
+    """Reactivating by hand is the entry that does not reset, snooze or no
+    snooze."""
     item = pr(53)
     events = [
         ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
@@ -554,7 +554,33 @@ def test_reactivating_a_snoozed_item_resets_to_triage(config: Config) -> None:
     ]
     result = project(item, events, config, now=at(hours=5))
     assert result.state is ItemState.ACTIVE
-    assert result.priority is Priority.TRIAGE
+    assert result.priority is Priority.HIGH
+
+
+def test_a_snooze_between_the_done_and_the_reactivation_keeps_the_priority(
+    config: Config,
+) -> None:
+    """Same log as the plain rescind with a snooze in the middle, so it must
+    land on the same priority."""
+    item = pr(57)
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(item, EventKind.REVIEW_REQUESTED, at(hours=1), actor="alice"),
+        ev(item, EventKind.PRIORITY_CHANGED, at(hours=2), priority="high"),
+        ev(item, EventKind.MARKED_DONE, at(hours=3)),
+        ev(
+            item,
+            EventKind.SNOOZED,
+            at(hours=4),
+            wake_at=at(days=7).isoformat(),
+            priority="high",
+        ),
+        ev(item, EventKind.MADE_ACTIVE, at(hours=5)),
+    ]
+    result = project(item, events, config, now=at(hours=6))
+    assert result.state is ItemState.ACTIVE
+    assert result.priority is Priority.HIGH
+    assert result.reasons == (AttentionReason.REVIEW_REQUESTED,)
 
 
 def test_a_snooze_wake_keeps_the_priority_it_slept_with(config: Config) -> None:
@@ -577,7 +603,8 @@ def test_a_snooze_wake_keeps_the_priority_it_slept_with(config: Config) -> None:
     assert result.priority is Priority.MEDIUM
 
 
-def test_made_active_resets_to_triage(config: Config) -> None:
+def test_made_active_rescinds_the_done_and_keeps_the_priority(config: Config) -> None:
+    """The done is taken back, so nothing about it applies — the reset included."""
     item = pr(52)
     events = [
         ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
@@ -588,8 +615,50 @@ def test_made_active_resets_to_triage(config: Config) -> None:
     ]
     result = project(item, events, config)
     assert result.state is ItemState.ACTIVE
+    assert result.reasons == (AttentionReason.MENTIONED,)
+    assert result.priority is Priority.MEDIUM
+    assert result.waiting_since == at(hours=1)
+    assert result.dismissal_watermark is None
+
+
+def test_a_reactivation_with_nothing_left_standing_is_its_own_reason(
+    config: Config,
+) -> None:
+    """I answered the mention myself, so the rescind uncovers nothing: the
+    reactivation is the reason, and the clock runs from it."""
+    item = pr(55)
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(item, EventKind.MENTIONED, at(hours=1), actor="bob"),
+        ev(item, EventKind.COMMENT, at(hours=2), by_me=True),
+        ev(item, EventKind.PRIORITY_CHANGED, at(hours=3), priority="medium"),
+        ev(item, EventKind.MARKED_DONE, at(hours=4)),
+        ev(item, EventKind.MADE_ACTIVE, at(hours=5)),
+    ]
+    result = project(item, events, config)
+    assert result.state is ItemState.ACTIVE
     assert result.reasons == (AttentionReason.MANUALLY_ADDED,)
-    assert result.priority is Priority.TRIAGE
+    assert result.waiting_since == at(hours=5)
+    # The done is taken back, so the item never left: no entry, no reset.
+    assert result.priority is Priority.MEDIUM
+
+
+def test_a_reactivation_rescinds_only_the_done_before_it(config: Config) -> None:
+    """The earlier watermark stands, so the mention it settled stays settled."""
+    item = pr(56)
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(item, EventKind.MENTIONED, at(hours=1), actor="bob"),
+        ev(item, EventKind.MARKED_DONE, at(hours=2)),
+        ev(item, EventKind.REVIEW_REQUESTED, at(hours=3), actor="alice"),
+        ev(item, EventKind.MARKED_DONE, at(hours=4)),
+        ev(item, EventKind.MADE_ACTIVE, at(hours=5)),
+    ]
+    result = project(item, events, config)
+    assert result.state is ItemState.ACTIVE
+    assert result.reasons == (AttentionReason.REVIEW_REQUESTED,)
+    assert result.waiting_since == at(hours=3)
+    assert result.dismissal_watermark == at(hours=2)
 
 
 # --- merged / closed ---------------------------------------------------------
@@ -735,6 +804,51 @@ def test_archive_sort_falls_back_to_the_event_that_made_it_done(config: Config) 
     assert project(item, events, config).archive_sort_at == at(hours=3)
 
 
+def test_archive_sort_counts_a_reactivation(config: Config) -> None:
+    item = pr(93)
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(item, EventKind.MENTIONED, at(hours=1), actor="bob"),
+        ev(item, EventKind.MARKED_DONE, at(hours=2)),
+        ev(item, EventKind.MADE_ACTIVE, at(hours=3)),
+        ev(item, EventKind.CLOSED, at(hours=10), actor="alice"),
+    ]
+    assert project(item, events, config).archive_sort_at == at(hours=3)
+
+
+def test_archive_sort_counts_a_reminder(config: Config) -> None:
+    item = pr(94)
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(item, EventKind.MARKED_DONE, at(hours=2)),
+        ev(
+            item,
+            EventKind.REMINDER_SET,
+            at(hours=3),
+            wake_at=at(days=30).isoformat(),
+        ),
+    ]
+    assert project(item, events, config).archive_sort_at == at(hours=3)
+
+
+def test_a_rescinded_done_does_not_place_the_item_in_the_archive(
+    config: Config,
+) -> None:
+    """The reactivation takes the done back, so the archive reads the log as if
+    it had never been pressed: the position is the reactivation, not the done."""
+    item = pr(96)
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(item, EventKind.PRIORITY_CHANGED, at(hours=1), priority="high"),
+        ev(item, EventKind.MARKED_DONE, at(hours=2)),
+        ev(item, EventKind.MADE_ACTIVE, at(hours=3)),
+        ev(item, EventKind.CLOSED, at(hours=10), actor="alice"),
+    ]
+    result = project(item, events, config)
+    assert result.archive_sort_at == at(hours=3)
+    assert result.archive_sort_at != at(hours=2)
+
+
 # --- ordering ----------------------------------------------------------------
 
 
@@ -771,7 +885,9 @@ def test_a_reminder_brings_a_done_item_back_at_triage(config: Config) -> None:
     assert back.reminder is None
 
 
-def test_a_reminder_on_an_active_item_adds_nothing(config: Config) -> None:
+def test_a_reminder_on_an_active_item_keeps_its_priority(config: Config) -> None:
+    """An item already active when the reminder fires gains the reason and keeps
+    the priority: only a return from done resets."""
     item = pr(401)
     events = [
         ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
@@ -779,10 +895,14 @@ def test_a_reminder_on_an_active_item_adds_nothing(config: Config) -> None:
         ev(item, EventKind.PRIORITY_CHANGED, at(hours=2), priority="high"),
         ev(item, EventKind.REMINDER_SET, at(hours=3), wake_at=at(days=2).isoformat()),
     ]
+    before = project(item, events, config, at(days=1))
+    assert before.reasons == (AttentionReason.MENTIONED,)
+
     after = project(item, events, config, at(days=3))
     assert after.state is ItemState.ACTIVE
-    assert after.reasons == (AttentionReason.MENTIONED,)
+    assert after.reasons == (AttentionReason.MENTIONED, AttentionReason.REMINDER)
     assert after.priority is Priority.HIGH
+    # The older unanswered trigger still owns the clock.
     assert after.waiting_since == at(hours=1)
 
 
@@ -990,11 +1110,9 @@ def test_a_recorded_fire_through_a_snooze_matches_the_virtual_one(
         assert result.snooze is None
 
 
-def test_a_reminder_that_also_snoozes_still_adds_nothing_to_an_active_item(
-    config: Config,
-) -> None:
-    """Fire and snooze wake at the same instant: the item is already back when
-    the reminder looks at it, so the combo behaves as it always did."""
+def test_a_combined_snooze_and_reminder_on_an_active_item(config: Config) -> None:
+    """Fire and snooze wake at the same instant. The reminder reason arms all the
+    same, and the item underneath was active, so its priority survives."""
     item = pr(411)
     events = [
         ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
@@ -1015,11 +1133,47 @@ def test_a_reminder_that_also_snoozes_still_adds_nothing_to_an_active_item(
             also_snooze=True,
         ),
     ]
+    assert project(item, events, config, at(days=1)).state is ItemState.DONE
+
     back = project(item, events, config, at(days=3))
     assert back.state is ItemState.ACTIVE
-    assert back.reasons == (AttentionReason.MENTIONED,)
+    assert back.reasons == (AttentionReason.MENTIONED, AttentionReason.REMINDER)
     assert back.priority is Priority.HIGH
     assert back.waiting_since == at(hours=1)
+    assert back.snooze is None
+
+
+def test_a_combined_snooze_and_reminder_on_a_done_item_returns_at_triage(
+    config: Config,
+) -> None:
+    """Same instant, but nothing was left unanswered underneath the snooze, so
+    the fire is a return from done and resets."""
+    item = pr(412)
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(item, EventKind.PRIORITY_CHANGED, at(hours=1), priority="high"),
+        ev(item, EventKind.MARKED_DONE, at(hours=2)),
+        ev(
+            item,
+            EventKind.SNOOZED,
+            at(hours=3),
+            wake_at=at(days=2).isoformat(),
+            priority="high",
+        ),
+        ev(
+            item,
+            EventKind.REMINDER_SET,
+            at(hours=3),
+            wake_at=at(days=2).isoformat(),
+            also_snooze=True,
+        ),
+    ]
+    back = project(item, events, config, at(days=3))
+    assert back.state is ItemState.ACTIVE
+    assert back.reasons == (AttentionReason.REMINDER,)
+    assert back.priority is Priority.TRIAGE
+    assert back.waiting_since == at(days=2)
+    assert back.snooze is None
 
 
 # --- repository kind changes -------------------------------------------------

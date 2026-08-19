@@ -113,7 +113,7 @@ def test_repository_kinds_and_the_default_flag(tmp_path: Path) -> None:
     assert config.default_repository.full_name == "gfx-rs/wgpu"
     assert config.repo_kind_for("connorf", "solo") is RepoKind.EXCLUSIVE
     assert config.repo_kind_for("someone", "else") is RepoKind.EXTERNAL
-    assert config.repo_kind_for(None, None) is RepoKind.NA
+    assert config.repo_kind_for(None, None) is RepoKind.TODO
 
     config.set_default_repository("connorf", "solo")
     assert config.default_repository is not None

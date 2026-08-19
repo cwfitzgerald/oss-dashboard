@@ -28,6 +28,7 @@ from typing import Any, Self
 
 __all__ = [
     "ARCHIVE_SORT_KINDS",
+    "DISMISSAL_KINDS",
     "GITHUB_ACTION_KINDS",
     "IN_TOOL_ACTION_KINDS",
     "PRIORITY_ORDER",
@@ -63,12 +64,17 @@ class ItemType(StrEnum):
 
 
 class RepoKind(StrEnum):
-    """`exclusive` and `shared` are configured; `external` and `n/a` are derived."""
+    """`exclusive` and `shared` are configured; `external` and `todo` are derived.
+
+    `TODO` is a plain TODO, which has no repository at all. No log ever carries
+    it: only configured repositories and repositories dropped from the
+    configuration are recorded, so renaming this value reaches nothing stored.
+    """
 
     EXCLUSIVE = "exclusive"
     SHARED = "shared"
     EXTERNAL = "external"
-    NA = "n/a"
+    TODO = "todo"
 
 
 class Priority(StrEnum):
@@ -168,14 +174,29 @@ IN_TOOL_ACTION_KINDS: frozenset[EventKind] = frozenset(
     }
 )
 
-#: The in-tool actions the archive sorts done items by: marking done, snoozing,
-#: changing priority. Putting an item *on* the list is not one of them, so an
-#: item added by hand and later closed sorts by its close, not by its add.
+#: The in-tool actions the archive sorts done items by. Putting an item *on* the
+#: list is not one of them, so an item added by hand and later closed sorts by
+#: its close, not by its add. A `tool.marked_done` a later reactivation rescinds
+#: does not count either: the fold reads it as if it had never been pressed.
 ARCHIVE_SORT_KINDS: frozenset[EventKind] = frozenset(
     {
         EventKind.MARKED_DONE,
         EventKind.SNOOZED,
         EventKind.PRIORITY_CHANGED,
+        EventKind.MADE_ACTIVE,
+        EventKind.REMINDER_SET,
+    }
+)
+
+#: Events that write a dismissal watermark — the timestamp at which the item
+#: last became done, whether I marked it or the tool wrote it. Making an item
+#: active again rescinds the most recent one of these before it.
+DISMISSAL_KINDS: frozenset[EventKind] = frozenset(
+    {
+        EventKind.MARKED_DONE,
+        EventKind.SYNTHETIC_DONE,
+        EventKind.CLOSED,
+        EventKind.MERGED,
     }
 )
 

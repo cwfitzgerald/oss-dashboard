@@ -13,6 +13,11 @@ and settles everything at or before it. A synthetic one is a point in the log
 and settles only what the tool had already recorded, so activity a later refresh
 reaches back and finds re-opens the question.
 
+Making an item active again takes back the done that preceded it. The watermark
+event stays in the log and in the history; the fold simply reads it as if it had
+never been written, which is what lets the reasons and the clock come back
+exactly as they were.
+
 Membership is asymmetric with the reasons. A trigger puts the item on the list;
 answering it removes the reason pill and the waiting clock but leaves the item
 where it is. An item leaves the list only when I mark it done, snooze it, or it
@@ -29,6 +34,7 @@ from datetime import datetime, timedelta
 from .config import Config
 from .events import (
     ARCHIVE_SORT_KINDS,
+    DISMISSAL_KINDS,
     REMINDER_ENDING_KINDS,
     SNOOZE_ENDING_KINDS,
     AttentionReason,
@@ -212,7 +218,7 @@ class _State:
     #: configuration says now, and moves with each recorded kind change, so an
     #: item swept before a repo went shared keeps its place on the list while
     #: losing the pill.
-    repo_kind: RepoKind = RepoKind.NA
+    repo_kind: RepoKind = RepoKind.TODO
     watermark: datetime | None = None
     #: Set only when the watermark was written synthetically, in which case it
     #: settles by log order rather than by time.
@@ -274,9 +280,10 @@ def evaluate(
     ordered = sorted(events, key=lambda e: (e.occurred_at, e.seq or 0))
     repo_kind = config.repo_kind_for(identity.owner, identity.repo)
     state = _State(repo_kind=repo_kind)
+    rescinded = _rescinded_dismissals(ordered)
 
     for event in _with_reminder_fires(list(_with_snooze_wakes(ordered, now)), now):
-        _apply(state, event)
+        _apply(state, event, rescinded)
 
     state.triggers.sort(key=lambda p: (p.occurred_at, reason_order(p.reason)))
     triggers = tuple(pending.trigger for pending in state.triggers)
@@ -312,6 +319,31 @@ def evaluate(
         is_merged=state.is_merged,
         reminder=state.reminder,
     )
+
+
+def _rescinded_dismissals(events: Sequence[Event]) -> frozenset[int]:
+    """The dismissal watermarks a later reactivation takes back, by object id.
+
+    Making an item active again rescinds the most recent watermark before it and
+    only that one: the item re-evaluates as if that done had never been pressed.
+    Earlier watermarks are untouched, and a second reactivation with no done in
+    between rescinds nothing, because the done it would have taken back is
+    already gone.
+
+    Computed up front over the whole sequence rather than during the fold, so
+    which watermark each reactivation cancels does not depend on the fold's own
+    earlier decisions.
+    """
+    out: set[int] = set()
+    latest: Event | None = None
+    for event in events:
+        if event.kind in DISMISSAL_KINDS:
+            latest = event
+        elif event.kind is EventKind.MADE_ACTIVE:
+            if latest is not None:
+                out.add(id(latest))
+                latest = None
+    return frozenset(out)
 
 
 def _with_snooze_wakes(events: Sequence[Event], now: datetime) -> Iterator[Event]:
@@ -380,8 +412,9 @@ def _with_reminder_fires(events: Sequence[Event], now: datetime) -> Iterator[Eve
     its instant passes, whether or not the timer has written the event yet.
 
     The fire goes after everything sharing that instant, a snooze wake included,
-    so a reminder set with `also_snooze` finds the item already returned and
-    adds nothing to it.
+    so a reminder set alongside a snooze for the same time reads the item as the
+    wake left it: the reminder reason arms either way, and the Triage reset
+    follows whether anything was still unanswered underneath.
     """
     source = _reminder_in_force(events)
     fire_at = None if source is None else _payload_time(source.payload.get("wake_at"))
@@ -429,11 +462,15 @@ def _virtual_fire(reminder_event: Event, fire_at: datetime) -> Event:
     )
 
 
-def _apply(state: _State, event: Event) -> None:
+def _apply(state: _State, event: Event, rescinded: frozenset[int] = frozenset()) -> None:
     kind = event.kind
     at = event.occurred_at
+    dismisses = kind in DISMISSAL_KINDS and id(event) not in rescinded
+    taken_back = kind in DISMISSAL_KINDS and not dismisses
 
-    if kind in ARCHIVE_SORT_KINDS:
+    # A rescinded done is read as if it had never been pressed, so it does not
+    # place the item in the archive either.
+    if kind in ARCHIVE_SORT_KINDS and not taken_back:
         state.last_tool_action_at = at
     if kind.is_github and kind is not EventKind.ITEM_METADATA:
         state.last_activity_at = at
@@ -502,7 +539,8 @@ def _apply(state: _State, event: Event) -> None:
             state.is_merged = state.is_merged or kind is EventKind.MERGED
             if event.by_me:
                 state.my_cutoff = at
-            _mark_done(state, event)
+            if dismisses:
+                _mark_done(state, event)
 
         case EventKind.REOPENED:
             state.is_open = True
@@ -517,24 +555,35 @@ def _apply(state: _State, event: Event) -> None:
             _trigger(state, AttentionReason.MANUALLY_ADDED, at, event)
 
         case EventKind.MADE_ACTIVE:
-            # Putting an item back on the list cancels the snooze that took it
-            # off; otherwise it would sink again until the old wake time. A
-            # snoozed item is done, so this is a done -> active transition and
-            # the priority resets with it: the snooze wake is the only
-            # transition that keeps a priority, and this is not one.
-            if state.snooze is not None or not state.on_list:
-                state.priority = Priority.TRIAGE
-                state.priority_changed_at = None
+            # The done this takes back is already neutralised, so anything it
+            # had settled is standing again. Putting an item back on the list
+            # also cancels the snooze that took it off; otherwise it would sink
+            # again until the old wake time.
+            #
+            # The priority comes back with everything else the rescind restores,
+            # so this entry is the one that does not reset. Held across the
+            # entry itself, because `add_trigger` resets on any other.
+            priority = state.priority
+            priority_changed_at = state.priority_changed_at
             state.snooze = None
-            _trigger(state, AttentionReason.MANUALLY_ADDED, at, event)
+            if state.triggers:
+                # Surviving triggers carry the reasons and the clock; the
+                # reactivation is not a reason of its own beside them.
+                state.on_list = True
+            else:
+                _reactivate(state, at, event)
+            state.priority = priority
+            state.priority_changed_at = priority_changed_at
 
         case EventKind.MARKED_DONE:
-            _mark_done(state, event)
+            if dismisses:
+                _mark_done(state, event)
 
         case EventKind.SYNTHETIC_DONE:
             # The tool wrote this, so it settles only what the tool had already
             # recorded: by log order, not by time.
-            _mark_done(state, event, by_log_order=True)
+            if dismisses:
+                _mark_done(state, event, by_log_order=True)
 
         case EventKind.SNOOZED:
             # Snoozing does not advance the watermark and does not clear the
@@ -675,6 +724,25 @@ def _trigger(state: _State, reason: AttentionReason, at: datetime, event: Event)
     )
 
 
+def _reactivate(state: _State, at: datetime, event: Event) -> None:
+    """The fallback reason, for a reactivation the rescind left nothing behind.
+
+    Unconditional where `_trigger` is not: I pressed this, so it lands whatever
+    the watermark or my own last action says. The clock runs from this moment,
+    because nothing older is waiting.
+    """
+    state.add_trigger(
+        _Pending(
+            trigger=Trigger(
+                reason=AttentionReason.MANUALLY_ADDED,
+                occurred_at=at,
+                natural_key=event.natural_key,
+            ),
+            seq=event.seq,
+        )
+    )
+
+
 def _wake_snooze(state: _State) -> None:
     """End the snooze in force, if there is one.
 
@@ -698,17 +766,14 @@ def _fire_reminder(state: _State, event: Event) -> None:
     watermark, not my own activity, not a standing snooze — it is a return I
     asked for, and the snooze's remaining suppression ends with it.
 
-    On an item I can already see it adds nothing, because the return it promised
-    has happened without it. A suppressed item is not one I can see, so it does
-    resurface, carrying its still-unanswered reasons alongside the reminder.
+    The reason arms every time, on a done item and on one I can already see.
 
-    Ending the snooze first is what decides the priority. An item that was
-    suppressed while active comes back on its snooze-return terms, keeping the
-    priority the snooze preserved; one that was already done has no triggers to
-    return with, so the reminder is an entry and resets to Triage.
+    Ending the snooze first is what decides the priority, because it is what
+    reveals the item underneath the suppression. A fire that brings the item
+    back from done is an entry and resets to Triage; one that lands on an item
+    already active leaves the priority alone. `add_trigger` draws exactly that
+    line, so both cases fall out of it.
     """
-    if state.on_list and state.snooze is None:
-        return
     _wake_snooze(state)
     state.add_trigger(
         _Pending(

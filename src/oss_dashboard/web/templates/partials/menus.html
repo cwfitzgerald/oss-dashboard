@@ -1,22 +1,38 @@
-{# Remind me. Only ever offered on a done item: it schedules a guaranteed
-   return, where snooze suppresses. Same presets and explicit date-time as
-   snooze, plus the switch that applies both. #}
-{% macro remind_menu(item, presets, dd_class="dd up", summary_class="iconbtn", label="") %}
-<details class="{{ dd_class }} remind">
-  <summary class="{{ summary_class }}" title="Remind me" aria-label="Remind me">{% if label %}{{ label }}{% else %}{{ icon("bell", "sm") }}{% endif %}</summary>
-  <div class="menu">
-    {% if item.reminder %}
+{# Snooze and Remind me. Both are offered on every item, and both draw their
+   durations from the same time presets.
+
+   A preset or the explicit date and time only *selects* a time. The two buttons
+   at the bottom apply it: the first the menu's own action, the second both —
+   quiet until the time, a guaranteed return at it. Nothing applies until one of
+   them is pressed, and neither can be pressed until a time is picked. #}
+{% macro time_menu(item, presets, mode, dd_class="dd up", summary_class="iconbtn", label="") %}
+{% set snoozing = mode == "snooze" %}
+{% set title = "Snooze" if snoozing else "Remind me" %}
+<details class="{{ dd_class }} {{ mode }}">
+  <summary class="{{ summary_class }}" title="{{ title }}" aria-label="{{ title }}">{% if label %}{{ label }}{% else %}{{ icon("snooze" if snoozing else "bell", "sm") }}{% endif %}</summary>
+  <div class="menu timemenu" data-menu="{{ mode }}">
+    {% if not snoozing and item.reminder %}
     <button type="button" class="mi quiet" data-action="cancel-reminder">Cancel reminder</button>
     {% endif %}
-    <label class="mi-check"><input type="checkbox" name="also_snooze" value="1"> also snooze until then</label>
     {% for preset in presets %}
-    <button type="button" class="mi" data-action="remind" data-preset="{{ loop.index0 }}">{{ preset.label }}</button>
+    <button type="button" class="mi" data-action="pick-preset" data-preset="{{ loop.index0 }}">{{ preset.label }}</button>
     {% endfor %}
-    <form class="mi-form" data-action="remind-explicit">
+    <div class="mi-form">
       <label>Pick a date and time</label>
-      <input type="datetime-local" name="at" required>
-      <button class="btn" type="submit">Remind me</button>
-    </form>
+      <input type="datetime-local" data-pick-at aria-label="Pick a date and time">
+    </div>
+    <div class="mi-apply">
+      <button type="button" class="btn primary" data-apply data-action="{{ mode }}" disabled>{{ title }}</button>
+      <button type="button" class="btn" data-apply data-action="both" disabled>{{ "Also remind" if snoozing else "Also snooze" }}</button>
+    </div>
   </div>
 </details>
+{% endmacro %}
+
+{% macro snooze_menu(item, presets, dd_class="dd up", summary_class="iconbtn", label="") %}
+{{ time_menu(item, presets, "snooze", dd_class, summary_class, label) }}
+{% endmacro %}
+
+{% macro remind_menu(item, presets, dd_class="dd up", summary_class="iconbtn", label="") %}
+{{ time_menu(item, presets, "remind", dd_class, summary_class, label) }}
 {% endmacro %}

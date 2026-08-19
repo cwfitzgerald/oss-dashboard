@@ -212,18 +212,20 @@ class TeamMention:
     """A mention that reached me through a team.
 
     `MentionedEvent` does not fire for team mentions, so the notification is the
-    only evidence there is, and the thread id is the only stable thing on it.
-    The key is that id alone.
+    only evidence there is, and the thread id and its `updated_at` are the only
+    stable things on it. The key is both, so a later @team mention on a thread
+    that already has one re-arms the reason instead of being read as a re-read
+    of the first.
 
-    The thread's `updated_at` is deliberately not in the key. It moves every
-    time anything happens on the thread, so keying on it re-mints the same
-    mention on every refresh that touched the thread — re-arming the reason and
-    dragging a done item back with no new mention behind it.
+    That works because notifications are fetched with a `since` watermark: a
+    thread nothing touched is not returned again, and one that is returned
+    unchanged carries the same `updated_at` and so the same key. A new key needs
+    the thread to have actually moved.
 
-    The cost of that choice, accepted: a *second* team mention on the same
-    thread records nothing, because it is indistinguishable from a re-read of
-    the first. `occurred_at` is the thread's `updated_at` as it stood when the
-    mention was first seen — approximate, but written once and never revised.
+    The cost of that choice, accepted: `updated_at` moves for anything happening
+    on the thread, not only for a mention, so a thread I was @team-mentioned on
+    can re-arm the reason on activity that was not a fresh mention. Occasional
+    and in the direction of showing me too much, which is the safe direction.
     """
 
     thread_id: str
@@ -231,7 +233,7 @@ class TeamMention:
 
     @property
     def node_id(self) -> str:
-        return f"team_mention:{self.thread_id}"
+        return f"team_mention:{self.thread_id}:{self.occurred_at.isoformat()}"
 
 
 def team_mention_event(identity: ItemIdentity, mention: TeamMention) -> Event:

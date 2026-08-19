@@ -41,6 +41,8 @@ from .store import Store
 __all__ = [
     "EXTERNAL_REPOSITORY_BUCKET",
     "REPO_KINDS_KEY",
+    "TODO_REPOSITORY_BUCKET",
+    "TODO_REPOSITORY_LABEL",
     "TOPIC_ITEM",
     "TOPIC_REFRESH",
     "WAITING_THRESHOLDS",
@@ -61,6 +63,13 @@ TOPIC_REFRESH = "refresh"
 
 #: Repository filter value for items in repos that are not configured.
 EXTERNAL_REPOSITORY_BUCKET = "external"
+
+#: Repository filter value for plain TODOs, which have no repository at all.
+#: Neither bucket can collide with a configured repository, which is owner/name.
+TODO_REPOSITORY_BUCKET = "todo"
+
+#: What that bucket is called on screen, where every other group is a repository.
+TODO_REPOSITORY_LABEL = "TODO"
 
 #: Where the configured kind of each repository was last seen, so a change made
 #: while nothing was running is noticed on the next boot. Beside the log, not in
@@ -358,8 +367,8 @@ class Service:
     ) -> Projection:
         """Resolve a preset against the clock and remind at the resulting instant.
 
-        The remind-me menu offers the snooze presets, so this resolves them the
-        same way: once, now, to a stored instant that is never re-resolved.
+        Both menus draw on the same time presets, so this resolves them the way
+        a snooze does: once, now, to a stored instant that is never re-resolved.
         """
         moment = now or self.now()
         wake_at = resolve_preset(
@@ -400,7 +409,11 @@ class Service:
         return self._publish(item_id, moment)
 
     def make_active(self, item_id: str, now: datetime | None = None) -> Projection:
-        """Put a done item back on the list, at Triage."""
+        """Put a done item back on the list, keeping the priority it had.
+
+        This rescinds the done before it, so the item returns as it was: its
+        surviving reasons, its clock, and its priority.
+        """
         moment = now or self.now()
         identity = self._require(item_id)
         self._append(tool_event(identity, EventKind.MADE_ACTIVE, moment))
@@ -698,10 +711,16 @@ class Service:
                     group_key = projection.priority.value
                     label = projection.priority.value.capitalize()
                 case GroupKey.REPOSITORY:
+                    # An external one-off has a repository and groups under it.
+                    # Only a plain TODO has none, and it has a bucket of its own.
                     group_key = (
-                        projection.identity.full_name or EXTERNAL_REPOSITORY_BUCKET
+                        projection.identity.full_name or TODO_REPOSITORY_BUCKET
                     )
-                    label = group_key
+                    label = (
+                        group_key
+                        if projection.identity.full_name
+                        else TODO_REPOSITORY_LABEL
+                    )
                 case _:  # pragma: no cover - GroupKey is closed
                     raise ValueError(f"unknown group key {key!r}")
             groups.setdefault(group_key, []).append(projection)
@@ -891,6 +910,9 @@ def _matches(projection: Projection, filters: Filters, now: datetime) -> bool:
         selected = (bucket in filters.repositories) if configured else False
         if not selected and projection.repo_kind is RepoKind.EXTERNAL:
             selected = EXTERNAL_REPOSITORY_BUCKET in filters.repositories
+        if not selected and projection.repo_kind is RepoKind.TODO:
+            # A TODO is in no repository, external included; it has its own bucket.
+            selected = TODO_REPOSITORY_BUCKET in filters.repositories
         if not selected:
             return False
 

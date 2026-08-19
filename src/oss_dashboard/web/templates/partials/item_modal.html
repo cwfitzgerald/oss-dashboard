@@ -1,4 +1,4 @@
-{% from "partials/menus.html" import remind_menu with context %}
+{% from "partials/menus.html" import remind_menu, snooze_menu with context %}
 {% set href = item_href(item) %}
 <div class="modal-body" data-item-id="{{ item.item_id }}">
   <div class="modal-head">
@@ -21,19 +21,8 @@
   <button class="act primary" type="button" data-action="reactivate">Reactivate</button>
   {% endif %}
   <div class="rowline">
-    <details class="dd">
-      <summary class="act">Snooze…</summary>
-      <div class="menu">
-        {% for preset in presets %}
-        <button type="button" class="mi" data-action="snooze" data-preset="{{ loop.index0 }}">{{ preset.label }}</button>
-        {% endfor %}
-        <form class="mi-form" data-action="snooze-explicit">
-          <label>Pick a date and time</label>
-          <input type="datetime-local" name="at" required>
-          <button class="btn" type="submit">Snooze</button>
-        </form>
-      </div>
-    </details>
+    {{ snooze_menu(item, presets, dd_class="dd", summary_class="act", label="Snooze…") }}
+    {{ remind_menu(item, presets, dd_class="dd", summary_class="act", label="Remind me…") }}
     {% if item.state == ItemState.ACTIVE %}
     <details class="dd">
       <summary class="act">Priority: {{ priority_label(item.priority) }}</summary>
@@ -43,8 +32,6 @@
         {% endfor %}
       </div>
     </details>
-    {% else %}
-    {{ remind_menu(item, presets, dd_class="dd", summary_class="act", label="Remind me…") }}
     {% endif %}
   </div>
 

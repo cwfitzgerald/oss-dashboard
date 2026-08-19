@@ -76,15 +76,16 @@ def test_team_mention_becomes_a_mentioned_event() -> None:
     assert event.payload["via"] == "team"
 
 
-def test_team_mention_key_ignores_the_threads_moving_timestamp() -> None:
-    """The thread's `updated_at` moves whenever anything happens on it. In the
-    key it would re-mint the same mention on every refresh that touched the
-    thread; out of it, the mention is recorded once."""
+def test_team_mention_key_re_arms_when_the_thread_moves() -> None:
+    """The key is the thread and its `updated_at`. A thread read again unchanged
+    keys the same and records nothing; one that moved keys anew, so a later
+    @team mention arms the reason again."""
     first = TeamMention("99", parse_timestamp("2026-03-01T12:00:00Z"))
     same = TeamMention("99", parse_timestamp("2026-03-01T12:00:00Z"))
     later = TeamMention("99", parse_timestamp("2026-03-02T12:00:00Z"))
     other_thread = TeamMention("100", parse_timestamp("2026-03-01T12:00:00Z"))
-    assert first.node_id == same.node_id == later.node_id
+    assert first.node_id == same.node_id
+    assert first.node_id != later.node_id
     assert first.node_id != other_thread.node_id
 
 

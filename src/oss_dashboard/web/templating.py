@@ -23,6 +23,7 @@ from ..events import (
 from ..evaluate import REASON_ORDER, Projection
 from ..service import (
     EXTERNAL_REPOSITORY_BUCKET,
+    TODO_REPOSITORY_BUCKET,
     WAITING_THRESHOLDS,
     GroupKey,
     SnoozeFilter,
@@ -81,6 +82,7 @@ def build_templates() -> Jinja2Templates:
         sort_descending=display.sort_descending,
         history_line=display.history_line,
         state_label=display.state_label,
+        repo_kind_label=display.repo_kind_label,
         # url state
         toggle_query=urlstate.toggle_query,
         set_query=urlstate.set_query,
@@ -101,6 +103,7 @@ def build_templates() -> Jinja2Templates:
         PRIORITY_CHOICES=display.PRIORITY_CHOICES,
         WAITING_THRESHOLDS=WAITING_THRESHOLDS,
         EXTERNAL_REPOSITORY_BUCKET=EXTERNAL_REPOSITORY_BUCKET,
+        TODO_REPOSITORY_BUCKET=TODO_REPOSITORY_BUCKET,
     )
     return templates
 

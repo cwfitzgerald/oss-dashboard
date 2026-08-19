@@ -195,39 +195,61 @@ def test_a_notification_names_a_pull_request_by_its_plural_url(
     assert stored.item_type is ItemType.PR
 
 
-def test_a_team_mention_is_recorded_once_however_the_thread_moves(
-    harness: Harness,
-) -> None:
-    """The notification is the only evidence a team mention leaves, and its
-    `updated_at` moves with any activity on the thread. One mention, one event,
-    however many refreshes see the thread change."""
+def _team_mention_thread(harness: Harness, when: str) -> None:
+    harness.transport.notifications = [
+        fake.notification(
+            thread_id="77",
+            reason="team_mention",
+            subject_type="Issue",
+            number=4,
+            updated_at=when,
+        )
+    ]
 
-    def thread_last_changed(when: str) -> None:
-        harness.transport.notifications = [
-            fake.notification(
-                thread_id="77",
-                reason="team_mention",
-                subject_type="Issue",
-                number=4,
-                updated_at=when,
-            )
-        ]
 
-    harness.transport.by_number[("connorf", "solo", 4)] = fake.issue(4, node_id="I4")
-    harness.transport.nodes["I4"] = fake.issue(4, node_id="I4", timeline=())
-
-    thread_last_changed("2026-03-09T10:00:00Z")
-    assert harness.refresh().ok
-    thread_last_changed("2026-03-09T18:00:00Z")  # somebody else replied
-    assert harness.refresh().ok
-
-    mentions = [
+def _mentions(harness: Harness) -> list:
+    return [
         event
         for event in harness.store.events_for("gh:connorf/solo#4")
         if event.kind is EventKind.MENTIONED
     ]
+
+
+def test_re_reading_an_unmoved_team_mention_thread_records_nothing(
+    harness: Harness,
+) -> None:
+    """The key is the thread and its `updated_at`, and a thread nothing touched
+    comes back with the same one — so a repeated refresh adds no event. This is
+    also why the `since` watermark keeps existing logs from re-firing in bulk:
+    an unchanged thread is not even returned."""
+    harness.transport.by_number[("connorf", "solo", 4)] = fake.issue(4, node_id="I4")
+    harness.transport.nodes["I4"] = fake.issue(4, node_id="I4", timeline=())
+
+    _team_mention_thread(harness, "2026-03-09T10:00:00Z")
+    assert harness.refresh().ok
+    assert harness.refresh().ok
+
+    mentions = _mentions(harness)
     assert len(mentions) == 1
     assert mentions[0].occurred_at == datetime(2026, 3, 9, 10, 0, tzinfo=timezone.utc)
+
+
+def test_a_later_team_mention_re_arms_the_reason(harness: Harness) -> None:
+    """A thread that moved keys anew, so a second @team mention is a second
+    trigger. The accepted cost: any activity moves `updated_at`, so this can arm
+    on a reply that was not itself a mention."""
+    harness.transport.by_number[("connorf", "solo", 4)] = fake.issue(4, node_id="I4")
+    harness.transport.nodes["I4"] = fake.issue(4, node_id="I4", timeline=())
+
+    _team_mention_thread(harness, "2026-03-09T10:00:00Z")
+    assert harness.refresh().ok
+    _team_mention_thread(harness, "2026-03-09T18:00:00Z")  # mentioned again
+    assert harness.refresh().ok
+
+    assert [event.occurred_at for event in _mentions(harness)] == [
+        datetime(2026, 3, 9, 10, 0, tzinfo=timezone.utc),
+        datetime(2026, 3, 9, 18, 0, tzinfo=timezone.utc),
+    ]
 
 
 def test_a_truncated_notification_walk_advances_no_watermark(

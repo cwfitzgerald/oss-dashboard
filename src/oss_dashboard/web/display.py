@@ -21,7 +21,12 @@ from ..events import (
     Priority,
     RepoKind,
 )
-from ..service import EXTERNAL_REPOSITORY_BUCKET, GroupKey, SortKey
+from ..service import (
+    TODO_REPOSITORY_BUCKET,
+    TODO_REPOSITORY_LABEL,
+    GroupKey,
+    SortKey,
+)
 from ..snooze import local_timezone
 
 __all__ = [
@@ -309,7 +314,13 @@ def group_descriptor(projection: Projection, key: GroupKey) -> GroupInfo:
             label=priority_label(projection.priority),
             sort=f"{PRIORITY_ORDER[projection.priority]:02d}",
         )
-    name = projection.identity.full_name or EXTERNAL_REPOSITORY_BUCKET
+    name = projection.identity.full_name
+    if name is None:
+        return GroupInfo(
+            key=TODO_REPOSITORY_BUCKET,
+            label=TODO_REPOSITORY_LABEL,
+            sort=TODO_REPOSITORY_BUCKET,
+        )
     return GroupInfo(key=name, label=name, sort=name)
 
 
@@ -435,4 +446,7 @@ def state_label(projection: Projection) -> str:
 
 
 def repo_kind_label(kind: RepoKind) -> str:
+    """`TODO` in capitals, as the document spells it; the rest as they read."""
+    if kind is RepoKind.TODO:
+        return TODO_REPOSITORY_LABEL
     return kind.value

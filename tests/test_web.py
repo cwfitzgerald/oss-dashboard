@@ -665,18 +665,36 @@ async def test_the_reminder_reason_is_a_filter_value(tmp_path: Path) -> None:
     assert "nothing scheduled" not in selected
 
 
-@pytest.mark.anyio
-async def test_a_done_row_offers_snooze_and_remind_me(web: Harness) -> None:
-    done_item(web, "filed away")
-    async with client(web) as http:
-        rows = rendered_list((await http.get("/?state=done")).text)
+def _menu(rows: str, mode: str) -> str:
+    """The one menu of that mode, from the opening marker to the end of the row."""
+    start = rows.index(f'data-menu="{mode}"')
+    return rows[start : rows.index("</details>", start)]
 
-    assert 'data-action="snooze" data-preset="0"' in rows
-    assert 'data-action="snooze-explicit"' in rows
-    assert 'aria-label="Remind me"' in rows
-    assert 'data-action="remind" data-preset="0"' in rows
-    assert 'data-action="remind-explicit"' in rows
-    assert 'name="also_snooze"' in rows
+
+@pytest.mark.anyio
+async def test_every_row_offers_snooze_and_remind_me(web: Harness) -> None:
+    """Both buttons are on every item, done and active alike, and both menus
+    select a time before either of their two buttons applies it."""
+    done_item(web, "filed away")
+    web.service.add_manual_item("still going")
+    async with client(web) as http:
+        rows = rendered_list((await http.get("/?state=all")).text)
+
+    assert rows.count('aria-label="Snooze"') == 2
+    assert rows.count('aria-label="Remind me"') == 2
+
+    snooze = _menu(rows, "snooze")
+    assert 'data-action="pick-preset" data-preset="0"' in snooze
+    assert "data-pick-at" in snooze
+    assert 'data-apply data-action="snooze" disabled' in snooze
+    assert 'data-apply data-action="both" disabled' in snooze
+    assert "Also remind" in snooze
+
+    remind = _menu(rows, "remind")
+    assert 'data-action="pick-preset" data-preset="0"' in remind
+    assert 'data-apply data-action="remind" disabled' in remind
+    assert 'data-apply data-action="both" disabled' in remind
+    assert "Also snooze" in remind
     # Nothing to cancel until something is pending.
     assert 'data-action="cancel-reminder"' not in rows
 
@@ -695,19 +713,39 @@ async def test_a_pending_reminder_shows_as_a_pill_and_offers_cancel(
 
     assert '<span class="reason reminder">reminder ' in rows
     assert 'data-action="cancel-reminder"' in rows
-    # The done-item modal carries the same two controls.
-    assert 'data-action="remind" data-preset="0"' in modal
-    assert 'data-action="snooze" data-preset="0"' in modal
+    # The modal carries both menus, and the other actions it always had.
+    assert 'data-menu="snooze"' in modal
+    assert 'data-menu="remind"' in modal
     assert 'data-action="cancel-reminder"' in modal
+    assert 'data-action="dismiss"' in modal
 
 
-def test_the_remind_menu_posts_the_also_snooze_switch() -> None:
+@pytest.mark.anyio
+async def test_the_modal_keeps_priority_and_done_beside_the_two_menus(
+    web: Harness,
+) -> None:
+    item = web.service.add_manual_item("still mine to do")
+    async with client(web) as http:
+        modal = (await http.get("/items/modal", params={"id": item.item_id})).text
+
+    assert 'data-menu="snooze"' in modal
+    assert 'data-menu="remind"' in modal
+    assert 'data-action="priority"' in modal
+    assert 'data-action="done"' in modal
+
+
+def test_the_menus_select_a_time_before_a_button_applies_it() -> None:
     js = _app_js()
+    assert "function pickPreset(" in js
+    assert "post('/items/snooze', fields)" in js
     assert "post('/items/remind', fields)" in js
     assert "post('/items/remind/cancel'" in js
-    assert "input[name=also_snooze]" in js
-    assert "case 'remind':" in js
-    assert "remind-explicit" in js
+    # The combined button is one action in both menus: the pair, at one instant.
+    assert "case 'both':" in js
+    assert "also_snooze: '1'" in js
+    # Neither button is live until a preset or an explicit time is picked.
+    assert "function armApply(" in js
+    assert "button.disabled = !ready" in js
 
 
 @pytest.mark.anyio
@@ -955,10 +993,11 @@ async def test_the_add_repository_kind_survives_the_add(web: Harness) -> None:
 async def test_a_derived_kind_cannot_be_carried_into_the_picker(
     web: Harness,
 ) -> None:
-    """External and n/a are derived; the picker falls back rather than offering
-    a kind nobody may choose."""
+    """External and TODO are derived; the picker falls back rather than offering
+    a kind nobody may choose. `n/a` is what TODO used to be called, and is now
+    just another unknown value."""
     async with client(web) as http:
-        for raw in ("external", "n/a", "nonsense", ""):
+        for raw in ("external", "todo", "n/a", "nonsense", ""):
             form = add_repository_form(
                 (await http.get(f"/settings?add_kind={raw}")).text
             )

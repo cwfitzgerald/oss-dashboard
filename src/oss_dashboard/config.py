@@ -100,7 +100,7 @@ class RepositoryConfig:
         if self.kind not in (RepoKind.EXCLUSIVE, RepoKind.SHARED):
             raise ValueError(
                 "configured repositories are exclusive or shared; "
-                "external and n/a are derived"
+                "external and TODO are derived"
             )
 
     @property
@@ -367,9 +367,9 @@ class Config:
         return None
 
     def repo_kind_for(self, owner: str | None, name: str | None) -> RepoKind:
-        """Derive the kind of a repository: configured, external, or n/a."""
+        """Derive the kind of a repository: configured, external, or TODO."""
         if owner is None or name is None:
-            return RepoKind.NA
+            return RepoKind.TODO
         found = self.find_repository(owner, name)
         return found.kind if found is not None else RepoKind.EXTERNAL
 

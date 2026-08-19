@@ -29,25 +29,25 @@ A snooze timer expiring also triggers re-evaluation, locally and without a refre
 
 An item is either **active** (on the todo list) or **done**. There is no third state. An item that is triggered, tracked, and evaluated to need no attention is done, with a **synthetic watermark** written at the time of that evaluation. Observed activity never moves an active item to done; only marking done, snoozing, or the item closing or merging do. Snooze is not a state: snoozing suppresses an item until the chosen time. It leaves the list if it was on it, new activity cannot bring it back while the suppression holds, and at the wake time it is simply re-evaluated: unanswered triggers bring it back with their reasons; nothing new means it stays done. Everything else is derived from the event log.
 
-Each item carries a **dismissal watermark**: the timestamp at which it last became done, whether I marked it or the app wrote it synthetically. The attention evaluation only considers events strictly after that watermark. Without this, every item I mark done immediately reappears on the next refresh. The watermark governs *whether* an item is on the list; it has nothing to do with the waiting-time clock below. A synthetic watermark covers only what the tool had already recorded when it wrote it: an event discovered later re-opens the question even if it happened earlier.
+Each item carries a **dismissal watermark**: the timestamp at which it last became done, whether I marked it or the app wrote it synthetically. The attention evaluation only considers events strictly after that watermark. Without this, every item I mark done immediately reappears on the next refresh. The watermark governs *whether* an item is on the list; it has nothing to do with the waiting-time clock below. A synthetic watermark covers only what the tool had already recorded when it wrote it: an event discovered later re-opens the question even if it happened earlier. Explicitly making an item active again rescinds its most recent dismissal watermark: the item re-evaluates as if that done had never been pressed, and surviving triggers return with their original reasons and clock. If nothing is left unanswered, the manual reactivation stands as its own reason with the clock from that moment.
 
 Snoozing does not advance the watermark, and an item that returns from a snooze keeps the priority it had when snoozed.
 
-**Remind me** is a separate action on done items: it schedules the item to become active at the chosen time, with its own attention reason — reminder — and priority reset to Triage. Where snooze suppresses, a reminder guarantees a return; it does not suppress anything, so earlier activity can still bring the item back sooner, and a reminder firing on an already-active item does nothing extra. The remind-me menu offers the same presets and explicit date-time as snooze, and a switch to also snooze until then, which applies both: quiet until the time, a guaranteed return at it. A reminder fires through a standing snooze: at its instant the item returns, and the snooze's remaining suppression ends.
+**Remind me** is a separate action, available on any item: it guarantees the item is active at the chosen time, with its own attention reason — reminder. When the fire brings the item back from done, priority resets to Triage; an item already active when it fires gains the reason and keeps its priority. Where snooze suppresses, a reminder guarantees a return; it does not suppress anything, so earlier activity can still bring the item back sooner. A reminder fires through a standing snooze: at its instant the item returns, and the snooze's remaining suppression ends.
 
 ### Evaluation
 
 The evaluation determines a few properties of the item. First, whether it actually needs my attention. The general rule: *someone or something is waiting on me to do something, and I have not done it since they started waiting.* Apply this per event, not once over the item: my most recent action sets a cutoff, and every triggering event later than both that cutoff and the dismissal watermark contributes its reason. An item carries as many reasons as it has unanswered triggers, and a reason re-arms if it triggers again after I act. The list below is closed — these are the reason values the filters and storage use, and adding a condition means adding a value here first:
 
 - Someone requested review from me (directly or via a team) and I have not reviewed since.
-- It is assigned to me and I have not reviewed it since the author pushed or replied.
+- It is assigned to me: the assignment itself is a trigger, and so are any later reply from the author and any push by someone else.
 - Someone has pinged me and I have not replied.
 - Someone has replied in a thread I participated in.
 - I have explicitly made it active again.
 - A reminder I set has fired.
 - **Exclusive sweep**: it is open in an exclusive repo, where I am the only one who can move anything. This is the one reason that needs nobody to have involved me.
 
-"I have done something" means: submitted a review, commented, pushed a commit, or closed/merged the item. Reactions do not count. Any one of these answers every outstanding trigger at once — the tool does not match actions to the specific requests they satisfy. Answering governs whether a done item returns, the reason pills, and the waiting clock — it never takes an item off the list. An item leaves the list only when I mark it done, snooze it, or it closes or merges. An active item with every trigger answered stays active, showing no reasons and no waiting clock. Exclusive sweep is never answered by activity: its pill and clock stand as long as the item is open. Manually added behaves the same: it stands until I mark the item done.
+"I have done something" means: submitted a review, commented, pushed a commit, or closed/merged the item. Reactions do not count. Any one of these answers every outstanding trigger at once — the tool does not match actions to the specific requests they satisfy. Answering governs whether a done item returns, the reason pills, and the waiting clock — it never takes an item off the list. An item leaves the list only when I mark it done, snooze it, or it closes or merges. An active item with every trigger answered stays active, showing no reasons and no waiting clock. Exclusive sweep is never answered by activity: its pill and clock stand as long as the item is open. Manually added behaves the same: it stands until I mark the item done. Reminder behaves the same: once fired, it stands until I mark the item done.
 
 A PR or issue that becomes merged or closed marks itself done, with a synthetic watermark at the merge/close time. This is one-shot, not permanent suppression: later activity past that watermark can bring it back like any other item, and so can I.
 
@@ -55,7 +55,7 @@ This also computes how long it has been **waiting on me**. The clock runs from t
 
 Items can be github based, but they can also be plain TODOs tracked the same way.
 
-Priorities stick to each item for as long as it is active. Priorities are "Triage/High/Medium/Low". When an item transitions from done to active it resets to Triage, except on a snooze wake, which keeps the priority it had when snoozed.
+Priorities stick to each item for as long as it is active. Priorities are "Triage/High/Medium/Low". When an item transitions from done to active it resets to Triage, except on a snooze wake and except when I explicitly reactivate it — a rescinded done restores the priority along with everything else.
 
 ## UI Views
 
@@ -73,7 +73,7 @@ Routing is a pure function of the input and the configured repository list, so t
 
 Grouping should be available by priority as well as by repository. Sorting should be available by the same, plus by waiting time. Triage should sort highest.
 
-The list looks like a github PR list. On the right hand side of each item is a "done" and a "snooze" button. The snooze button will make the item active again once the timer expires. The snooze durations offered come from the configured presets; see Snooze presets.
+The list looks like a github PR list. On the right hand side of each item is a "done" and a "snooze" button. Snooze and Remind me are separate buttons on every row; both menus draw their durations from the same configured presets (see Time presets). In both menus, presets and the explicit date-time only select a time; two buttons at the bottom apply the selection. The snooze menu offers **Snooze** and **Also remind**; the remind menu offers **Remind me** and **Also snooze**. The combined button applies both: quiet until the time, a guaranteed return at it.
 
 This main screen *only* shows active items.
 
@@ -88,8 +88,8 @@ Filters are GitHub-style dropdown selectors in a bar above the list. Axes combin
 - **State** — active / done / all. Defaults to active.
 - **Snooze** — has a pending wake / plain done / waking before a given time. Any value here implies done, and overrides a conflicting State selection rather than intersecting to nothing.
 - **Priority** — Triage / High / Medium / Low.
-- **Repository** — configured repos, plus a bucket for external one-offs.
-- **Repo kind** — exclusive / shared / external / n/a.
+- **Repository** — configured repos, plus a bucket for external one-offs and a bucket for TODOs.
+- **Repo kind** — exclusive / shared / external / TODO.
 - **Item type** — PR / issue / TODO.
 - **Attention reason** — review requested / assigned / mentioned / thread reply / manually added / reminder / exclusive sweep.
 - **Waiting longer than** — 1d / 3d / 1w.
@@ -131,7 +131,7 @@ Anything the UI writes goes through the same path as a hand edit, so a settings 
 
 The configuration file and menus will store the list of repositories and what kind they are.
 
-The settings screen has a repository table: add by `owner/name`, remove, and set the kind. The kind control offers exclusive and shared only — external and n/a are derived and never chosen. One configured repo is marked the default, which is the repo a bare `#2345` resolves against.
+The settings screen has a repository table: add by `owner/name`, remove, and set the kind. The kind control offers exclusive and shared only — external and TODO are derived and never chosen. One configured repo is marked the default, which is the repo a bare `#2345` resolves against.
 
 Adding a repository checks that it exists — a small targeted query, not an import. The exclusive backfill happens on the next refresh, which already sweeps all issues and PRs on exclusive repos, so the import falls out of the normal path rather than being a second thing that contacts GitHub. Changing a repository's kind is recorded against every tracked item in it. Making a repo exclusive arms the sweep from that moment for open items already tracked, with the clock still running from each item's creation.
 
@@ -143,7 +143,7 @@ On first adding an exclusive repo, every currently open issue and PR is imported
 
 Of course anything explicitly added by me should stay on the list until I've marked it done.
 
-### Snooze presets
+### Time presets
 
 The snooze menu on each row is a configured, ordered list of presets. Editing that list — reorder, rename, add, remove — is a settings screen. Two kinds:
 
@@ -186,7 +186,7 @@ There should be a doctor flag. There should not be subcommands yet. Doctor check
 - **attention reason** = one of the closed set of reasons an item is active: review requested / assigned / mentioned / thread reply / manually added / reminder / exclusive sweep. An item may hold several
 - **dismissal watermark** = the timestamp at which an item last became done, marked by me or written synthetically. Evaluation only considers events strictly after it. Governs membership of the list, never the waiting clock
 - **waiting clock** = how long someone has been waiting on me, measured from the oldest unanswered triggering event. Untouched by anything I do in this tool
-- **repo kind** = **exclusive** / **shared** / **external** / **n/a**. The first two are configured; external is any repo reached by exact `owner/name` without configuration; n/a is a plain TODO with no repo
+- **repo kind** = **exclusive** / **shared** / **external** / **TODO**. The first two are configured; external is any repo reached by exact `owner/name` without configuration; TODO is a plain TODO with no repo
 - **exclusive repo** = a repository that I am the only one responsible for moving anything in, so I need to be aware of *everything* happening
 - **shared repo** = a repository I co-maintain, where I only need to be aware of things I am explicitly involved in
 

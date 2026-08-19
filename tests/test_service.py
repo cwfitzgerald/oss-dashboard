@@ -37,7 +37,7 @@ def test_add_and_complete_a_manual_todo(service: Service) -> None:
     assert added.reasons == (AttentionReason.MANUALLY_ADDED,)
     assert added.text == "write the changelog"
     assert added.item_type is ItemType.TODO
-    assert added.repo_kind is RepoKind.NA
+    assert added.repo_kind is RepoKind.TODO
 
     done = service.mark_done(added.item_id, now=at(hours=2))
     assert done.state is ItemState.DONE
@@ -53,6 +53,7 @@ def test_add_a_github_item_by_reference(service: Service) -> None:
 
 
 def test_priority_change_and_reactivation(service: Service) -> None:
+    """Reactivating takes the done back, so the priority it was filed at stands."""
     item = service.add_manual_item("do the thing", now=at(hours=1))
     service.set_priority(item.item_id, Priority.HIGH, now=at(hours=2))
     assert service.projection(item.item_id).priority is Priority.HIGH
@@ -60,7 +61,19 @@ def test_priority_change_and_reactivation(service: Service) -> None:
     service.mark_done(item.item_id, now=at(hours=3))
     revived = service.make_active(item.item_id, now=at(hours=4))
     assert revived.state is ItemState.ACTIVE
-    assert revived.priority is Priority.TRIAGE
+    assert revived.priority is Priority.HIGH
+    # The manual add was never answered, so it is what the item comes back on.
+    assert revived.reasons == (AttentionReason.MANUALLY_ADDED,)
+    assert revived.waiting_since == at(hours=1)
+    assert revived.dismissal_watermark is None
+
+    # The events are still in the log; only the fold reads past the done.
+    assert [e.kind for e in service.history(item.item_id)] == [
+        EventKind.ITEM_ADDED,
+        EventKind.PRIORITY_CHANGED,
+        EventKind.MARKED_DONE,
+        EventKind.MADE_ACTIVE,
+    ]
 
 
 def test_history_is_the_event_log(service: Service) -> None:
@@ -469,10 +482,17 @@ def test_repository_and_kind_axes(service: Service) -> None:
     )
     assert [p.item_id for p in configured] == [ids["review"]]
 
+    # The external bucket is repositories nothing configured, not "no repository":
+    # a plain TODO is in neither, and has a bucket of its own.
     external = service.filter_items(
         projections, Filters(repositories=frozenset({"external"})), now
     )
     assert [p.item_id for p in external] == [ids["external"]]
+
+    todos = service.filter_items(
+        projections, Filters(repositories=frozenset({"todo"})), now
+    )
+    assert [p.item_id for p in todos] == [ids["todo"]]
 
     exclusive = service.filter_items(
         projections, Filters(repo_kinds=frozenset({RepoKind.EXCLUSIVE})), now
@@ -480,7 +500,7 @@ def test_repository_and_kind_axes(service: Service) -> None:
     assert [p.item_id for p in exclusive] == [ids["sweep"]]
 
     plain_todos = service.filter_items(
-        projections, Filters(repo_kinds=frozenset({RepoKind.NA})), now
+        projections, Filters(repo_kinds=frozenset({RepoKind.TODO})), now
     )
     assert [p.item_id for p in plain_todos] == [ids["todo"]]
 
@@ -533,13 +553,16 @@ def test_sorting_and_grouping(service: Service) -> None:
     groups = service.group_items(active, GroupKey.PRIORITY)
     assert [g.key for g in groups] == ["triage", "low"]
 
+    # An external one-off has a repository and groups under it; only a plain
+    # TODO has none, and it has a bucket of its own.
     repo_groups = service.group_items(active, GroupKey.REPOSITORY)
     assert [g.key for g in repo_groups] == [
         "connorf/solo",
-        "external",
         "gfx-rs/wgpu",
         "some-org/thing",
+        "todo",
     ]
+    assert [g.label for g in repo_groups][-1] == "TODO"
 
 
 def test_an_item_with_no_clock_sorts_as_the_least_waiting(service: Service) -> None:
@@ -614,15 +637,18 @@ def test_a_reminder_brings_a_done_item_back_at_triage(service: Service) -> None:
     assert service.process_due_wakes(now=at(days=4)) == []
 
 
-def test_a_reminder_on_an_active_item_does_nothing(service: Service) -> None:
+def test_a_reminder_on_an_active_item_keeps_its_priority(service: Service) -> None:
+    """Remind me is available on any item. Firing on one I can already see adds
+    the reason without touching the priority."""
     item = service.add_manual_item("keep", now=at(hours=1))
     service.set_priority(item.item_id, Priority.HIGH, now=at(hours=2))
     service.set_reminder(item.item_id, at(days=2), now=at(hours=3))
 
-    service.process_due_wakes(now=at(days=3))
+    wakes = service.process_due_wakes(now=at(days=3))
+    assert [w.kind for w in wakes] == [WakeKind.REMINDER]
     after = service.projection(item.item_id, at(days=3))
     assert after.state is ItemState.ACTIVE
-    assert after.reasons == (AttentionReason.MANUALLY_ADDED,)
+    assert after.reasons == (AttentionReason.MANUALLY_ADDED, AttentionReason.REMINDER)
     assert after.priority is Priority.HIGH
     assert after.waiting_since == at(hours=1)
 

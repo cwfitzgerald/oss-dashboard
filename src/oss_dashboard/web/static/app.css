@@ -100,6 +100,9 @@ code { font:12px/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
 .mi-form label { font-size:11px; color:var(--muted); }
 .mi-form input { font:inherit; font-size:12px; padding:3px 6px; color:var(--fg);
   background:var(--canvas); border:1px solid var(--border); border-radius:6px; }
+/* The two buttons that apply a picked time. Disabled until something is picked. */
+.mi-apply { display:flex; gap:6px; padding:6px 8px 2px; }
+.mi-apply .btn { flex:1; justify-content:center; }
 
 /* ---------- list ---------- */
 /* No overflow clipping here: a row's menu opens upward and out of the list.
@@ -150,9 +153,6 @@ code { font:12px/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
   padding:0; border-radius:6px; color:var(--muted); background:transparent;
   border:1px solid transparent; cursor:pointer; }
 .iconbtn:hover { color:var(--fg); background:var(--btn-bg); border-color:var(--border); }
-.split { display:inline-flex; }
-.split > .iconbtn:first-child { border-top-right-radius:0; border-bottom-right-radius:0; }
-.split .caretbtn { width:16px; border-top-left-radius:0; border-bottom-left-radius:0; margin-left:-1px; }
 
 /* ---------- narrow: driven by the list's own measured width ---------- */
 .list.is-narrow .row {
@@ -167,7 +167,6 @@ code { font:12px/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
 .list.is-narrow .title { font-size:15px; }
 .list.is-narrow .meta { margin-top:4px; row-gap:4px; }
 .list.is-narrow .iconbtn { width:40px; height:40px; border:1px solid var(--border); background:var(--btn-bg); }
-.list.is-narrow .split .caretbtn { width:24px; }
 .list.is-narrow .prio { padding:6px 10px; font-size:13px; }
 .list.is-narrow .group { padding:8px 12px; }
 

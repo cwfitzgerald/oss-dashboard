@@ -42,11 +42,7 @@
     const itemId = itemIdOf(trigger);
 
     if (action === 'dismiss') { closeModal(); return; }
-    if (action === 'snooze-menu') {
-      const dd = trigger.parentElement.querySelector('details');
-      if (dd) dd.open = !dd.open;
-      return;
-    }
+    if (action === 'pick-preset') { pickPreset(trigger); return; }
     if (!itemId) return;
 
     switch (action) {
@@ -63,14 +59,15 @@
         await post('/items/priority', { item_id: itemId, priority: trigger.dataset.priority });
         break;
       case 'snooze':
-        await snooze({ item_id: itemId, preset: trigger.dataset.preset });
+        await snooze({ item_id: itemId, ...pickedTime(trigger) });
         break;
       case 'remind':
-        await remind({
-          item_id: itemId,
-          preset: trigger.dataset.preset,
-          also_snooze: alsoSnooze(trigger),
-        });
+        await remind({ item_id: itemId, ...pickedTime(trigger) });
+        break;
+      case 'both':
+        // One instant, both actions: quiet until it, a guaranteed return at it.
+        // The reminder route writes the pair, so the two land together.
+        await remind({ item_id: itemId, ...pickedTime(trigger), also_snooze: '1' });
         break;
       case 'cancel-reminder':
         closeMenus();
@@ -98,12 +95,53 @@
     logLine(data.error || 'That item could not be snoozed.', 'err');
   }
 
-  // The "also snooze until then" switch lives once at the top of the remind
-  // menu, so every entry below it — preset or explicit — reads the same box.
-  function alsoSnooze(el) {
-    const menu = el.closest('.menu');
-    const box = menu && menu.querySelector('input[name=also_snooze]');
-    return box && box.checked ? '1' : '';
+  // ---------- time menus ----------------------------------------------------
+  // In both menus a preset and the explicit date-time only pick a time; the two
+  // buttons at the bottom are what apply it. Neither can be pressed until
+  // something is picked, so there is no "apply what exactly?" case to define.
+
+  function pickPreset(button) {
+    const menu = button.closest('.menu');
+    if (!menu) return;
+    menu.querySelectorAll('[data-action="pick-preset"]').forEach((entry) => {
+      entry.classList.toggle('on', entry === button);
+    });
+    const at = menu.querySelector('[data-pick-at]');
+    if (at) at.value = '';
+    armApply(menu);
+  }
+
+  // The explicit date and time is the other way to pick, so it clears a preset.
+  document.addEventListener('input', (event) => {
+    const at = event.target.closest('[data-pick-at]');
+    if (!at) return;
+    const menu = at.closest('.menu');
+    if (!menu) return;
+    if (at.value) {
+      menu.querySelectorAll('[data-action="pick-preset"].on').forEach((entry) => {
+        entry.classList.remove('on');
+      });
+    }
+    armApply(menu);
+  });
+
+  function picked(menu) {
+    if (!menu) return null;
+    const at = menu.querySelector('[data-pick-at]');
+    if (at && at.value) return { at: at.value };
+    const preset = menu.querySelector('[data-action="pick-preset"].on');
+    return preset ? { preset: preset.dataset.preset } : null;
+  }
+
+  function pickedTime(button) {
+    return picked(button.closest('.menu')) || {};
+  }
+
+  function armApply(menu) {
+    const ready = picked(menu) !== null;
+    menu.querySelectorAll('[data-apply]').forEach((button) => {
+      button.disabled = !ready;
+    });
   }
 
   async function remind(fields) {
@@ -119,22 +157,6 @@
 
   document.addEventListener('submit', async (event) => {
     const form = event.target;
-    if (form.dataset.action === 'snooze-explicit') {
-      event.preventDefault();
-      const itemId = itemIdOf(form);
-      const at = form.querySelector('input[name=at]').value;
-      if (!itemId || !at) return;
-      await snooze({ item_id: itemId, at });
-      return;
-    }
-    if (form.dataset.action === 'remind-explicit') {
-      event.preventDefault();
-      const itemId = itemIdOf(form);
-      const at = form.querySelector('input[name=at]').value;
-      if (!itemId || !at) return;
-      await remind({ item_id: itemId, at, also_snooze: alsoSnooze(form) });
-      return;
-    }
     if (form.id === 'add-form') {
       event.preventDefault();
       const input = $('#add-input');
