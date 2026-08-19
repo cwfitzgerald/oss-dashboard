@@ -7,6 +7,12 @@ to ask whether a repository exists, and nothing about GitHub. With no
 an added item is tracked and fills in on the next refresh; with no
 `check_repo_fn` a repository is added unchecked.
 
+The first two are handed the run's `RunCollector` and return whatever their
+fetch has to say about itself. The routes read that through
+`runs.SuppliesRunReport` and store one run record; a result that answers nothing
+is still recorded, because the fetch still happened. The collector goes the
+other way: the routes open the run, so they own the list of events it wrote.
+
 The only background work is the local timer, which drives snooze wakes and
 reminders. Both are evaluated against the clock and touch no network.
 """
@@ -23,6 +29,7 @@ import anyio
 from starlette.applications import Starlette
 
 from ..routing import GitHubRef
+from ..runs import RunCollector
 from ..service import Service
 from .routes import build_routes
 from .templating import build_templates
@@ -38,8 +45,8 @@ _MIN_SLEEP = 0.05
 
 def create_app(
     service: Service,
-    refresh_fn: Callable[[], Awaitable[None]] | None = None,
-    fetch_item_fn: Callable[[GitHubRef], Awaitable[Any]] | None = None,
+    refresh_fn: Callable[[RunCollector], Awaitable[Any]] | None = None,
+    fetch_item_fn: Callable[[GitHubRef, RunCollector], Awaitable[Any]] | None = None,
     check_repo_fn: Callable[[str, str], Awaitable[Any]] | None = None,
 ) -> Starlette:
     """Build the app around an already-constructed `Service`."""
@@ -85,13 +92,9 @@ async def _snooze_timer(app: Starlette) -> None:
     poke: asyncio.Event = app.state.snooze_poke
     while True:
         try:
-            service.process_due_snoozes()
+            _, next_wake = service.run_timers()
         except Exception:  # pragma: no cover - a bad row must not kill the timer
             logger.exception("snooze wake failed")
-        try:
-            next_wake = service.next_wake_at()
-        except Exception:  # pragma: no cover
-            logger.exception("could not compute the next wake")
             next_wake = None
 
         poke.clear()

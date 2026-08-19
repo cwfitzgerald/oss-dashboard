@@ -1,4 +1,4 @@
-{% from "partials/menus.html" import remind_menu, snooze_menu with context %}
+{% from "partials/menus.html" import time_menu with context %}
 {% set href = item_href(item) %}
 <div class="modal-body" data-item-id="{{ item.item_id }}">
   <div class="modal-head">
@@ -21,14 +21,15 @@
   <button class="act primary" type="button" data-action="reactivate">Reactivate</button>
   {% endif %}
   <div class="rowline">
-    {{ snooze_menu(item, presets, dd_class="dd", summary_class="act", label="Snooze…") }}
-    {{ remind_menu(item, presets, dd_class="dd", summary_class="act", label="Remind me…") }}
+    {{ time_menu(item, presets, "snooze", dd_class="dd", summary_class="act", label="Snooze…") }}
+    {{ time_menu(item, presets, "remind", dd_class="dd", summary_class="act", label="Remind me…") }}
     {% if item.state == ItemState.ACTIVE %}
+    {% set level = priorities.level(item.priority) %}
     <details class="dd">
-      <summary class="act">Priority: {{ priority_label(item.priority) }}</summary>
+      <summary class="act">Priority: {{ level.name }}</summary>
       <div class="menu">
-        {% for priority in PRIORITY_CHOICES %}
-        <button type="button" class="mi{% if priority == item.priority %} on{% endif %}" data-action="priority" data-priority="{{ priority.value }}">{{ priority_label(priority) }}</button>
+        {% for choice in priorities.levels %}
+        <button type="button" class="mi{% if choice.id == level.id %} on{% endif %}" data-action="priority" data-priority="{{ choice.id }}">{{ choice.name }}</button>
         {% endfor %}
       </div>
     </details>

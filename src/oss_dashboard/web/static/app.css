@@ -3,6 +3,7 @@
    leaves it off to follow the system. */
 
 :root {
+  color-scheme: light;
   --canvas:#fff; --subtle:#f6f8fa; --border:#d1d9e0; --border-muted:#d8dee4;
   --fg:#1f2328; --muted:#59636e; --accent:#0969da; --success:#1a7f37;
   --done:#8250df; --attention:#9a6700; --danger:#cf222e;
@@ -10,6 +11,7 @@
 }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
+    color-scheme: dark;
     --canvas:#0d1117; --subtle:#151b23; --border:#3d444d; --border-muted:#2f353d;
     --fg:#f0f6fc; --muted:#9198a1; --accent:#4493f8; --success:#3fb950;
     --done:#ab7df8; --attention:#d29922; --danger:#f85149;
@@ -17,6 +19,7 @@
   }
 }
 :root[data-theme="dark"] {
+  color-scheme: dark;
   --canvas:#0d1117; --subtle:#151b23; --border:#3d444d; --border-muted:#2f353d;
   --fg:#f0f6fc; --muted:#9198a1; --accent:#4493f8; --success:#3fb950;
   --done:#ab7df8; --attention:#d29922; --danger:#f85149;
@@ -37,9 +40,11 @@ code { font:12px/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
 /* ---------- chrome ---------- */
 /* The bar spans the window; its contents sit in the same column as the list. */
 .topbar { border-bottom:1px solid var(--border); background:var(--subtle); }
-.topbar-inner { display:flex; align-items:center; gap:8px; max-width:1012px;
+.topbar-inner { display:flex; flex-wrap:wrap; align-items:center; gap:8px; max-width:1012px;
   margin:0 auto; padding:12px 16px; }
-.topbar h1 { font-size:14px; font-weight:600; margin:0; flex:1; }
+/* The nav takes the slack, so the page links sit beside the title and the
+   actions stay at the far end. */
+.topbar h1 { font-size:14px; font-weight:600; margin:0; }
 .js .nojs { display:none; }
 .btn { display:inline-flex; align-items:center; gap:6px; font:inherit; font-size:12px;
   font-weight:500; color:var(--fg); background:var(--btn-bg); border:1px solid var(--border);
@@ -60,6 +65,7 @@ code { font:12px/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
 .resolved { font-size:12px; color:var(--muted); padding:4px 12px 0; min-height:20px; }
 .resolved .ok { color:var(--success); font-weight:500; }
 .resolved .bad { color:var(--danger); font-weight:500; }
+.resolved .warn { color:var(--attention); font-weight:500; }
 
 /* ---------- refresh log ---------- */
 .log { border:1px solid var(--border); border-radius:6px; margin:8px 0; background:var(--subtle); }
@@ -92,9 +98,6 @@ code { font:12px/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
 .menu .mi.on { font-weight:600; }
 .menu .mi.on::after { content:" ✓"; color:var(--success); }
 .menu .mi.quiet { color:var(--muted); }
-.menu .mi-check { display:flex; align-items:center; gap:6px; font-size:11px; color:var(--muted);
-  padding:5px 8px; cursor:pointer; border-bottom:1px solid var(--border-muted); margin-bottom:4px; }
-.menu .mi-check input { margin:0; }
 .mi-form { display:flex; flex-direction:column; gap:4px; padding:6px 8px;
   border-top:1px solid var(--border-muted); margin-top:4px; }
 .mi-form label { font-size:11px; color:var(--muted); }
@@ -108,13 +111,30 @@ code { font:12px/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
 /* No overflow clipping here: a row's menu opens upward and out of the list.
    The first group header rounds itself instead. */
 .list { border:1px solid var(--border); border-radius:6px; }
-.group { display:flex; align-items:center; gap:8px; padding:8px 16px; font-size:12px;
-  font-weight:600; background:var(--subtle); border-bottom:1px solid var(--border); }
+/* The header is the collapse control, so it is a button spanning the section. */
+.group { display:flex; align-items:center; gap:8px; width:100%; padding:8px 16px;
+  font:inherit; font-size:12px; font-weight:600; text-align:left; color:var(--fg);
+  background:var(--subtle); border:0; border-bottom:1px solid var(--border);
+  cursor:pointer; }
+.group:hover { background:var(--btn-hover); }
 .grp:first-child .group { border-radius:5px 5px 0 0; }
 .group .count { font-weight:400; color:var(--muted); }
+.group .chev { display:inline-flex; color:var(--muted); }
+/* A quarter turn, and nothing else: GitHub does not animate this. */
+.grp.collapsed .group .chev { transform:rotate(-90deg); }
+.grp.collapsed .group { border-bottom:0; }
+.grp.collapsed:not(:last-of-type) .group { border-bottom:1px solid var(--border); }
+/* Collapsed hides the rows; it never removes them, so a row arriving over SSE
+   still lands in the right section and still counts. Qualified by `.list` to
+   outrank the narrow layout's own `display` on `.row`, which is otherwise the
+   same specificity and comes later in this file. */
+.list .grp.collapsed > .row { display:none; }
 .grp + .grp .group { border-top:1px solid var(--border); }
 .row { display:flex; gap:8px; padding:8px 16px; border-top:1px solid var(--border-muted); }
 .row:hover { background:var(--row-hover); }
+/* The row a link from the Log named. */
+.row:target { background:color-mix(in srgb,var(--accent) 8%,var(--canvas));
+  box-shadow:inset 3px 0 0 var(--accent); }
 .group + .row { border-top:0; }
 .empty { padding:24px 16px; text-align:center; color:var(--muted); font-size:12px; }
 .type { padding-top:2px; }
@@ -138,17 +158,15 @@ code { font:12px/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
 .reason.review { color:var(--accent); border-color:color-mix(in srgb,var(--accent) 40%,transparent); }
 .reason.reminder { color:var(--attention); border-color:color-mix(in srgb,var(--attention) 40%,transparent); }
 .reason.ext { border-style:dashed; }
+/* The colour is configured, so the pill arrives as an inline style: text and
+   background are mixed from it against --fg and --canvas, which is what makes
+   one stored colour follow both themes. The dot takes the text colour. The
+   shape and the spacing live here. */
 .prio { display:inline-flex; align-items:center; gap:5px; font:inherit; font-size:12px;
   font-weight:500; background:transparent; color:var(--muted); border:1px solid var(--border);
   border-radius:6px; padding:1px 6px; cursor:pointer; white-space:nowrap; }
-.prio:hover { background:var(--btn-hover); }
-.prio .dot { width:8px; height:8px; border-radius:50%; flex:none; }
-.prio.triage { color:var(--accent); border-style:dashed;
-  border-color:color-mix(in srgb,var(--accent) 50%,transparent); }
-.prio.triage .dot { background:transparent; border:1px solid var(--accent); }
-.prio.high .dot { background:var(--danger); }
-.prio.med .dot { background:var(--attention); }
-.prio.low .dot { background:var(--muted); }
+.prio:hover { filter:brightness(.97); }
+.prio .dot { width:8px; height:8px; border-radius:50%; flex:none; background:currentColor; }
 .iconbtn { display:inline-flex; align-items:center; justify-content:center; width:26px; height:26px;
   padding:0; border-radius:6px; color:var(--muted); background:transparent;
   border:1px solid transparent; cursor:pointer; }
@@ -188,6 +206,8 @@ code { font:12px/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
 .modal .act::-webkit-details-marker { display:none; }
 .modal .act.primary { background:var(--success); color:#fff; border-color:rgba(31,35,40,.15); }
 .modal .act.quiet { background:transparent; border-color:transparent; color:var(--muted); }
+.modal .act.danger { background:var(--danger); color:#fff; border-color:rgba(31,35,40,.15); }
+.modal form { margin:0; }
 .modal .rowline { display:flex; gap:6px; }
 .modal .rowline > * { flex:1; }
 .history { list-style:none; margin:0 0 12px; padding:0; font-size:12px; }
@@ -213,6 +233,117 @@ h2 { font-size:16px; margin:32px 0 4px; padding-bottom:6px;
 input, select { font:inherit; font-size:12px; padding:3px 6px; color:var(--fg);
   background:var(--canvas); border:1px solid var(--border); border-radius:6px; }
 input.num { width:64px; }
-.presets { display:block; }
+input[type=color] { width:38px; height:26px; padding:1px; cursor:pointer; }
+/* A colour a colour input cannot hold — `var(--fgColor-accent)` and the like —
+   is edited as the text it is, rather than being flattened to black on save. */
+input.colour { width:160px; font:inherit; font-size:12px; }
+.presets, .levels { display:block; }
+.opt.block { display:flex; margin:8px 0; gap:6px; }
+.tbl td.nowrap { white-space:nowrap; }
+.tbl td.nowrap .btn { padding:1px 7px; }
+
+/* ---------- log feed ------------------------------------------------------ */
+/* Every rule here is scoped under .feed or .entry: the log page and the list
+   page share a stylesheet, and `.item`, `.act` and `.head` all mean something
+   else elsewhere in it. */
+.nav { display:flex; align-items:center; gap:4px; flex:1; margin-left:8px; }
+.nav a { font-size:12px; font-weight:500; color:var(--muted); padding:3px 8px;
+  border:1px solid transparent; border-radius:6px; }
+.nav a:hover { color:var(--fg); background:var(--btn-hover); text-decoration:none; }
+.nav a[aria-current=page] { color:var(--fg); background:var(--canvas);
+  border-color:var(--border); }
+
+.feed { margin-top:16px; }
+.feed .daysep { display:flex; align-items:center; gap:10px; font-size:12px; font-weight:600;
+  color:var(--muted); margin:20px 0 12px; }
+.feed .daysep::after { content:""; flex:1; height:1px; background:var(--border); }
+
+.entry { border:1px solid var(--border); border-radius:6px; margin-bottom:10px;
+  background:var(--canvas); overflow:hidden; }
+.entry.run { border-left:3px solid var(--border-muted); }
+.entry.run.live { border-left-color:var(--accent); }
+.entry.run.failed { border-left-color:var(--danger); }
+
+.entry .head { display:flex; flex-wrap:wrap; align-items:center; gap:8px; padding:8px 12px;
+  background:var(--subtle); font-size:12px; }
+.entry summary.head { cursor:pointer; list-style:none; }
+.entry summary.head::-webkit-details-marker { display:none; }
+.entry[open] > summary.head { border-bottom:1px solid var(--border); }
+.entry .head .what { font-weight:600; font-size:13px; color:var(--fg); }
+.entry .head .rest { color:var(--muted); min-width:0; }
+.entry .head .spacer { flex:1; }
+.entry .head .disc { color:var(--muted); fill:var(--muted); }
+.entry[open] > summary.head .disc { transform:rotate(180deg); }
+.entry.failed .head { background:color-mix(in srgb,var(--danger) 8%,var(--subtle)); }
+.entry.failed .head .what, .entry.failed .head .rest { color:var(--danger); }
+.entry.failed .head .icon { fill:var(--danger); }
+.entry .head .live-dot { width:8px; height:8px; border-radius:50%; background:var(--accent); flex:none; }
+
+.entry .stream { padding:6px 12px; background:var(--subtle);
+  font:12px/1.6 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
+.entry .stream .line { white-space:pre-wrap; color:var(--muted); }
+.entry .stream .line.err { color:var(--danger); }
+.entry .stream .line.ok { color:var(--success); }
+
+.entry .body { padding:0; }
+.entry .note-line { padding:8px 12px; font-size:12px; color:var(--muted); }
+.entry.failed .note-line { color:var(--fg); }
+
+.entry .chgroup + .chgroup { border-top:1px solid var(--border-muted); }
+.entry .chgroup > h3 { margin:0; padding:6px 12px; font-size:12px; font-weight:600;
+  color:var(--fg); background:var(--canvas); }
+.entry .chgroup > h3 .count { font-weight:400; color:var(--muted); }
+.entry .item { display:flex; align-items:baseline; gap:8px; padding:5px 12px 5px 16px;
+  border-top:1px solid var(--border-muted); font-size:12px; }
+.entry .item:hover { background:var(--row-hover); }
+.entry .item .type { align-self:center; line-height:0; }
+.entry .item .type .open { fill:var(--success); }
+.entry .item .type .merged { fill:var(--done); }
+.entry .item .type .closed, .entry .item .type .todo,
+.entry .item .type .unknown { fill:var(--muted); }
+.entry .ref { color:var(--accent); font-variant-numeric:tabular-nums; white-space:nowrap; }
+.entry .ident { display:inline-flex; align-items:baseline; gap:5px; white-space:nowrap; }
+.entry .ident .gh { display:inline-flex; align-self:center; line-height:0; color:var(--muted); }
+.entry .ident .gh:hover { color:var(--fg); }
+.entry .item .name { color:var(--fg); flex:1; min-width:0; overflow:hidden;
+  text-overflow:ellipsis; white-space:nowrap; }
+.entry .item .did { color:var(--muted); white-space:nowrap; }
+.entry .item .did.merged { color:var(--done); }
+.entry .item .did.review { color:var(--accent); }
+.entry .srcs { border-top:1px solid var(--border-muted); padding:4px 0; }
+.entry .src { padding:2px 12px; font-size:12px; color:var(--muted); }
+.entry .src.warn { color:var(--attention); }
+.entry .src.bad { color:var(--danger); }
+.entry .foot { padding:6px 12px; border-top:1px solid var(--border-muted); background:var(--subtle);
+  font-size:12px; color:var(--muted); }
+
+.entry.cluster, .entry.cluster .head { background:var(--canvas); }
+.entry.cluster .head .who { font-weight:600; font-size:13px; }
+.entry.cluster .head .who.you { color:var(--fg); }
+.entry.cluster .head .icon { fill:var(--muted); }
+.entry .act { display:flex; align-items:baseline; gap:8px; padding:5px 12px 5px 16px;
+  border-top:1px solid var(--border-muted); font-size:12px; }
+.entry .act:hover { background:var(--row-hover); }
+.entry .act .verb { color:var(--fg); white-space:nowrap; }
+.entry .act .dash { color:var(--muted); }
+.entry .act .name { color:var(--muted); flex:1; min-width:0; overflow:hidden;
+  text-overflow:ellipsis; white-space:nowrap; }
+.feed .older { margin-top:12px; }
+
+.feed.is-narrow .item, .feed.is-narrow .act {
+  display:grid; grid-template-columns:16px 1fr; column-gap:8px; row-gap:2px;
+  padding:8px 12px; }
+.feed.is-narrow .item .type { grid-row:1; grid-column:1; }
+.feed.is-narrow .item .ident { grid-row:1; grid-column:2; }
+.feed.is-narrow .item .name { grid-row:2; grid-column:2; white-space:normal; }
+.feed.is-narrow .item .did { grid-row:3; grid-column:2; white-space:normal; }
+.feed.is-narrow .act .verb { grid-row:1; grid-column:1 / span 2; }
+.feed.is-narrow .act .dash { display:none; }
+.feed.is-narrow .act .ident { grid-row:2; grid-column:1 / span 2; }
+.feed.is-narrow .act .name { grid-row:3; grid-column:1 / span 2; white-space:normal; }
+.feed.is-narrow .head { padding:10px 12px; }
+.feed.is-narrow .head .rest { order:3; flex-basis:100%; }
+.feed.is-narrow .head .spacer { display:none; }
+.feed.is-narrow .head .disc { margin-left:auto; }
 
 @media (prefers-reduced-motion:no-preference) { .row, .btn, .iconbtn { transition:background-color .1s; } }

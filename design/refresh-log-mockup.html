@@ -1,0 +1,403 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OSS Dashboard — log tab</title>
+<style>
+:root {
+  --canvas:#fff; --subtle:#f6f8fa; --border:#d1d9e0; --border-muted:#d8dee4;
+  --fg:#1f2328; --muted:#59636e; --accent:#0969da; --success:#1a7f37;
+  --done:#8250df; --attention:#9a6700; --danger:#cf222e;
+  --btn-bg:#f6f8fa; --btn-hover:#eef1f4; --row-hover:#f6f8fa; --overlay:rgba(31,35,40,.4);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --canvas:#0d1117; --subtle:#151b23; --border:#3d444d; --border-muted:#2f353d;
+    --fg:#f0f6fc; --muted:#9198a1; --accent:#4493f8; --success:#3fb950;
+    --done:#ab7df8; --attention:#d29922; --danger:#f85149;
+    --btn-bg:#212830; --btn-hover:#262c36; --row-hover:#151b23; --overlay:rgba(1,4,9,.6);
+  }
+}
+:root[data-theme="dark"] {
+  --canvas:#0d1117; --subtle:#151b23; --border:#3d444d; --border-muted:#2f353d;
+  --fg:#f0f6fc; --muted:#9198a1; --accent:#4493f8; --success:#3fb950;
+  --done:#ab7df8; --attention:#d29922; --danger:#f85149;
+  --btn-bg:#212830; --btn-hover:#262c36; --row-hover:#151b23; --overlay:rgba(1,4,9,.6);
+}
+* { box-sizing:border-box; }
+body { margin:0; background:var(--canvas); color:var(--fg);
+  font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans",Helvetica,Arial,sans-serif; }
+a { color:var(--accent); text-decoration:none; }
+a:hover { text-decoration:underline; }
+.wrap { max-width:1012px; margin:0 auto; padding:0 16px 64px; }
+.icon { width:16px; height:16px; flex:none; fill:currentColor; }
+.icon.sm { width:14px; height:14px; }
+:focus-visible { outline:2px solid var(--accent); outline-offset:1px; }
+
+/* ---------- chrome ---------- */
+.topbar { border-bottom:1px solid var(--border); background:var(--subtle); }
+.topbar-inner { display:flex; flex-wrap:wrap; align-items:center; gap:8px; max-width:1012px;
+  margin:0 auto; padding:12px 16px; }
+.topbar h1 { font-size:14px; font-weight:600; margin:0; }
+.nav { display:flex; align-items:center; gap:4px; flex:1; margin-left:8px; }
+.nav a { font-size:12px; font-weight:500; color:var(--muted); padding:3px 8px;
+  border:1px solid transparent; border-radius:6px; }
+.nav a:hover { color:var(--fg); background:var(--btn-hover); text-decoration:none; }
+.nav a[aria-current=page] { color:var(--fg); background:var(--canvas);
+  border-color:var(--border); }
+.btn { display:inline-flex; align-items:center; gap:6px; font:inherit; font-size:12px;
+  font-weight:500; color:var(--fg); background:var(--btn-bg); border:1px solid var(--border);
+  border-radius:6px; padding:3px 8px; cursor:pointer; white-space:nowrap; }
+.btn:hover { background:var(--btn-hover); text-decoration:none; }
+.btn.primary { color:#fff; background:var(--success); border-color:rgba(31,35,40,.15); }
+.wait { font-size:12px; font-variant-numeric:tabular-nums; color:var(--muted); white-space:nowrap; }
+
+/* ---------- feed ---------- */
+.feed { margin-top:16px; }
+.daysep { display:flex; align-items:center; gap:10px; font-size:12px; font-weight:600;
+  color:var(--muted); margin:20px 0 12px; }
+.daysep::after { content:""; flex:1; height:1px; background:var(--border); }
+
+.entry { border:1px solid var(--border); border-radius:6px; margin-bottom:10px;
+  background:var(--canvas); overflow:hidden; }
+.entry.run { border-left:3px solid var(--border-muted); }
+.entry.run.live { border-left-color:var(--accent); }
+.entry.run.failed { border-left-color:var(--danger); }
+
+/* head — used both as a plain div (live) and as a <summary> */
+.head { display:flex; flex-wrap:wrap; align-items:center; gap:8px; padding:8px 12px;
+  background:var(--subtle); font-size:12px; }
+summary.head { cursor:pointer; list-style:none; }
+summary.head::-webkit-details-marker { display:none; }
+details[open] > summary.head { border-bottom:1px solid var(--border); }
+.head .what { font-weight:600; font-size:13px; color:var(--fg); }
+.head .rest { color:var(--muted); min-width:0; }
+.head .spacer { flex:1; }
+.head .disc { color:var(--muted); }
+details[open] > summary.head .disc { transform:rotate(180deg); }
+.entry.failed .head { background:color-mix(in srgb,var(--danger) 8%,var(--subtle)); }
+.entry.failed .head .what, .entry.failed .head .rest { color:var(--danger); }
+.entry.failed .head .icon { fill:var(--danger); }
+.head .live-dot { width:8px; height:8px; border-radius:50%; background:var(--accent); flex:none; }
+
+/* live streaming body — same monospace panel the refresh panel already uses */
+.stream { padding:6px 12px; background:var(--subtle);
+  font:12px/1.6 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
+.stream .line { white-space:pre-wrap; color:var(--muted); }
+
+.body { padding:0; }
+.note-line { padding:8px 12px; font-size:12px; color:var(--muted); }
+.entry.failed .note-line { color:var(--fg); }
+
+/* ---------- change groups ---------- */
+.chgroup + .chgroup { border-top:1px solid var(--border-muted); }
+.chgroup > h3 { margin:0; padding:6px 12px; font-size:12px; font-weight:600;
+  color:var(--fg); background:var(--canvas); }
+.chgroup > h3 .count { font-weight:400; color:var(--muted); }
+.item { display:flex; align-items:baseline; gap:8px; padding:5px 12px 5px 16px;
+  border-top:1px solid var(--border-muted); font-size:12px; }
+.item:hover { background:var(--row-hover); }
+.item .type { align-self:center; line-height:0; }
+.item .type .open { fill:var(--success); }
+.item .type .merged { fill:var(--done); }
+.item .type .closed { fill:var(--danger); }
+.item .type .todo { fill:var(--muted); }
+.item .ref { color:var(--accent); font-variant-numeric:tabular-nums; white-space:nowrap; }
+.item .name { color:var(--fg); flex:1; min-width:0; overflow:hidden;
+  text-overflow:ellipsis; white-space:nowrap; }
+.item .did { color:var(--muted); white-space:nowrap; }
+.item .did.merged { color:var(--done); }
+.item .did.review { color:var(--accent); }
+.foot { padding:6px 12px; border-top:1px solid var(--border-muted); background:var(--subtle);
+  font-size:12px; color:var(--muted); }
+
+/* ---------- action / timer clusters ---------- */
+.entry.cluster .head { background:var(--canvas); }
+.entry.cluster { background:var(--canvas); }
+.entry.cluster .head .who { font-weight:600; font-size:13px; }
+.entry.cluster .head .who.you { color:var(--fg); }
+.entry.cluster .head .icon { fill:var(--muted); }
+.act { display:flex; align-items:baseline; gap:8px; padding:5px 12px 5px 16px;
+  border-top:1px solid var(--border-muted); font-size:12px; }
+.act:hover { background:var(--row-hover); }
+.act .verb { color:var(--fg); white-space:nowrap; }
+.act .dash { color:var(--muted); }
+.act .ref { color:var(--accent); font-variant-numeric:tabular-nums; white-space:nowrap; }
+.act .name { color:var(--muted); flex:1; min-width:0; overflow:hidden;
+  text-overflow:ellipsis; white-space:nowrap; }
+
+/* ---------- narrow: measured width, same approach as the row mockup ---------- */
+.feed.is-narrow .item, .feed.is-narrow .act {
+  display:grid; grid-template-columns:16px 1fr; column-gap:8px; row-gap:2px;
+  padding:8px 12px; }
+.feed.is-narrow .item .type { grid-row:1; grid-column:1; }
+.feed.is-narrow .item .ref { grid-row:1; grid-column:2; }
+.feed.is-narrow .item .name { grid-row:2; grid-column:2; white-space:normal; }
+.feed.is-narrow .item .did { grid-row:3; grid-column:2; white-space:normal; }
+.feed.is-narrow .act .verb { grid-row:1; grid-column:1 / span 2; }
+.feed.is-narrow .act .dash { display:none; }
+.feed.is-narrow .act .ref { grid-row:2; grid-column:1 / span 2; }
+.feed.is-narrow .act .name { grid-row:3; grid-column:1 / span 2; white-space:normal; }
+.feed.is-narrow .head { padding:10px 12px; }
+.feed.is-narrow .head .rest { order:3; flex-basis:100%; }
+.feed.is-narrow .head .spacer { display:none; }
+.feed.is-narrow .head .disc { margin-left:auto; }
+
+/* ---------- annotations ---------- */
+h2 { font-size:16px; margin:40px 0 4px; padding-bottom:6px; border-bottom:1px solid var(--border);
+  font-weight:600; }
+h2 .tag { font-size:12px; font-weight:400; color:var(--muted); margin-left:8px; }
+.note { font-size:12px; color:var(--muted); margin:6px 0 14px; }
+.note b { color:var(--fg); font-weight:600; }
+.q { border-left:3px solid var(--attention); padding:2px 0 2px 10px; margin:10px 0; font-size:12px; }
+.q b { color:var(--fg); }
+.toggle { display:flex; flex-wrap:wrap; gap:6px; align-items:center; margin:16px 0 0;
+  font-size:12px; color:var(--muted); }
+.toggle .gap { width:8px; }
+.toggle .btn[aria-pressed=true] { background:var(--accent); color:#fff; border-color:transparent; }
+@media (prefers-reduced-motion:no-preference) { .btn, .item, .act { transition:background-color .1s; } }
+@media (max-width: 720px) { .topbar .wait { display:none; } }
+</style>
+</head>
+<body>
+
+<div class="topbar">
+  <div class="topbar-inner">
+    <svg class="icon" viewBox="0 0 16 16"><path d="M8 0a8 8 0 1 0 0 16A8 8 0 0 0 8 0Zm0 1.5a6.5 6.5 0 1 1 0 13 6.5 6.5 0 0 1 0-13Zm2.28 4.22a.75.75 0 0 1 0 1.06l-3 3a.75.75 0 0 1-1.06 0l-1.5-1.5a.75.75 0 1 1 1.06-1.06l.97.97 2.47-2.47a.75.75 0 0 1 1.06 0Z"/></svg>
+    <h1>OSS Dashboard</h1>
+    <nav class="nav">
+      <a href="#">Dashboard</a>
+      <a href="#" aria-current="page">Log</a>
+      <a href="#">Settings</a>
+    </nav>
+    <span class="wait">rate limit 4,812</span>
+    <button class="btn primary">Refresh</button>
+  </div>
+</div>
+
+<div class="wrap">
+  <div class="toggle">
+    <span>Theme:</span>
+    <button class="btn" data-theme-set="system" aria-pressed="true">System</button>
+    <button class="btn" data-theme-set="light" aria-pressed="false">Light</button>
+    <button class="btn" data-theme-set="dark" aria-pressed="false">Dark</button>
+    <span class="gap"></span>
+    <span>Layout:</span>
+    <button class="btn" data-force="auto" aria-pressed="true">Auto</button>
+    <button class="btn" data-force="wide" aria-pressed="false">Force wide</button>
+    <button class="btn" data-force="narrow" aria-pressed="false">Force narrow</button>
+    <span id="measured"></span>
+  </div>
+
+  <div class="feed" id="feed">
+
+    <!-- a) live run -->
+    <div class="entry run live">
+      <div class="head">
+        <span class="live-dot"></span>
+        <span class="what">Refresh</span>
+        <span class="rest">· running · started 14:02:11</span>
+      </div>
+      <div class="stream">
+        <div class="line">notifications · 3 threads</div>
+        <div class="line">exclusive_pulls · walking gfx-rs/wgpu…</div>
+      </div>
+    </div>
+
+    <!-- b) expanded completed run -->
+    <details class="entry run" open>
+      <summary class="head">
+        <svg class="icon sm" viewBox="0 0 16 16"><path d="M8 2.5a5.5 5.5 0 1 0 5.5 5.5.75.75 0 0 1 1.5 0A7 7 0 1 1 8 1v1.5Z"/><path d="M8 4.466V.534a.25.25 0 0 1 .41-.192l2.36 1.966c.12.1.12.284 0 .384L8.41 4.658A.25.25 0 0 1 8 4.466Z"/></svg>
+        <span class="what">Refresh</span>
+        <span class="rest">· Aug 18, 14:02 · 28s · 6 items changed, 41 seen</span>
+        <span class="spacer"></span>
+        <svg class="icon sm disc" viewBox="0 0 16 16"><path d="M12.78 6.22a.75.75 0 0 1 0 1.06l-4.25 4.25a.75.75 0 0 1-1.06 0L3.22 7.28a.75.75 0 0 1 1.06-1.06L8 9.94l3.72-3.72a.75.75 0 0 1 1.06 0Z"/></svg>
+      </summary>
+      <div class="body">
+
+        <div class="chgroup">
+          <h3>Became active <span class="count">(2)</span></h3>
+          <div class="item">
+            <span class="type"><svg class="icon sm open" viewBox="0 0 16 16"><path d="M1.5 3.25a2.25 2.25 0 1 1 3 2.122v5.256a2.251 2.251 0 1 1-1.5 0V5.372A2.25 2.25 0 0 1 1.5 3.25Zm5.677-.177L9.573.677A.25.25 0 0 1 10 .854V2.5h1A2.5 2.5 0 0 1 13.5 5v5.628a2.251 2.251 0 1 1-1.5 0V5a1 1 0 0 0-1-1h-1v1.646a.25.25 0 0 1-.427.177L7.177 3.427a.25.25 0 0 1 0-.354ZM3.75 2.5a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5Zm0 9.5a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5Zm8.25.75a.75.75 0 1 0 1.5 0 .75.75 0 0 0-1.5 0Z"/></svg></span>
+            <a class="ref" href="#">gfx-rs/wgpu#10112</a>
+            <span class="name">Fix mipmap generation on compressed formats</span>
+            <span class="did review">— review requested</span>
+          </div>
+          <div class="item">
+            <span class="type"><svg class="icon sm open" viewBox="0 0 16 16"><path d="M1.5 3.25a2.25 2.25 0 1 1 3 2.122v5.256a2.251 2.251 0 1 1-1.5 0V5.372A2.25 2.25 0 0 1 1.5 3.25Zm5.677-.177L9.573.677A.25.25 0 0 1 10 .854V2.5h1A2.5 2.5 0 0 1 13.5 5v5.628a2.251 2.251 0 1 1-1.5 0V5a1 1 0 0 0-1-1h-1v1.646a.25.25 0 0 1-.427.177L7.177 3.427a.25.25 0 0 1 0-.354ZM3.75 2.5a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5Zm0 9.5a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5Zm8.25.75a.75.75 0 1 0 1.5 0 .75.75 0 0 0-1.5 0Z"/></svg></span>
+            <a class="ref" href="#">Yatekii/imgui-wgpu-rs#163</a>
+            <span class="name">Bump wgpu from 24.0.1 to 25.0.0</span>
+            <span class="did">— exclusive sweep: new PR by dependabot[bot]</span>
+          </div>
+        </div>
+
+        <div class="chgroup">
+          <h3>Filed done <span class="count">(1)</span></h3>
+          <div class="item">
+            <span class="type"><svg class="icon sm open" viewBox="0 0 16 16"><path d="M8 9.5a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3Z"/><path d="M8 0a8 8 0 1 1 0 16A8 8 0 0 1 8 0ZM1.5 8a6.5 6.5 0 1 0 13 0 6.5 6.5 0 0 0-13 0Z"/></svg></span>
+            <a class="ref" href="#">gfx-rs/wgpu#9951</a>
+            <span class="name">Timestamp queries return zero on Metal</span>
+            <span class="did">— nothing was waiting</span>
+          </div>
+        </div>
+
+        <div class="chgroup">
+          <h3>Closed or merged <span class="count">(2)</span></h3>
+          <div class="item">
+            <span class="type"><svg class="icon sm merged" viewBox="0 0 16 16"><path d="M5.45 5.154A4.25 4.25 0 0 0 9.25 7.5h1.378a2.251 2.251 0 1 1 0 1.5H9.25A5.734 5.734 0 0 1 5 7.123v3.505a2.25 2.25 0 1 1-1.5 0V5.372a2.25 2.25 0 1 1 1.95-.218ZM4.25 13.5a.75.75 0 1 0 0-1.5.75.75 0 0 0 0 1.5Zm8.5-4.5a.75.75 0 1 0 0-1.5.75.75 0 0 0 0 1.5ZM5 3.25a.75.75 0 1 0-1.5 0 .75.75 0 0 0 1.5 0Z"/></svg></span>
+            <a class="ref" href="#">gfx-rs/wgpu#9929</a>
+            <span class="name">Implement occlusion query support in the Vulkan backend</span>
+            <span class="did merged">— merged by cwfitzgerald</span>
+          </div>
+          <div class="item">
+            <span class="type"><svg class="icon sm closed" viewBox="0 0 16 16"><path d="M2.343 13.657A8 8 0 1 1 13.658 2.343 8 8 0 0 1 2.343 13.657ZM6.03 4.97a.75.75 0 0 0-1.06 1.06L6.94 8 4.97 9.97a.75.75 0 1 0 1.06 1.06L8 9.06l1.97 1.97a.75.75 0 1 0 1.06-1.06L9.06 8l1.97-1.97a.75.75 0 1 0-1.06-1.06L8 6.94Z"/></svg></span>
+            <a class="ref" href="#">gfx-rs/naga#2201</a>
+            <span class="name">WGSL parser accepts an empty const-assert body</span>
+            <span class="did">— closed</span>
+          </div>
+        </div>
+
+        <div class="chgroup">
+          <h3>Observed, no state change <span class="count">(1)</span></h3>
+          <div class="item">
+            <span class="type"><svg class="icon sm open" viewBox="0 0 16 16"><path d="M8 9.5a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3Z"/><path d="M8 0a8 8 0 1 1 0 16A8 8 0 0 1 8 0ZM1.5 8a6.5 6.5 0 1 0 13 0 6.5 6.5 0 0 0-13 0Z"/></svg></span>
+            <a class="ref" href="#">gfx-rs/wgpu#10088</a>
+            <span class="name">Surface loss on Wayland compositor restart is unrecoverable</span>
+            <span class="did">— 3 comments, 1 push</span>
+          </div>
+        </div>
+
+        <div class="foot">41 items unchanged · rate limit 4,812 remaining</div>
+      </div>
+    </details>
+
+    <!-- c) collapsed empty run -->
+    <details class="entry run">
+      <summary class="head">
+        <svg class="icon sm" viewBox="0 0 16 16"><path d="M8 2.5a5.5 5.5 0 1 0 5.5 5.5.75.75 0 0 1 1.5 0A7 7 0 1 1 8 1v1.5Z"/><path d="M8 4.466V.534a.25.25 0 0 1 .41-.192l2.36 1.966c.12.1.12.284 0 .384L8.41 4.658A.25.25 0 0 1 8 4.466Z"/></svg>
+        <span class="what">Refresh</span>
+        <span class="rest">· Aug 18, 13:12 · 19s · nothing changed</span>
+        <span class="spacer"></span>
+        <svg class="icon sm disc" viewBox="0 0 16 16"><path d="M12.78 6.22a.75.75 0 0 1 0 1.06l-4.25 4.25a.75.75 0 0 1-1.06 0L3.22 7.28a.75.75 0 0 1 1.06-1.06L8 9.94l3.72-3.72a.75.75 0 0 1 1.06 0Z"/></svg>
+      </summary>
+      <div class="body">
+        <div class="foot">44 items unchanged · rate limit 4,861 remaining</div>
+      </div>
+    </details>
+
+    <!-- d) user action cluster -->
+    <details class="entry cluster">
+      <summary class="head">
+        <svg class="icon sm" viewBox="0 0 16 16"><path d="M10.561 8.073a6.005 6.005 0 0 1 3.432 5.142.75.75 0 1 1-1.498.07 4.5 4.5 0 0 0-8.99 0 .75.75 0 0 1-1.498-.07 6.004 6.004 0 0 1 3.431-5.142A3.999 3.999 0 0 1 8 1a4 4 0 0 1 2.561 7.073ZM10.5 5a2.5 2.5 0 1 0-5 0 2.5 2.5 0 0 0 5 0Z"/></svg>
+        <span class="who you">You</span>
+        <span class="rest">· 13:05–13:09 · marked 5 done · reprioritized 3 · snoozed 1</span>
+        <span class="spacer"></span>
+        <svg class="icon sm disc" viewBox="0 0 16 16"><path d="M12.78 6.22a.75.75 0 0 1 0 1.06l-4.25 4.25a.75.75 0 0 1-1.06 0L3.22 7.28a.75.75 0 0 1 1.06-1.06L8 9.94l3.72-3.72a.75.75 0 0 1 1.06 0Z"/></svg>
+      </summary>
+      <div class="body">
+        <div class="act"><span class="verb">marked done</span><span class="dash">—</span>
+          <a class="ref" href="#">gfx-rs/wgpu#10054</a>
+          <span class="name">Document the surface configuration defaults</span></div>
+        <div class="act"><span class="verb">marked done</span><span class="dash">—</span>
+          <a class="ref" href="#">gfx-rs/wgpu#10041</a>
+          <span class="name">Drop the unused feature gate on push constants</span></div>
+        <div class="act"><span class="verb">marked done</span><span class="dash">—</span>
+          <a class="ref" href="#">gfx-rs/naga#2194</a>
+          <span class="name">Reject duplicate struct member names</span></div>
+        <div class="act"><span class="verb">marked done</span><span class="dash">—</span>
+          <a class="ref" href="#">bevyengine/bevy#19204</a>
+          <span class="name">Add WGSL const-assert diagnostics</span></div>
+        <div class="act"><span class="verb">marked done</span><span class="dash">—</span>
+          <a class="ref" href="#">connorslade/ctt#42</a>
+          <span class="name">Crash in texture format conversion on Zen 5</span></div>
+        <div class="act"><span class="verb">priority → High</span><span class="dash">—</span>
+          <a class="ref" href="#">gfx-rs/wgpu#10071</a>
+          <span class="name">Validation error on bind group layout compatibility</span></div>
+        <div class="act"><span class="verb">priority → High</span><span class="dash">—</span>
+          <a class="ref" href="#">gfx-rs/wgpu#10088</a>
+          <span class="name">Surface loss on Wayland compositor restart is unrecoverable</span></div>
+        <div class="act"><span class="verb">priority → Low</span><span class="dash">—</span>
+          <a class="ref" href="#">gfx-rs/naga#2188</a>
+          <span class="name">Tidy the WGSL keyword table</span></div>
+        <div class="act"><span class="verb">snoozed until Aug 25</span><span class="dash">—</span>
+          <a class="ref" href="#">gfx-rs/wgpu#9977</a>
+          <span class="name">Rewrite the buffer mapping docs</span></div>
+      </div>
+    </details>
+
+    <!-- e) timer cluster -->
+    <details class="entry cluster">
+      <summary class="head">
+        <svg class="icon sm" viewBox="0 0 16 16"><path d="M8 1.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13ZM0 8a8 8 0 1 1 16 0A8 8 0 0 1 0 8Zm8.75-4.25v3.5l2.25 1.5-.75 1.25L7.25 8V3.75Z"/></svg>
+        <span class="who">Wakes</span>
+        <span class="rest">· 09:00 · 2 snoozes woke, 1 reminder fired</span>
+        <span class="spacer"></span>
+        <svg class="icon sm disc" viewBox="0 0 16 16"><path d="M12.78 6.22a.75.75 0 0 1 0 1.06l-4.25 4.25a.75.75 0 0 1-1.06 0L3.22 7.28a.75.75 0 0 1 1.06-1.06L8 9.94l3.72-3.72a.75.75 0 0 1 1.06 0Z"/></svg>
+      </summary>
+      <div class="body">
+        <div class="act"><span class="verb">snooze ended</span><span class="dash">—</span>
+          <a class="ref" href="#">gfx-rs/wgpu#9846</a>
+          <span class="name">Split the device lost callback out of the queue</span></div>
+        <div class="act"><span class="verb">snooze ended</span><span class="dash">—</span>
+          <a class="ref" href="#">gfx-rs/naga#2160</a>
+          <span class="name">Constant folding drops the sign on integer literals</span></div>
+        <div class="act"><span class="verb">reminder fired</span><span class="dash">—</span>
+          <a class="ref" href="#">gfx-rs/wgpu#9902</a>
+          <span class="name">Write up the security audit scope before the W3C call</span></div>
+      </div>
+    </details>
+
+    <!-- 3) date separator -->
+    <div class="daysep">Aug 17</div>
+
+    <!-- f) failed run -->
+    <div class="entry run failed">
+      <div class="head">
+        <svg class="icon sm" viewBox="0 0 16 16"><path d="M6.457 1.047c.659-1.234 2.427-1.234 3.086 0l6.082 11.378A1.75 1.75 0 0 1 14.082 15H1.918a1.75 1.75 0 0 1-1.543-2.575Zm1.763.707a.25.25 0 0 0-.44 0L1.698 13.132a.25.25 0 0 0 .22.368h12.164a.25.25 0 0 0 .22-.368Zm.53 3.996v2.5a.75.75 0 0 1-1.5 0v-2.5a.75.75 0 0 1 1.5 0ZM9 11a1 1 0 1 1-2 0 1 1 0 0 1 2 0Z"/></svg>
+        <span class="what">Refresh</span>
+        <span class="rest">· Aug 17, 22:40 · failed — bad credentials</span>
+      </div>
+      <div class="note-line">GitHub rejected the token on the first query. No items were read and nothing changed.</div>
+    </div>
+
+  </div>
+
+  <h2>What this tab is<span class="tag">proposal</span></h2>
+  <p class="note">The durable, append-only record of every refresh and every in-tool action, newest first. The panel on the dashboard shows the run you are watching; this page keeps every run after it ends, so <b>"what did the last refresh actually do"</b> stays answerable tomorrow.</p>
+
+  <h2>Decisions this encodes</h2>
+  <div class="q"><b>Runs carry a left accent, your actions do not.</b> The accent separates what GitHub told us from what you did, at a glance and without a second column.</div>
+  <div class="q"><b>Headers count two numbers, not one.</b> "N items changed, M seen" says both how much moved and how much was checked, so a quiet run reads as quiet rather than as a failure.</div>
+  <div class="q"><b>Changes group by outcome, not by repository.</b> You come here asking what happened, not where.</div>
+  <div class="q"><b>Empty and failed runs still get an entry.</b> A gap in the feed would be indistinguishable from a refresh nobody pressed.</div>
+  <div class="q"><b>Your actions collapse into one entry per burst.</b> Five separate "marked done" cards would bury the refresh that came before them.</div>
+</div>
+
+<script>
+// Theme: no attribute follows the system, an attribute pins the choice.
+document.querySelectorAll('[data-theme-set]').forEach(b => b.addEventListener('click', () => {
+  const v = b.dataset.themeSet;
+  if (v === 'system') document.documentElement.removeAttribute('data-theme');
+  else document.documentElement.setAttribute('data-theme', v);
+  document.querySelectorAll('[data-theme-set]').forEach(o =>
+    o.setAttribute('aria-pressed', String(o === b)));
+}));
+
+// Narrow layout comes from the feed's own measured width, as in the row mockup.
+const NARROW_AT = 720;
+let force = 'auto';
+const feed = document.getElementById('feed');
+function apply() {
+  const w = feed.getBoundingClientRect().width;
+  const narrow = force === 'auto' ? w < NARROW_AT : force === 'narrow';
+  feed.classList.toggle('is-narrow', narrow);
+  document.getElementById('measured').textContent =
+    `feed measures ${Math.round(w)}px → ${narrow ? 'narrow' : 'wide'}`;
+}
+new ResizeObserver(apply).observe(document.documentElement);
+new ResizeObserver(apply).observe(feed);
+apply();
+</script>
+</body>
+</html>

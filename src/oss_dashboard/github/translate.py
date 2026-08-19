@@ -38,7 +38,6 @@ from ..events import (
 )
 
 __all__ = [
-    "NOTIFICATION_REASONS",
     "TEAM_REVIEWER_PREFIX",
     "ItemSnapshot",
     "NotificationTrigger",
@@ -46,6 +45,7 @@ __all__ = [
     "dedupe",
     "events_from_snapshot",
     "events_from_timeline",
+    "newest_timeline_moment",
     "parse_item_node",
     "parse_notification",
     "parse_subject_url",
@@ -55,21 +55,6 @@ __all__ = [
     "team_reviewer_slug",
     "unattributed_team_request",
 ]
-
-#: Notification reasons this app acts on. Anything else still names an item —
-#: which is all a trigger is — but carries no extra meaning.
-NOTIFICATION_REASONS: frozenset[str] = frozenset(
-    {
-        "mention",
-        "team_mention",
-        "review_requested",
-        "assign",
-        "comment",
-        "author",
-        "subscribed",
-        "state_change",
-    }
-)
 
 #: `subject.type` values that name an item this app tracks.
 _TRACKED_SUBJECT_TYPES: frozenset[str] = frozenset({"Issue", "PullRequest"})
@@ -112,6 +97,15 @@ def _login(raw: object) -> str | None:
 def _commit_user(raw: object) -> str | None:
     """The login behind a commit's `author` or `committer`, if GitHub linked one."""
     return _login(raw.get("user")) if isinstance(raw, Mapping) else None
+
+
+def _is_app_account(raw: object) -> bool:
+    """Whether an actor is one GitHub marks as an app, rather than a person.
+
+    `Bot` is the only `__typename` that means it. A query written before the
+    field was asked for returns an author without one, which reads as not a bot.
+    """
+    return isinstance(raw, Mapping) and raw.get("__typename") == "Bot"
 
 
 # --- notifications -----------------------------------------------------------
@@ -266,7 +260,9 @@ class ItemSnapshot:
     closed_at: datetime | None
     merged_at: datetime | None
     is_open: bool
-    is_draft: bool = False
+    #: GitHub calls the author an app account. A bot that runs as a plain user
+    #: account is indistinguishable here and is named in the configuration.
+    author_is_bot: bool = False
     assignees: tuple[str, ...] = ()
     requested_users: tuple[str, ...] = ()
     requested_teams: tuple[str, ...] = ()
@@ -276,9 +272,6 @@ class ItemSnapshot:
         return ItemIdentity.for_github(
             self.owner, self.repo, self.number, self.item_type
         )
-
-    def assigned_to(self, viewer: str) -> bool:
-        return any(_is_me(login, viewer) for login in self.assignees)
 
     def review_requested_of(self, viewer: str) -> bool:
         return any(_is_me(login, viewer) for login in self.requested_users)
@@ -328,7 +321,7 @@ def parse_item_node(node: Mapping[str, object] | None) -> ItemSnapshot | None:
         closed_at=closed_at,
         merged_at=merged_at,
         is_open=is_open,
-        is_draft=bool(node.get("isDraft")),
+        author_is_bot=_is_app_account(node.get("author")),
         assignees=_connection_logins(node.get("assignees")),
         requested_users=_requested(node.get("reviewRequests"), "User"),
         requested_teams=_requested(node.get("reviewRequests"), "Team"),
@@ -396,6 +389,10 @@ def events_from_snapshot(snapshot: ItemSnapshot, viewer: str) -> list[Event]:
                     "title": snapshot.title,
                     "url": snapshot.url,
                     "item_type": snapshot.item_type.value,
+                    # What lets a bot's pull request enter at the bot level. An
+                    # event written before this field existed simply carries no
+                    # claim, and the item is not a bot's.
+                    "author_is_bot": snapshot.author_is_bot,
                 },
             )
         )
@@ -413,7 +410,6 @@ def events_from_snapshot(snapshot: ItemSnapshot, viewer: str) -> list[Event]:
                     "url": snapshot.url,
                     "item_type": snapshot.item_type.value,
                     "is_open": snapshot.is_open,
-                    "is_draft": snapshot.is_draft,
                 },
             )
         )
@@ -491,12 +487,16 @@ def events_from_timeline(
     *,
     review_request_attributed: bool = False,
     team_requests_seen: Iterable[str] = (),
+    windowed: bool = False,
 ) -> list[Event]:
     """Translate one item's timeline items.
 
     `review_requested`, `assigned` and `mentioned` are emitted only when they
     target me: the evaluator does not filter, so anything emitted here becomes a
     reason the item is on my list.
+
+    `windowed` says this timeline came back filtered by a `since`, which is what
+    decides when a commit happened. See `_pushed_at`.
 
     Team-routed review requests are the hard case, because the timeline never
     says which team is mine. `review_request_attributed` — something else in
@@ -512,6 +512,11 @@ def events_from_timeline(
       removal is emitted only for a team whose request this tool already
       recorded — `team_requests_seen` for earlier refreshes, plus whatever this
       call emits as it goes.
+    * A request GitHub would not name a reviewer for at all falls back to
+      attribution only while the item's own state still shows a team request.
+      A null reviewer is also how a bot, a mannequin and a deleted account
+      present, and reading one of those as mine invents a reason and starts the
+      waiting clock at the wrong moment.
 
     `payload["reviewer"]` carries the user login, or the team's slug prefixed
     `team:`, and is None when GitHub would not name the reviewer at all.
@@ -523,6 +528,7 @@ def events_from_timeline(
     attributed = review_request_attributed and not _requests_me_by_name(
         entries, viewer
     )
+    has_team_request = bool(snapshot.requested_teams)
 
     for node in entries:
         typename = node.get("__typename")
@@ -573,6 +579,7 @@ def events_from_timeline(
                 committed = parse_timestamp(commit.get("committedDate"))
                 if committed is None:
                     continue
+                landed = _pushed_at(committed, snapshot, windowed=windowed)
                 # Both sides are read because either can be the one GitHub
                 # linked to an account: a rebase or a squash-merge keeps my
                 # authorship while somebody else commits it, and a commit I
@@ -586,7 +593,7 @@ def events_from_timeline(
                     github_event(
                         identity,
                         EventKind.PUSHED,
-                        committed,
+                        landed,
                         node_id,
                         actor=actor,
                         by_me=_is_me(author, viewer) or _is_me(committer, viewer),
@@ -621,6 +628,7 @@ def events_from_timeline(
                     attributed=attributed,
                     removal=removal,
                     my_teams=my_teams,
+                    has_team_request=has_team_request,
                 ):
                     continue
                 if not removal and reviewer.typename == "Team" and reviewer.name:
@@ -706,6 +714,32 @@ def events_from_timeline(
     return events
 
 
+def _pushed_at(
+    committed: datetime, snapshot: ItemSnapshot, *, windowed: bool
+) -> datetime:
+    """When a commit landed on the item, as closely as GitHub will say.
+
+    `committedDate` is where GitHub files a commit in the timeline, not when it
+    was pushed: `pushedDate` is dead, and a commit made on Monday and pushed on
+    Friday sits at Monday. Recording that is what lets a push land *before* a
+    done I pressed on Wednesday, so the item never comes back — the trigger is
+    lost silently and no later refresh recovers it.
+
+    A full read has nothing better to offer and every commit is genuinely old,
+    so the commit date stands. A windowed read is different: the window is the
+    range this tool had not read yet, so a commit in it landed inside the
+    window, and the item's `updatedAt` is the one timestamp in the response that
+    cannot be earlier than that. The commit date is kept when it is later still,
+    which is only clock skew. Over-dating a stale commit shows the item too
+    early rather than not at all, which is the safe direction; a commit already
+    in the log keeps the date it was first recorded with, because its natural
+    key is unchanged and the append is dropped.
+    """
+    if not windowed or snapshot.updated_at is None:
+        return committed
+    return max(committed, snapshot.updated_at)
+
+
 def _targets_me(
     reviewer: _Reviewer,
     viewer: str,
@@ -713,24 +747,32 @@ def _targets_me(
     attributed: bool,
     removal: bool,
     my_teams: set[str],
+    has_team_request: bool,
 ) -> bool:
     """Whether a review request or its removal is one aimed at me.
 
     A `User` reviewer is decided outright, in both directions. A `Team` reviewer
-    — or a null one, which is what a team this token cannot see looks like —
-    cannot be resolved from the timeline, so the two directions part company:
+    — or a null one, which is what a reviewer this token cannot read looks like
+    — cannot be resolved from the timeline, so the two directions part company:
     a request may fall back to attribution, a removal may only match a team this
-    tool has already recorded a request for. See `events_from_timeline`.
+    tool has already recorded a request for. A null reviewer needs the item's own
+    state to still show a team request before attribution can speak for it. See
+    `events_from_timeline`.
     """
     if reviewer.typename == "User":
         return _is_me(reviewer.name, viewer)
     if removal:
         return reviewer.name is not None and reviewer.name.lower() in my_teams
+    if reviewer.typename is None:
+        return attributed and has_team_request
     return attributed
 
 
 def unattributed_team_request(
-    nodes: Iterable[Mapping[str, object]], events: Iterable[Event]
+    nodes: Iterable[Mapping[str, object]],
+    events: Iterable[Event],
+    *,
+    has_team_request: bool = True,
 ) -> datetime | None:
     """When the oldest unemitted team-routed review request in this window came.
 
@@ -740,6 +782,12 @@ def unattributed_team_request(
     watermark past it would put it beyond every later refresh — the one refresh
     with notifications and search behind it included. Answering *when* is what
     lets the watermark stop short of it instead.
+
+    `has_team_request` is whether the item's own state still shows a team
+    request, and it gates the null reviewers for the same reason
+    `events_from_timeline` gates them: a request for a bot or a departed account
+    is never going to become mine, and waiting for it would hold the watermark
+    still for good.
 
     None when every team-routed request in the window was emitted, which
     includes a window that held none.
@@ -755,8 +803,10 @@ def unattributed_team_request(
             continue
         if node.get("__typename") != "ReviewRequestedEvent":
             continue
-        # A null reviewer is a team this token cannot see, so it counts too.
-        if _reviewer(node.get("requestedReviewer")).typename == "User":
+        reviewer = _reviewer(node.get("requestedReviewer"))
+        if reviewer.typename == "User":
+            continue
+        if reviewer.typename is None and not has_team_request:
             continue
         node_id = node.get("id")
         at = parse_timestamp(node.get("createdAt"))
@@ -767,6 +817,32 @@ def unattributed_team_request(
         if oldest is None or at < oldest:
             oldest = at
     return oldest
+
+
+def newest_timeline_moment(
+    nodes: Iterable[Mapping[str, object]],
+) -> datetime | None:
+    """The latest instant any entry in this window carries.
+
+    Read in the coordinate system `timelineItems(since:)` filters on, which is
+    the entry's own place in the timeline: `createdAt` for an event, the commit
+    date for a commit. That is what makes it a resume point — a walk that gave up
+    part way has read everything up to here, and asking for this instant again is
+    what the next refresh does with it.
+
+    None for a window that held nothing.
+    """
+    newest: datetime | None = None
+    for node in nodes:
+        if not isinstance(node, Mapping):
+            continue
+        commit = node.get("commit")
+        at = parse_timestamp(node.get("createdAt"))
+        if at is None and isinstance(commit, Mapping):
+            at = parse_timestamp(commit.get("committedDate"))
+        if at is not None and (newest is None or at > newest):
+            newest = at
+    return newest
 
 
 def _requests_me_by_name(

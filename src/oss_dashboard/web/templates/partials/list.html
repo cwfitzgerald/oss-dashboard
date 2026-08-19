@@ -1,7 +1,14 @@
-<div class="list" id="list" data-sort-desc="{{ 1 if sort_descending(view.sort, view.descending) else 0 }}">
+{# Each section collapses from its header and shows its count either way. The
+   collapsed set is the browser's, kept in localStorage under `data-collapse-key`
+   and deliberately not in the URL, so a bookmarked filter is only a filter. #}
+<div class="list" id="list" data-group-axis="{{ view.group.value }}" data-sort-desc="{{ 1 if sort_descending(view.sort, view.descending) else 0 }}">
 {% for group in groups %}
-  <section class="grp" data-group-key="{{ group.key }}" data-group-sort="{{ group_descriptor(group.items[0], view.group).sort }}">
-    <div class="group"><span class="label">{{ group.label }}</span> <span class="count">{{ group.items|length }}</span></div>
+  <section class="grp" data-group-key="{{ group.key }}" data-group-sort="{{ group_descriptor(group.items[0], view.group, priorities).sort }}">
+    <button class="group" type="button" data-group-toggle data-collapse-key="{{ collapse_key(view.group, group.key) }}" aria-expanded="true">
+      <span class="chev">{{ icon("chevron-down", "sm") }}</span>
+      <span class="label">{{ group.label }}</span>
+      <span class="count">{{ group.items|length }}</span>
+    </button>
     {% for item in group.items %}{% include "partials/row.html" %}{% endfor %}
   </section>
 {% endfor %}

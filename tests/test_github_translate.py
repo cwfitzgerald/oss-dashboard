@@ -117,6 +117,43 @@ def test_snapshot_events_carry_github_timestamps() -> None:
     assert created.by_me is True
 
 
+def test_an_app_account_author_is_recorded_on_the_creation_event() -> None:
+    """`Bot` is GitHub's own marking, and the creation event is where the
+    projection reads it from — it never asks GitHub a second time."""
+    parsed = parse_item_node(fake.pull_request(author="dependabot", author_type="Bot"))
+    assert parsed is not None
+    assert parsed.author_is_bot is True
+
+    created = next(
+        e
+        for e in events_from_snapshot(parsed, VIEWER)
+        if e.kind is EventKind.ITEM_CREATED
+    )
+    assert created.payload["author_is_bot"] is True
+    assert created.actor == "dependabot"
+
+
+def test_an_ordinary_author_is_not_a_bot() -> None:
+    parsed = parse_item_node(fake.pull_request(author="alice"))
+    assert parsed is not None
+    assert parsed.author_is_bot is False
+    created = next(
+        e
+        for e in events_from_snapshot(parsed, VIEWER)
+        if e.kind is EventKind.ITEM_CREATED
+    )
+    assert created.payload["author_is_bot"] is False
+
+
+def test_an_author_with_no_typename_is_not_a_bot() -> None:
+    """What a response from before the field was asked for looks like."""
+    node = fake.pull_request(author="alice")
+    node["author"] = {"login": "alice"}
+    parsed = parse_item_node(node)
+    assert parsed is not None
+    assert parsed.author_is_bot is False
+
+
 def test_a_merged_item_records_its_merge() -> None:
     events = events_from_snapshot(
         snapshot(
@@ -371,17 +408,45 @@ def test_a_removal_with_no_named_reviewer_is_never_mine() -> None:
     )
 
 
-def test_a_null_reviewer_follows_the_same_rule_as_a_team() -> None:
+def test_a_null_reviewer_is_a_team_only_while_the_item_says_so() -> None:
+    """A null reviewer is how a team this token cannot see arrives — and equally
+    how a bot, a mannequin and a deleted account arrive. Attribution says a
+    review is wanted from me somewhere on this item; only the item's own state
+    saying a team was asked makes this the request it is talking about."""
     timeline = [fake.review_requested()]
     assert events_from_timeline(snapshot(), timeline, VIEWER) == []
     assert (
-        len(
-            events_from_timeline(
-                snapshot(), timeline, VIEWER, review_request_attributed=True
-            )
+        events_from_timeline(
+            snapshot(), timeline, VIEWER, review_request_attributed=True
         )
-        == 1
+        == []
     )
+    assert kinds(
+        events_from_timeline(
+            snapshot(requested_teams=("gfx-rs/wgpu-core",)),
+            timeline,
+            VIEWER,
+            review_request_attributed=True,
+        )
+    ) == [EventKind.REVIEW_REQUESTED]
+
+
+def test_a_request_for_a_bot_is_never_mine() -> None:
+    """The item's state names no team, so the null reviewer is somebody else's
+    and inventing a reason for it would start the waiting clock at their
+    request."""
+    events = events_from_timeline(
+        snapshot(requested_users=(VIEWER,)),
+        [
+            fake.review_requested("RRE_1", user=VIEWER, at="2026-03-01T10:00:00Z"),
+            fake.review_requested("RRE_2", at="2026-03-03T10:00:00Z"),
+        ],
+        VIEWER,
+        review_request_attributed=True,
+    )
+    assert [event.natural_key for event in events] == [
+        "github.review_requested:RRE_1"
+    ]
 
 
 def test_close_keys_off_the_item_so_both_views_of_it_agree() -> None:

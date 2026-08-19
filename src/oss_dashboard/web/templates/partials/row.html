@@ -1,9 +1,9 @@
-{% from "partials/menus.html" import remind_menu, snooze_menu with context %}
-{% set g = group_descriptor(item, view.group) %}
+{% from "partials/menus.html" import time_menu with context %}
 {% set ic = icon_for(item) %}
 {% set waited = item.waiting_for(now) %}
 {% set href = item_href(item) %}
-<div class="row" data-item-id="{{ item.item_id }}" data-group="{{ g.key }}" data-sort="{{ sort_key_string(item, view.sort) }}">
+{% set level = priorities.level(item.priority) %}
+<div class="row" id="{{ item_anchor(item) }}" data-item-id="{{ item.item_id }}" data-sort="{{ sort_key_string(item, view.sort, priorities) }}">
   <span class="type">{{ icon(ic.name, ic.css) }}</span>
   <div class="main">
     <a class="title" data-open-item href="{{ href or '#' }}"{% if href %} target="_blank" rel="noopener"{% endif %}>{{ item_title(item) }}</a>
@@ -19,16 +19,16 @@
   {% if waited is not none %}<span class="wait {{ waiting_tier(waited) }}">{{ format_waiting(waited) }}</span>{% endif %}
   <div class="side">
     <details class="dd up">
-      <summary class="prio {{ priority_class(item.priority) }}" title="Priority: {{ priority_label(item.priority) }}" aria-label="Priority"><span class="dot"></span>{{ priority_label(item.priority) }}<span class="caret"></span></summary>
+      <summary class="prio" style="{{ priority_style(level) }}" title="Priority: {{ level.name }}" aria-label="Priority"><span class="dot"></span>{{ level.name }}<span class="caret"></span></summary>
       <div class="menu">
-        {% for priority in PRIORITY_CHOICES %}
-        <button type="button" class="mi{% if priority == item.priority %} on{% endif %}" data-action="priority" data-priority="{{ priority.value }}">{{ priority_label(priority) }}</button>
+        {% for choice in priorities.levels %}
+        <button type="button" class="mi{% if choice.id == level.id %} on{% endif %}" data-action="priority" data-priority="{{ choice.id }}">{{ choice.name }}</button>
         {% endfor %}
       </div>
     </details>
     <button class="iconbtn" data-action="history" title="History" aria-label="History">{{ icon("history", "sm") }}</button>
-    {{ snooze_menu(item, presets) }}
-    {{ remind_menu(item, presets) }}
+    {{ time_menu(item, presets, "snooze") }}
+    {{ time_menu(item, presets, "remind") }}
     {% if item.state == ItemState.ACTIVE %}
     <button class="iconbtn" data-action="done" title="Done" aria-label="Done">{{ icon("done", "sm") }}</button>
     {% else %}

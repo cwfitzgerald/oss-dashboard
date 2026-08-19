@@ -9,16 +9,26 @@
 </head>
 <body>
 
+{# The refresh button and its panel are the same on every page, so they live
+   here rather than in a per-page override. #}
 <div class="topbar">
   <div class="topbar-inner">
     {{ icon("check-circle") }}
     <h1>Maintainership</h1>
+    <nav class="nav">
+      <a href="/"{% if nav == "dashboard" %} aria-current="page"{% endif %}>Dashboard</a>
+      <a href="/log"{% if nav == "log" %} aria-current="page"{% endif %}>Log</a>
+      <a href="/settings"{% if nav == "settings" %} aria-current="page"{% endif %}>Settings</a>
+    </nav>
     <span class="wait" id="ratelimit"></span>
-    {% block topbar_actions %}{% endblock %}
+    <button class="btn primary" id="refresh"{% if not refresh_available %} data-unavailable="1"{% endif %}>Refresh</button>
   </div>
 </div>
 
-{% block body %}{% endblock %}
+<div class="wrap">
+  {% include "partials/refresh_panel.html" %}
+  {% block body %}{% endblock %}
+</div>
 
 <div class="scrim" id="scrim" hidden></div>
 <div class="modal" id="modal" role="dialog" aria-modal="true" hidden></div>

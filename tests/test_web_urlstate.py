@@ -8,8 +8,14 @@ from urllib.parse import urlencode
 import pytest
 from starlette.datastructures import QueryParams
 
-from oss_dashboard.events import AttentionReason, ItemState, ItemType, Priority, RepoKind
-from oss_dashboard.service import Filters, GroupKey, SnoozeFilter, SortKey
+from oss_dashboard.events import AttentionReason, ItemState, ItemType, RepoKind
+from oss_dashboard.service import (
+    Filters,
+    GroupKey,
+    ReminderFilter,
+    SnoozeFilter,
+    SortKey,
+)
 from oss_dashboard.web.urlstate import (
     View,
     default_sort,
@@ -44,18 +50,23 @@ def test_defaults_encode_to_an_empty_query() -> None:
         "state=done",
         "snooze=pending",
         "snooze=pending&snooze=plain_done",
+        "reminder=pending",
+        "reminder=none",
+        "reminder=none&reminder=pending",
+        "state=all&reminder=pending&snooze=plain_done",
         "priority=high&priority=low",
         "repo=gfx-rs%2Fwgpu&repo=external",
         "kind=exclusive&kind=n%2Fa",
         "type=pr&type=todo",
         "reason=review_requested&reason=exclusive_sweep",
         "reason=reminder",
+        "reason=watched_activity",
         "waiting=3d",
         "q=occlusion+query",
         "group=repository",
         "sort=waiting",
         "sort=archived&desc=1",
-        "state=all&priority=triage&repo=external&kind=shared&type=issue"
+        "state=all&reminder=pending&priority=triage&repo=external&kind=shared&type=issue"
         "&reason=mentioned&waiting=1w&q=wayland&group=repository&sort=repository",
     ],
 )
@@ -66,14 +77,15 @@ def test_round_trip(query: str) -> None:
 
 def test_every_axis_survives_one_trip() -> None:
     query = (
-        "state=all&snooze=pending&priority=high&priority=medium"
+        "state=all&snooze=pending&reminder=pending&priority=high&priority=medium"
         "&repo=gfx-rs%2Fwgpu&kind=shared&type=pr&reason=assigned"
         "&waiting=1d&q=vulkan&group=repository&sort=waiting&desc=1"
     )
     f = parse(query).filters
     assert f.states == frozenset({ItemState.ACTIVE, ItemState.DONE})
     assert f.snooze == frozenset({SnoozeFilter.PENDING})
-    assert f.priorities == frozenset({Priority.HIGH, Priority.MEDIUM})
+    assert f.reminders == frozenset({ReminderFilter.PENDING})
+    assert f.priorities == frozenset({"high", "medium"})
     assert f.repositories == frozenset({"gfx-rs/wgpu"})
     assert f.repo_kinds == frozenset({RepoKind.SHARED})
     assert f.item_types == frozenset({ItemType.PR})
@@ -91,6 +103,50 @@ def test_the_reminder_reason_is_a_value_on_the_reason_axis() -> None:
     assert view_query(view) == "reason=manually_added&reason=reminder"
 
 
+def test_the_watched_activity_reason_is_a_value_on_the_reason_axis() -> None:
+    view = parse("reason=watched_activity&reason=thread_reply")
+    assert view.filters.reasons == frozenset(
+        {AttentionReason.WATCHED_ACTIVITY, AttentionReason.THREAD_REPLY}
+    )
+    assert view_query(view) == "reason=thread_reply&reason=watched_activity"
+
+
+def test_the_reminder_axis_encodes_as_reminder_values() -> None:
+    view = parse("reminder=pending")
+    assert view.filters.reminders == frozenset({ReminderFilter.PENDING})
+    assert view_query(view) == "reminder=pending"
+
+    both = parse("reminder=pending&reminder=none")
+    assert both.filters.reminders == frozenset(
+        {ReminderFilter.PENDING, ReminderFilter.NONE}
+    )
+    # Sorted, so the URL is stable, and kept rather than collapsed so the menu
+    # can untick one of the two.
+    assert view_query(both) == "reminder=none&reminder=pending"
+
+    assert parse("reminder=someday").filters.reminders == frozenset()
+
+
+def test_the_reminder_axis_implies_nothing_about_state_or_snooze() -> None:
+    """Doc: a reminder can be pending on an active item or on a done one."""
+    view = parse("reminder=pending")
+    assert view.filters.states == frozenset({ItemState.ACTIVE})
+    assert not view.filters.snooze_axis_active
+    assert not view.shows_done_only
+    assert view.sort is SortKey.PRIORITY
+
+    # It survives a State choice, and a State choice survives it.
+    with_state = parse(set_query(view, "state", "done"))
+    assert with_state.filters.reminders == frozenset({ReminderFilter.PENDING})
+    assert with_state.filters.states == frozenset({ItemState.DONE})
+
+    # Clearing the snooze axis leaves it alone.
+    snoozed = parse("snooze=pending&reminder=none")
+    cleared = parse(set_query(snoozed, "state", None))
+    assert not cleared.filters.snooze_axis_active
+    assert cleared.filters.reminders == frozenset({ReminderFilter.NONE})
+
+
 def test_waking_before_round_trips_as_an_instant() -> None:
     moment = datetime(2026, 4, 1, 9, 30, tzinfo=timezone.utc)
     view = parse(urlencode({"waking_before": moment.isoformat()}))
@@ -105,11 +161,19 @@ def test_a_naive_waking_before_becomes_aware() -> None:
 
 
 def test_unknown_values_are_dropped_not_raised() -> None:
-    view = parse("priority=urgent&kind=banana&sort=sideways&state=maybe")
-    assert view.filters.priorities == frozenset()
+    view = parse("kind=banana&sort=sideways&state=maybe")
     assert view.filters.repo_kinds == frozenset()
     assert view.sort is SortKey.PRIORITY
     assert view.filters.states == frozenset({ItemState.ACTIVE})
+
+
+def test_a_priority_token_is_kept_whatever_the_levels_are() -> None:
+    """Level identifiers are configured, and this module has no configuration to
+    check them against. A token naming a level that is gone selects nothing, and
+    starts selecting again if that level comes back."""
+    view = parse("priority=urgent")
+    assert view.filters.priorities == frozenset({"urgent"})
+    assert view_query(view) == "priority=urgent"
 
 
 def test_any_snooze_value_implies_done() -> None:
@@ -131,18 +195,18 @@ def test_done_only_defaults_to_archive_sort() -> None:
 def test_toggle_adds_and_removes_one_value() -> None:
     view = parse("")
     with_high = toggle_query(view, "priority", "high")
-    assert parse(with_high).filters.priorities == frozenset({Priority.HIGH})
+    assert parse(with_high).filters.priorities == frozenset({"high"})
     both = toggle_query(parse(with_high), "priority", "low")
-    assert parse(both).filters.priorities == frozenset({Priority.HIGH, Priority.LOW})
+    assert parse(both).filters.priorities == frozenset({"high", "low"})
     back = toggle_query(parse(both), "priority", "high")
-    assert parse(back).filters.priorities == frozenset({Priority.LOW})
+    assert parse(back).filters.priorities == frozenset({"low"})
 
 
 def test_setting_state_clears_the_snooze_axis() -> None:
     view = parse("snooze=pending&priority=high")
     cleared = parse(set_query(view, "state", None))
     assert not cleared.filters.snooze_axis_active
-    assert cleared.filters.priorities == frozenset({Priority.HIGH})
+    assert cleared.filters.priorities == frozenset({"high"})
 
 
 def test_set_query_replaces_a_single_valued_axis() -> None:

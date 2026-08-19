@@ -1,0 +1,10 @@
+{# Transient: it streams what the refresh is doing and is dismissible, and the
+   page stays interactive behind it. The Log page keeps the durable record. #}
+<div class="log" id="log" hidden>
+  <div class="log-head">
+    <strong>Refresh</strong>
+    <span class="spacer"></span>
+    <button class="btn" type="button" id="log-dismiss">Dismiss</button>
+  </div>
+  <div class="log-body" id="log-body"></div>
+</div>

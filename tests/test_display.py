@@ -10,7 +10,7 @@ from oss_dashboard.config import Config
 from oss_dashboard.evaluate import Projection, evaluate
 from oss_dashboard.events import Event, EventKind, ItemIdentity, ItemState
 from oss_dashboard.service import Service, SortKey
-from oss_dashboard.web.display import icon_for
+from oss_dashboard.web.display import icon_for, item_anchor, item_list_href
 from oss_dashboard.web.templating import build_templates, render_row
 from oss_dashboard.web.urlstate import View
 
@@ -97,6 +97,58 @@ def test_a_todo_and_an_unfetched_item_keep_their_own_glyphs(config: Config) -> N
         project(unfetched, [ev(unfetched, EventKind.ITEM_ADDED, at())], config)
     )
     assert (icon.name, icon.css) == ("unknown", "unknown")
+
+
+# --- the link into the list ---------------------------------------------------
+
+
+def test_an_active_item_links_to_the_default_list(config: Config) -> None:
+    item = pr(20)
+    active = project(item, [ev(item, EventKind.REVIEW_REQUESTED, at())], config)
+    assert active.state is ItemState.ACTIVE
+    assert item_anchor(active) == "item-gh:gfx-rs/wgpu#20"
+    assert item_list_href(active) == "/#item-gh%3Agfx-rs%2Fwgpu%2320"
+
+
+def test_a_done_item_links_to_the_archive(config: Config) -> None:
+    item = pr(21)
+    done = project(
+        item,
+        [
+            ev(item, EventKind.REVIEW_REQUESTED, at()),
+            ev(item, EventKind.MARKED_DONE, at(hours=1), by_me=True),
+        ],
+        config,
+    )
+    assert done.state is ItemState.DONE
+    assert item_list_href(done) == "/?state=done#item-gh%3Agfx-rs%2Fwgpu%2321"
+
+
+def test_a_snoozed_item_links_where_the_archive_shows_it(config: Config) -> None:
+    """Snooze is not a state, so the state axis alone still finds the row."""
+    item = pr(22)
+    asleep = project(
+        item,
+        [
+            ev(item, EventKind.REVIEW_REQUESTED, at()),
+            ev(
+                item,
+                EventKind.SNOOZED,
+                at(hours=1),
+                by_me=True,
+                wake_at=at(days=60).isoformat(),
+            ),
+        ],
+        config,
+    )
+    assert asleep.snooze is not None
+    assert item_list_href(asleep) == "/?state=done#item-gh%3Agfx-rs%2Fwgpu%2322"
+
+
+def test_the_row_carries_the_anchor_the_link_names(config: Config) -> None:
+    item = pr(23)
+    projection = project(item, [ev(item, EventKind.REVIEW_REQUESTED, at())], config)
+    assert f'id="{item_anchor(projection)}"' in row(projection)
 
 
 # --- the row ------------------------------------------------------------------

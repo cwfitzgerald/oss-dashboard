@@ -8,9 +8,10 @@ trip. Unknown keys are left untouched. Missing keys fall back to defaults.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
-from datetime import time
+from datetime import time, timedelta
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, Self
@@ -32,23 +33,39 @@ __all__ = [
     "CONFIG_FILENAME",
     "DATABASE_FILENAME",
     "DEFAULT_HOST",
+    "DEFAULT_LOG_CLUSTER_WINDOW",
     "DEFAULT_PORT",
+    "DEFAULT_PRIORITY_ID",
+    "DEFAULT_PRIORITY_LEVELS",
+    "DEFAULT_PRIORITY_SCHEME",
+    "NEUTRAL_BACKGROUND",
+    "NEUTRAL_FOREGROUND",
     "SCHEMA_VERSION",
     "Config",
     "ConfigError",
+    "PriorityLevel",
+    "PriorityScheme",
     "RepositoryConfig",
     "Theme",
+    "colour_or",
     "config_path",
     "data_dir",
     "database_path",
+    "is_colour",
+    "is_hex_colour",
     "project_root",
+    "slug_for_level",
 ]
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 4
 CONFIG_FILENAME = "config.toml"
 DATABASE_FILENAME = "data.db"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8112
+
+#: How close together two of my actions have to be for the Log page to show them
+#: as one entry. Ten minutes, as shipped.
+DEFAULT_LOG_CLUSTER_WINDOW = timedelta(minutes=10)
 
 
 class ConfigError(Exception):
@@ -111,6 +128,192 @@ class RepositoryConfig:
         return self.owner.lower() == owner.lower() and self.name.lower() == name.lower()
 
 
+# --- priority levels ---------------------------------------------------------
+
+
+#: Colour forms this tool will put in a `style` attribute. Anything else is
+#: refused rather than escaped: a pill colour goes into CSS, where a value
+#: carrying `;`, `{`, `}` or `url(` stops being a colour and starts being a
+#: stylesheet — one that can lay itself over the page or fetch something.
+_HEX_COLOUR = re.compile(r"#(?:[0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})")
+_FUNCTION_COLOUR = re.compile(r"(?:rgb|rgba|hsl|hsla)\(\s*[0-9A-Za-z.,%/ +-]*\)")
+_VAR_COLOUR = re.compile(r"var\(\s*--[A-Za-z0-9_-]+\s*\)")
+_KEYWORD_COLOUR = re.compile(r"[A-Za-z]+")
+
+_COLOUR_FORMS = (_HEX_COLOUR, _FUNCTION_COLOUR, _VAR_COLOUR, _KEYWORD_COLOUR)
+
+#: Neutral tokens, for a stored colour that fails the check. Never a refusal to
+#: render: the level still has to draw, and the settings screen is where the
+#: value gets corrected. Both follow the theme, like everything derived from a
+#: colour that passes.
+NEUTRAL_FOREGROUND = "var(--muted)"
+NEUTRAL_BACKGROUND = "var(--subtle)"
+
+
+def is_hex_colour(value: str) -> bool:
+    """Whether a colour input can hold this value without destroying it.
+
+    A `<input type="color">` only speaks `#rrggbb`; handed anything else it
+    shows black and posts black back. The settings screen asks this before
+    choosing which control to draw.
+    """
+    text = str(value or "").strip()
+    return bool(re.fullmatch(r"#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})", text))
+
+
+def is_colour(value: str) -> bool:
+    """Whether a value is a colour this tool will write into a style attribute."""
+    text = str(value or "").strip()
+    if not text or len(text) > 64:
+        return False
+    return any(form.fullmatch(text) for form in _COLOUR_FORMS)
+
+
+def colour_or(value: object, fallback: str) -> str:
+    """The value if it is a colour, and the fallback if it is not."""
+    text = str(value or "").strip()
+    return text if is_colour(text) else fallback
+
+
+@dataclass(frozen=True, slots=True)
+class PriorityLevel:
+    """One configured level. `id` is what the log stores and never changes.
+
+    `color` is the one colour the pill is drawn from: its dot, its text and its
+    background are all mixed from it against the theme, so a level needs no
+    light and dark pair.
+    """
+
+    id: str
+    name: str
+    color: str
+
+
+#: The shipped list, in its shipped order. The identifiers are the four values
+#: `tool.priority_changed` and the snooze payloads have always stored, so a log
+#: written before levels were configurable resolves against this with no
+#: migration of the event log at all.
+#:
+#: The colours are Primer mid-tones — blue, red, orange, grey — which are the
+#: ones that stay legible after the mix in both themes.
+DEFAULT_PRIORITY_LEVELS: tuple[PriorityLevel, ...] = (
+    PriorityLevel("triage", "Triage", "#0969da"),
+    PriorityLevel("high", "High", "#cf222e"),
+    PriorityLevel("medium", "Medium", "#bc4c00"),
+    PriorityLevel("low", "Low", "#6e7781"),
+)
+
+DEFAULT_PRIORITY_ID = "triage"
+
+
+def slug_for_level(name: str, taken: Iterable[str] = ()) -> str:
+    """A stable identifier derived from a display name, unique against `taken`.
+
+    Only ever run when a level is added: a rename keeps the identifier it was
+    given, which is what makes renaming instant everywhere.
+    """
+    cleaned = "".join(char if char.isalnum() else "-" for char in name.lower())
+    base = "-".join(part for part in cleaned.split("-") if part) or "level"
+    existing = {value.lower() for value in taken}
+    if base not in existing:
+        return base
+    for suffix in range(2, 1000):
+        candidate = f"{base}-{suffix}"
+        if candidate not in existing:
+            return candidate
+    raise ConfigError(f"cannot derive a free identifier for {name!r}")
+
+
+@dataclass(frozen=True, slots=True)
+class PriorityScheme:
+    """The configured levels, plus every question asked of them at display time.
+
+    The fold never sees this. It exists because a projection carries an
+    identifier and nothing else: what that identifier is called, what colour it
+    draws in, and where it sorts are all questions for the configuration as it
+    stands right now. An identifier no level claims any more — a level I removed
+    — answers every one of them as the default level, which is what makes a
+    removal safe without rewriting a single event.
+    """
+
+    levels: tuple[PriorityLevel, ...]
+    default_id: str
+    bot_id: str | None = None
+    bot_logins: tuple[str, ...] = ()
+
+    @property
+    def default(self) -> PriorityLevel:
+        for level in self.levels:
+            if level.id == self.default_id:
+                return level
+        return self.levels[0]
+
+    @property
+    def bot(self) -> PriorityLevel | None:
+        if self.bot_id is None:
+            return None
+        for level in self.levels:
+            if level.id == self.bot_id:
+                return level
+        return None
+
+    def level(self, level_id: str | None) -> PriorityLevel:
+        """The level an identifier names, or the default when nothing claims it."""
+        for level in self.levels:
+            if level.id == level_id:
+                return level
+        return self.default
+
+    def rank(self, level_id: str | None) -> int:
+        """Position in the configured order, which is the sort order everywhere."""
+        resolved = self.level(level_id)
+        for index, level in enumerate(self.levels):
+            if level.id == resolved.id:
+                return index
+        return len(self.levels)
+
+    def label(self, level_id: str | None) -> str:
+        return self.level(level_id).name
+
+
+#: What a projection falls back to when no configuration is to hand.
+DEFAULT_PRIORITY_SCHEME = PriorityScheme(
+    levels=DEFAULT_PRIORITY_LEVELS, default_id=DEFAULT_PRIORITY_ID
+)
+
+
+def _level_table(level: PriorityLevel) -> Any:
+    entry = tomlkit.table()
+    entry["id"] = level.id
+    entry["name"] = level.name
+    entry["color"] = level.color
+    return entry
+
+
+def _levels_aot(levels: Sequence[PriorityLevel]) -> Any:
+    aot = tomlkit.aot()
+    for level in levels:
+        aot.append(_level_table(level))
+    return aot
+
+
+def _default_priorities_table() -> Any:
+    table = tomlkit.table()
+    table["default"] = DEFAULT_PRIORITY_ID
+    table["bot"] = ""
+    table["bot_logins"] = tomlkit.array()
+    table["levels"] = _levels_aot(DEFAULT_PRIORITY_LEVELS)
+    return table
+
+
+def _default_log_table() -> Any:
+    table = tomlkit.table()
+    table["cluster_window_minutes"] = int(
+        DEFAULT_LOG_CLUSTER_WINDOW.total_seconds() // 60
+    )
+    return table
+
+
 # --- configuration -----------------------------------------------------------
 
 
@@ -120,11 +323,22 @@ class Config:
     Mutating accessors write into the document and leave everything else — keys
     this version does not know about, comments, whitespace — exactly as found.
     `save()` writes the document back.
+
+    The two views the projection asks for on every item — the priority scheme and
+    the repository list — are cached, because walking the tomlkit document once
+    per item dominated a page render. Every path that writes goes through one of
+    the three section accessors or `migrate`, and each of those drops the cache.
     """
 
     def __init__(self, document: TOMLDocument, path: Path | None = None) -> None:
         self._doc = document
         self._path = path
+        self._scheme: PriorityScheme | None = None
+        self._repositories: tuple[RepositoryConfig, ...] | None = None
+
+    def _invalidate(self) -> None:
+        self._scheme = None
+        self._repositories = None
 
     # -- construction ---------------------------------------------------------
 
@@ -176,6 +390,8 @@ class Config:
             presets.append(entry)
         snooze["presets"] = presets
         doc["snooze"] = snooze
+        doc["priorities"] = _default_priorities_table()
+        doc["log"] = _default_log_table()
         doc.add(tomlkit.nl())
         doc["repositories"] = tomlkit.aot()
         return doc
@@ -204,6 +420,7 @@ class Config:
         return target
 
     def _table(self, name: str) -> Any:
+        self._invalidate()
         existing = self._doc.get(name)
         if existing is None:
             existing = tomlkit.table()
@@ -233,10 +450,18 @@ class Config:
         """Bring an older document up to `SCHEMA_VERSION`.
 
         Returns True when the document changed, which includes stamping the
-        version onto a file that carried none. There is only one schema version
-        today, so this is the hook and nothing more; a newer version than this
-        build understands is a hard error rather than a silent downgrade.
+        version onto a file that carried none. A newer version than this build
+        understands is a hard error rather than a silent downgrade.
+
+        Version 2 introduced configured priority levels. Version 3 introduced
+        the Log page's cluster window. Both only write their section out, to put
+        it in front of anyone editing the file by hand. Version 4 folds each
+        level's `fg`/`bg` pair into one `color`.
+
+        None of them touches the event log: the shipped priority identifiers are
+        the ones the log already stores, and the rest is display.
         """
+        self._invalidate()
         current = self.schema_version
         if current > SCHEMA_VERSION:
             raise ConfigError(
@@ -245,8 +470,34 @@ class Config:
             )
         if current == SCHEMA_VERSION:
             return False
+        if current < 2 and self._doc.get("priorities") is None:
+            self._doc["priorities"] = _default_priorities_table()
+        if current < 3 and self._doc.get("log") is None:
+            self._doc["log"] = _default_log_table()
+        if current < 4:
+            self._fold_level_colours()
         self._doc["schema_version"] = SCHEMA_VERSION
         return True
+
+    def _fold_level_colours(self) -> None:
+        """Make `fg` the level's one `color` and drop `bg`.
+
+        The old pair was a light-theme pair used in both themes; the pill now
+        mixes one colour against the theme instead. The foreground is the half
+        that carried the hue, so it is the half that is kept, verbatim — a
+        hand-written `var(--fgColor-accent)` stays what it was.
+        """
+        levels = (self._doc.get("priorities") or {}).get("levels") or []
+        for entry in levels:
+            try:
+                keys = set(entry.keys())
+            except AttributeError:
+                continue  # `priority_levels` reports a malformed entry
+            if "color" not in keys and "fg" in keys:
+                entry["color"] = str(entry["fg"]).strip()
+            for dropped in ("fg", "bg"):
+                if dropped in entry:
+                    del entry[dropped]
 
     # -- server ---------------------------------------------------------------
 
@@ -313,10 +564,225 @@ class Config:
             aot.append(entry)
         self._table("snooze")["presets"] = aot
 
+    # -- log ------------------------------------------------------------------
+
+    @property
+    def log_cluster_window(self) -> timedelta:
+        """How close two of my actions must be to read as one Log entry.
+
+        Zero is a legal answer and means every action stands alone. A negative
+        or unreadable one is not, because the walk it drives would never group
+        anything and the file would be silently doing nothing.
+        """
+        raw = self._doc.get("log", {}).get("cluster_window_minutes")
+        if raw in (None, ""):
+            return DEFAULT_LOG_CLUSTER_WINDOW
+        try:
+            minutes = int(raw)
+        except (TypeError, ValueError) as exc:
+            raise ConfigError(
+                f"log.cluster_window_minutes must be a whole number of minutes; "
+                f"got {raw!r}"
+            ) from exc
+        if minutes < 0:
+            raise ConfigError("log.cluster_window_minutes cannot be negative")
+        return timedelta(minutes=minutes)
+
+    def set_log_cluster_window(self, minutes: int | timedelta) -> None:
+        value = (
+            int(minutes.total_seconds() // 60)
+            if isinstance(minutes, timedelta)
+            else int(minutes)
+        )
+        if value < 0:
+            raise ConfigError("log.cluster_window_minutes cannot be negative")
+        self._table("log")["cluster_window_minutes"] = value
+
+    # -- priority levels ------------------------------------------------------
+
+    @property
+    def priority_levels(self) -> tuple[PriorityLevel, ...]:
+        """The configured levels in their configured order.
+
+        Absent or empty falls back to the shipped list: a file with no levels at
+        all would leave nothing for an item to be, and every identifier already
+        in the log resolves against the shipped four.
+        """
+        raw_list = self._doc.get("priorities", {}).get("levels") or []
+        out: list[PriorityLevel] = []
+        for raw in raw_list:
+            try:
+                level_id = str(raw.get("id", "")).strip()
+                name = str(raw.get("name", "")).strip()
+            except AttributeError as exc:
+                raise ConfigError(
+                    f"priority level entry must be a table with id and name; "
+                    f"got {raw!r}"
+                ) from exc
+            if not level_id:
+                raise ConfigError(f"priority level entry needs an id; got {dict(raw)!r}")
+            out.append(
+                PriorityLevel(
+                    id=level_id,
+                    name=name or level_id,
+                    color=str(
+                        raw.get("color", DEFAULT_PRIORITY_LEVELS[0].color)
+                    ).strip(),
+                )
+            )
+        return tuple(out) or DEFAULT_PRIORITY_LEVELS
+
+    @property
+    def default_priority_id(self) -> str:
+        """The level new items enter at and every reset lands on.
+
+        A `default` naming no configured level falls back to the first one:
+        `validate` reports it, and meanwhile every item still has somewhere to
+        be. Exactly one level is the default, so there is nothing to choose
+        between.
+        """
+        levels = self.priority_levels
+        raw = str(self._doc.get("priorities", {}).get("default", "")).strip()
+        if any(level.id == raw for level in levels):
+            return raw
+        return levels[0].id
+
+    @property
+    def bot_priority_id(self) -> str | None:
+        """The level a bot-authored pull request lands at, or None for no such level."""
+        raw = str(self._doc.get("priorities", {}).get("bot", "")).strip()
+        if not raw:
+            return None
+        return raw if any(level.id == raw for level in self.priority_levels) else None
+
+    @property
+    def bot_logins(self) -> tuple[str, ...]:
+        """Logins to treat as bots on top of the accounts GitHub marks as apps."""
+        raw = self._doc.get("priorities", {}).get("bot_logins")
+        if raw is None:
+            return ()
+        if isinstance(raw, str) or not isinstance(raw, Iterable):
+            raise ConfigError(f"priorities.bot_logins must be a list; got {raw!r}")
+        return tuple(
+            text for value in raw if (text := str(value).strip())
+        )
+
+    @property
+    def priority_scheme(self) -> PriorityScheme:
+        """Everything the display and the sort need, resolved once."""
+        if self._scheme is None:
+            self._scheme = PriorityScheme(
+                levels=self.priority_levels,
+                default_id=self.default_priority_id,
+                bot_id=self.bot_priority_id,
+                bot_logins=self.bot_logins,
+            )
+        return self._scheme
+
+    def _priorities_table(self) -> Any:
+        self._invalidate()
+        existing = self._doc.get("priorities")
+        if existing is None:
+            existing = tomlkit.table()
+            self._doc.add(tomlkit.nl())
+            self._doc["priorities"] = existing
+        return existing
+
+    def set_priority_levels(self, levels: Sequence[PriorityLevel]) -> None:
+        """Rewrite the level list: reorder, rename, recolour, add, remove.
+
+        The order given is the order stored, which is the sort order everywhere.
+        """
+        if not levels:
+            raise ConfigError("there must be at least one priority level")
+        seen: set[str] = set()
+        for level in levels:
+            if not level.id.strip():
+                raise ConfigError("a priority level needs an id")
+            if level.id in seen:
+                raise ConfigError(f"priority level {level.id} listed twice")
+            seen.add(level.id)
+        table = self._priorities_table()
+        table["levels"] = _levels_aot(levels)
+        # A default or bot level the rewrite dropped would otherwise dangle. Both
+        # are read raw: the accessors already stand a missing default up against
+        # the first level, which would hide exactly the case this repairs.
+        if str(table.get("default", "")).strip() not in seen:
+            table["default"] = levels[0].id
+        if str(table.get("bot", "")).strip() not in seen:
+            table["bot"] = ""
+
+    def set_default_priority(self, level_id: str) -> None:
+        if not any(level.id == level_id for level in self.priority_levels):
+            raise ConfigError(f"{level_id} is not a configured priority level")
+        self._priorities_table()["default"] = level_id
+
+    def set_bot_priority(self, level_id: str | None) -> None:
+        """Mark one level the bot level, or clear the marking with None."""
+        if level_id and not any(
+            level.id == level_id for level in self.priority_levels
+        ):
+            raise ConfigError(f"{level_id} is not a configured priority level")
+        self._priorities_table()["bot"] = level_id or ""
+
+    def set_bot_logins(self, logins: Iterable[str]) -> None:
+        array = tomlkit.array()
+        for login in logins:
+            text = str(login).strip().lstrip("@")
+            if text:
+                array.append(text)
+        self._priorities_table()["bot_logins"] = array
+
+    def add_priority_level(
+        self, name: str, color: str, *, level_id: str | None = None
+    ) -> PriorityLevel:
+        """Append a level. Its identifier is derived once and never moves again."""
+        levels = self.priority_levels
+        resolved = (level_id or "").strip() or slug_for_level(
+            name, [level.id for level in levels]
+        )
+        if any(level.id == resolved for level in levels):
+            raise ConfigError(f"priority level {resolved} already exists")
+        level = PriorityLevel(id=resolved, name=name.strip() or resolved, color=color)
+        self.set_priority_levels([*levels, level])
+        return level
+
+    def remove_priority_level(self, level_id: str) -> None:
+        """Drop a level from the configuration.
+
+        This removes a *setting*, not data: events naming the level stay in the
+        log untouched, and the items pointing at it read as the default from
+        here on. The last level cannot go — an item would have nowhere to be —
+        and a removed default hands the flag to the first of those left.
+        """
+        levels = self.priority_levels
+        if not any(level.id == level_id for level in levels):
+            raise ConfigError(f"{level_id} is not a configured priority level")
+        remaining = [level for level in levels if level.id != level_id]
+        if not remaining:
+            raise ConfigError("the last priority level cannot be removed")
+        self.set_priority_levels(remaining)
+
+    def move_priority_level(self, level_id: str, offset: int) -> None:
+        """Shift one level up or down the order by `offset` places."""
+        levels = list(self.priority_levels)
+        index = next(
+            (i for i, level in enumerate(levels) if level.id == level_id), None
+        )
+        if index is None:
+            raise ConfigError(f"{level_id} is not a configured priority level")
+        target = max(0, min(len(levels) - 1, index + offset))
+        if target == index:
+            return
+        levels.insert(target, levels.pop(index))
+        self.set_priority_levels(levels)
+
     # -- repositories ---------------------------------------------------------
 
     @property
     def repositories(self) -> tuple[RepositoryConfig, ...]:
+        if self._repositories is not None:
+            return self._repositories
         raw_list = self._doc.get("repositories") or []
         out: list[RepositoryConfig] = []
         for raw in raw_list:
@@ -350,7 +816,8 @@ class Config:
                 )
             except ValueError as exc:
                 raise ConfigError(f"{owner}/{name}: {exc}") from exc
-        return tuple(out)
+        self._repositories = tuple(out)
+        return self._repositories
 
     @property
     def default_repository(self) -> RepositoryConfig | None:
@@ -374,6 +841,7 @@ class Config:
         return found.kind if found is not None else RepoKind.EXTERNAL
 
     def _repositories_aot(self) -> Any:
+        self._invalidate()
         existing = self._doc.get("repositories")
         if existing is None:
             existing = tomlkit.aot()
@@ -462,6 +930,36 @@ class Config:
 
     # -- validation -----------------------------------------------------------
 
+    def priority_pointer_problems(self) -> list[str]:
+        """`priorities.default` or `priorities.bot` naming a level that is gone.
+
+        Kept apart from the rest of `validate` because these two are warnings,
+        not refusals. Both accessors already stand a missing pointer up against
+        something usable, the file is meant to be hand-edited, and the settings
+        screen — where this gets fixed — is not reachable if the tool will not
+        boot. A level list that is malformed, or one naming the same identifier
+        twice, is a different thing and stays fatal.
+        """
+        try:
+            levels = self.priority_levels
+        except ConfigError:
+            return []  # `validate` reports the level list itself
+        known = {level.id for level in levels}
+        table = self._doc.get("priorities", {})
+        out: list[str] = []
+        raw_default = str(table.get("default", "")).strip()
+        if raw_default and raw_default not in known:
+            out.append(
+                f"priorities: default {raw_default!r} is not a configured "
+                f"level, so {levels[0].id} is standing in"
+            )
+        raw_bot = str(table.get("bot", "")).strip()
+        if raw_bot and raw_bot not in known:
+            out.append(
+                f"priorities: bot level {raw_bot!r} is not a configured level"
+            )
+        return out
+
     def validate(self, *, raise_on_error: bool = False) -> list[str]:
         """Return every problem with the document, as human-readable strings."""
         problems: list[str] = []
@@ -471,6 +969,9 @@ class Config:
             ("ui.theme", lambda: self.theme),
             ("snooze.default_wake_time", lambda: self.default_wake_time),
             ("snooze.presets", lambda: self.snooze_presets),
+            ("priorities.levels", lambda: self.priority_levels),
+            ("priorities.bot_logins", lambda: self.bot_logins),
+            ("log.cluster_window_minutes", lambda: self.log_cluster_window),
             ("repositories", lambda: self.repositories),
         )
         for label, probe in checks:
@@ -478,6 +979,16 @@ class Config:
                 probe()
             except (ConfigError, ValueError, TypeError, AttributeError) as exc:
                 problems.append(f"{label}: {exc}")
+
+        try:
+            seen_levels: set[str] = set()
+            for level in self.priority_levels:
+                if level.id in seen_levels:
+                    problems.append(f"priorities: level {level.id} listed twice")
+                seen_levels.add(level.id)
+        except ConfigError:
+            pass  # already reported above
+        problems.extend(self.priority_pointer_problems())
 
         try:
             defaults = [repo for repo in self.repositories if repo.is_default]

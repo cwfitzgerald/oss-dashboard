@@ -50,7 +50,6 @@ class RepoCheckResult:
     name: str
     #: `owner/name` as GitHub spells it. Only set when the repository is there.
     name_with_owner: str | None = None
-    is_archived: bool = False
     #: Why GitHub could not be asked. Only set when the outcome is UNREACHABLE.
     error: str | None = None
 
@@ -113,7 +112,6 @@ async def check_repository(
         owner,
         name,
         name_with_owner=spelled if isinstance(spelled, str) and spelled else None,
-        is_archived=bool(repository.get("isArchived")),
     )
 
 

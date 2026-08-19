@@ -9,7 +9,7 @@
     {% for event in events %}
     <li{% if event.kind.is_tool %} class="tool"{% endif %}>
       <span class="when">{{ format_when(event.occurred_at) }}</span>
-      <span class="what">{{ history_line(event) }}</span>
+      <span class="what">{{ history_line(event, priorities) }}</span>
     </li>
     {% endfor %}
   </ol>

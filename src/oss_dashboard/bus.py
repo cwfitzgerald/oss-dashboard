@@ -101,11 +101,10 @@ class Subscription:
         return self
 
     async def __anext__(self) -> Message:
-        while True:
-            message = await self._queue.get()
-            if message is None:
-                raise StopAsyncIteration
-            return message
+        message = await self._queue.get()
+        if message is None:
+            raise StopAsyncIteration
+        return message
 
     async def __aenter__(self) -> Self:
         return self

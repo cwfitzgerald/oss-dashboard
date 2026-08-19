@@ -28,11 +28,22 @@
     </div>
   </details>
 
+  {# A plain AND axis: a reminder can be pending on an active item or a done one,
+     so this neither implies done nor touches the Snooze axis. #}
+  <details class="dd">
+    <summary class="btn">Reminder{% if f.reminders %} <span class="badge">{{ f.reminders|length }}</span>{% endif %} <span class="caret"></span></summary>
+    <div class="menu">
+      {% for value in ReminderFilter %}
+      <a class="mi{% if value in f.reminders %} on{% endif %}" href="?{{ toggle_query(view, 'reminder', value.value) }}">{{ reminder_filter_label(value) }}</a>
+      {% endfor %}
+    </div>
+  </details>
+
   <details class="dd">
     <summary class="btn">Priority{% if f.priorities %} <span class="badge">{{ f.priorities|length }}</span>{% endif %} <span class="caret"></span></summary>
     <div class="menu">
-      {% for priority in PRIORITY_CHOICES %}
-      <a class="mi{% if priority in f.priorities %} on{% endif %}" href="?{{ toggle_query(view, 'priority', priority.value) }}">{{ priority_label(priority) }}</a>
+      {% for level in priorities.levels %}
+      <a class="mi{% if level.id in f.priorities %} on{% endif %}" href="?{{ toggle_query(view, 'priority', level.id) }}">{{ level.name }}</a>
       {% endfor %}
     </div>
   </details>
@@ -51,7 +62,7 @@
   <details class="dd">
     <summary class="btn">Repo kind{% if f.repo_kinds %} <span class="badge">{{ f.repo_kinds|length }}</span>{% endif %} <span class="caret"></span></summary>
     <div class="menu">
-      {% for kind in [RepoKind.EXCLUSIVE, RepoKind.SHARED, RepoKind.EXTERNAL, RepoKind.TODO] %}
+      {% for kind in RepoKind %}
       <a class="mi{% if kind in f.repo_kinds %} on{% endif %}" href="?{{ toggle_query(view, 'kind', kind.value) }}">{{ repo_kind_label(kind) }}</a>
       {% endfor %}
     </div>
@@ -60,9 +71,9 @@
   <details class="dd">
     <summary class="btn">Type{% if f.item_types %} <span class="badge">{{ f.item_types|length }}</span>{% endif %} <span class="caret"></span></summary>
     <div class="menu">
-      <a class="mi{% if ItemType.PR in f.item_types %} on{% endif %}" href="?{{ toggle_query(view, 'type', 'pr') }}">PR</a>
-      <a class="mi{% if ItemType.ISSUE in f.item_types %} on{% endif %}" href="?{{ toggle_query(view, 'type', 'issue') }}">Issue</a>
-      <a class="mi{% if ItemType.TODO in f.item_types %} on{% endif %}" href="?{{ toggle_query(view, 'type', 'todo') }}">TODO</a>
+      {% for item_type in ItemType %}
+      <a class="mi{% if item_type in f.item_types %} on{% endif %}" href="?{{ toggle_query(view, 'type', item_type.value) }}">{{ item_type_label(item_type) }}</a>
+      {% endfor %}
     </div>
   </details>
 

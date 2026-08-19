@@ -156,6 +156,73 @@ def test_a_config_with_no_default_repository_is_repaired_and_boots(
     assert "default" in capsys.readouterr().out
 
 
+def _hand_written(path: Path, priorities: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        f"schema_version = {SCHEMA_VERSION}\n\n# mine\n[priorities]\n{priorities}",
+        encoding="utf-8",
+    )
+
+
+def test_a_default_naming_a_level_that_is_gone_warns_and_boots(
+    data_home: Path, served: list, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The accessor already stands a missing default up against the first level,
+    so the tool works; refusing would put the settings screen that fixes it
+    behind the very thing that is broken."""
+    path = data_home / CONFIG_FILENAME
+    _hand_written(
+        path,
+        'default = "urgent"\nbot = ""\nbot_logins = []\n\n'
+        '[[priorities.levels]]\nid = "triage"\nname = "Triage"\n'
+        'color = "#0969da"\n',
+    )
+
+    assert entry.main([]) == 0
+    assert served  # it booted
+
+    out = capsys.readouterr().out
+    assert "urgent" in out
+    # The settings screen lists it too, so it is not only a line in a terminal.
+    assert any("urgent" in problem for problem in Config.load(path).validate())
+
+
+def test_a_bot_level_naming_a_level_that_is_gone_warns_and_boots(
+    data_home: Path, served: list, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = data_home / CONFIG_FILENAME
+    _hand_written(
+        path,
+        'default = "triage"\nbot = "robots"\nbot_logins = []\n\n'
+        '[[priorities.levels]]\nid = "triage"\nname = "Triage"\n'
+        'color = "#0969da"\n',
+    )
+
+    assert entry.main([]) == 0
+    assert served
+    assert "robots" in capsys.readouterr().out
+    assert "# mine" in path.read_text(encoding="utf-8")
+
+
+def test_a_level_listed_twice_still_refuses_to_boot(
+    data_home: Path, served: list, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Only the two pointers are warnings. Malformed structure still exits."""
+    path = data_home / CONFIG_FILENAME
+    _hand_written(
+        path,
+        'default = "triage"\n\n'
+        '[[priorities.levels]]\nid = "triage"\nname = "Triage"\n'
+        'color = "#0969da"\n\n'
+        '[[priorities.levels]]\nid = "triage"\nname = "Again"\n'
+        'color = "#0969da"\n',
+    )
+
+    assert entry.main([]) == entry.EXIT_UNUSABLE
+    assert served == []
+    assert "listed twice" in capsys.readouterr().err
+
+
 def test_unparseable_config_exits_with_advice_not_a_traceback(
     data_home: Path, served: list, capsys: pytest.CaptureFixture[str]
 ) -> None:

@@ -4,7 +4,7 @@ from datetime import datetime
 
 from conftest import at, ev, issue, kind_change, pr
 
-from oss_dashboard.config import Config
+from oss_dashboard.config import Config, PriorityLevel
 from oss_dashboard.evaluate import Projection, evaluate
 from oss_dashboard.events import (
     AttentionReason,
@@ -12,7 +12,7 @@ from oss_dashboard.events import (
     EventKind,
     ItemIdentity,
     ItemState,
-    Priority,
+    ItemType,
     RepoKind,
 )
 
@@ -87,10 +87,11 @@ def test_multiple_unanswered_triggers_accumulate(config: Config) -> None:
         ev(item, EventKind.COMMENT, at(hours=6), actor="carol"),
     ]
     result = project(item, events, config)
-    # No thread reply: I never participated in this thread.
+    # Watched activity, not a thread reply: I never participated in this thread.
     assert result.reasons == (
         AttentionReason.REVIEW_REQUESTED,
         AttentionReason.MENTIONED,
+        AttentionReason.WATCHED_ACTIVITY,
     )
     # The clock runs from the oldest still-unanswered trigger.
     assert result.waiting_since == at(hours=1)
@@ -99,8 +100,11 @@ def test_multiple_unanswered_triggers_accumulate(config: Config) -> None:
 def test_thread_reply_needs_my_participation(config: Config) -> None:
     item = pr(5)
     base = [ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice")]
+    # A thread I never took part in still moves, but not under this reason.
     stranger = base + [ev(item, EventKind.COMMENT, at(hours=1), actor="bob")]
-    assert project(item, stranger, config).reasons == ()
+    assert project(item, stranger, config).reasons == (
+        AttentionReason.WATCHED_ACTIVITY,
+    )
 
     joined = base + [
         ev(item, EventKind.COMMENT, at(hours=1), by_me=True, actor="me"),
@@ -266,7 +270,7 @@ def test_a_trigger_on_an_answered_item_re_arms_the_pill_and_the_clock(
     assert result.reasons == (AttentionReason.MENTIONED,)
     assert result.waiting_since == at(hours=4)
     # It never left the list, so nothing reset the priority.
-    assert result.priority is Priority.HIGH
+    assert result.priority == "high"
 
 
 # --- watermark ---------------------------------------------------------------
@@ -363,6 +367,47 @@ def test_exclusive_sweep_does_not_apply_to_shared_repos(config: Config) -> None:
     assert project(item, events, config).reasons == ()
 
 
+def test_a_reopen_moves_the_sweep_clock_to_the_reopen(config: Config) -> None:
+    item = issue(6)
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(item, EventKind.CLOSED, at(days=1), actor="alice"),
+        ev(item, EventKind.REOPENED, at(days=3), actor="alice"),
+    ]
+    result = project(item, events, config)
+    assert result.reasons == (AttentionReason.EXCLUSIVE_SWEEP,)
+    assert result.waiting_since == at(days=3)
+
+
+def test_a_reopen_moves_the_sweep_clock_past_a_rescinded_close(config: Config) -> None:
+    """The reactivation takes the close back, so its sweep never left. The reopen
+    still owns the clock: it is the most recent one."""
+    item = issue(7)
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(item, EventKind.CLOSED, at(days=1), actor="alice"),
+        ev(item, EventKind.MADE_ACTIVE, at(days=2)),
+        ev(item, EventKind.REOPENED, at(days=3), actor="alice"),
+    ]
+    result = project(item, events, config)
+    assert result.state is ItemState.ACTIVE
+    assert result.reasons == (AttentionReason.EXCLUSIVE_SWEEP,)
+    assert result.waiting_since == at(days=3)
+
+
+def test_a_reopen_in_a_shared_repo_arms_nothing(config: Config) -> None:
+    """`rearm` must not leave an item on the list with no reason to be there."""
+    item = pr(21)  # gfx-rs/wgpu is shared
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(item, EventKind.CLOSED, at(days=1), actor="alice"),
+        ev(item, EventKind.REOPENED, at(days=3), actor="alice"),
+    ]
+    result = project(item, events, config)
+    assert result.reasons == ()
+    assert result.state is ItemState.DONE
+
+
 # --- waiting clock -----------------------------------------------------------
 
 
@@ -417,7 +462,7 @@ def test_snooze_suppresses_then_restores_reasons_and_priority(config: Config) ->
     assert awake.state is ItemState.ACTIVE
     assert awake.snooze is None
     assert awake.reasons == (AttentionReason.REVIEW_REQUESTED,)
-    assert awake.priority is Priority.HIGH  # not reset to Triage
+    assert awake.priority == "high"  # not reset to Triage
     assert awake.waiting_since == at(hours=1)
 
 
@@ -507,6 +552,307 @@ def test_recorded_snooze_wake_matches_the_virtual_one(config: Config) -> None:
     assert virtual.priority == recorded.priority
 
 
+def test_a_wake_time_with_no_offset_is_read_as_utc(config: Config) -> None:
+    """A naive instant reaching the clock comparisons would fail every
+    projection of the item, not just this field."""
+    item = pr(43)
+    naive = at(hours=5).replace(tzinfo=None).isoformat()
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(item, EventKind.MENTIONED, at(hours=1), actor="bob"),
+        ev(item, EventKind.SNOOZED, at(hours=2), wake_at=naive),
+    ]
+    asleep = project(item, events, config, now=at(hours=3))
+    assert asleep.state is ItemState.DONE
+    assert asleep.snooze is not None
+    assert asleep.snooze.wake_at == at(hours=5)
+    assert project(item, events, config, now=at(hours=6)).state is ItemState.ACTIVE
+
+
+# --- configured priority levels ----------------------------------------------
+
+
+def _with_levels(
+    config: Config,
+    levels: list[PriorityLevel],
+    *,
+    default: str,
+    bot: str | None = None,
+    bot_logins: tuple[str, ...] = (),
+) -> Config:
+    config.set_priority_levels(levels)
+    config.set_default_priority(default)
+    config.set_bot_priority(bot)
+    config.set_bot_logins(bot_logins)
+    return config
+
+
+CUSTOM_LEVELS = [
+    PriorityLevel("now", "Right now", "#cf222e"),
+    PriorityLevel("soon", "Soon", "#9a6700"),
+    PriorityLevel("robots", "Robots", "#59636e"),
+]
+
+
+def test_a_new_item_enters_at_the_configured_default_not_a_hardcoded_one(
+    config: Config,
+) -> None:
+    _with_levels(config, CUSTOM_LEVELS, default="soon")
+    item = pr(1)
+    result = project(
+        item,
+        [ev(item, EventKind.ITEM_ADDED, at(hours=1), text="by hand")],
+        config,
+    )
+    assert result.priority == "soon"
+
+
+def test_a_reset_lands_on_the_configured_default(config: Config) -> None:
+    """Done, then something brings it back: the reset is to whatever level is
+    marked default now, not to the level it happened to be on before."""
+    _with_levels(config, CUSTOM_LEVELS, default="soon")
+    item = pr(2)
+    result = project(
+        item,
+        [
+            ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+            ev(item, EventKind.REVIEW_REQUESTED, at(hours=1), actor="alice"),
+            ev(item, EventKind.PRIORITY_CHANGED, at(hours=2), priority="now"),
+            ev(item, EventKind.MARKED_DONE, at(hours=3), by_me=True),
+            ev(item, EventKind.REVIEW_REQUESTED, at(hours=4), actor="bob"),
+        ],
+        config,
+    )
+    assert result.state is ItemState.ACTIVE
+    assert result.priority == "soon"
+
+
+def test_a_level_no_longer_configured_is_kept_in_the_projection(
+    config: Config,
+) -> None:
+    """The fold never resolves an identifier — it stores what the log stored, so
+    nothing is rewritten and re-adding the level brings the items back to it."""
+    _with_levels(config, CUSTOM_LEVELS, default="soon")
+    item = pr(3)
+    result = project(
+        item,
+        [
+            ev(item, EventKind.ITEM_ADDED, at(hours=1), text="by hand"),
+            ev(item, EventKind.PRIORITY_CHANGED, at(hours=2), priority="gone-level"),
+        ],
+        config,
+    )
+    assert result.priority == "gone-level"
+    # Resolution is the display's job, and it lands on the default.
+    assert config.priority_scheme.level(result.priority).id == "soon"
+
+
+# --- bots ---------------------------------------------------------------------
+
+
+def test_a_bot_authored_pr_enters_at_the_bot_level(config: Config) -> None:
+    _with_levels(config, CUSTOM_LEVELS, default="soon", bot="robots")
+    item = pr(10)
+    result = project(
+        item,
+        [
+            ev(
+                item,
+                EventKind.ITEM_CREATED,
+                at(hours=0),
+                actor="dependabot[bot]",
+                author_is_bot=True,
+            ),
+            ev(item, EventKind.REVIEW_REQUESTED, at(hours=1), actor="alice"),
+        ],
+        config,
+    )
+    assert result.state is ItemState.ACTIVE
+    assert result.priority == "robots"
+
+
+def test_a_configured_bot_login_counts_even_as_a_plain_user_account(
+    config: Config,
+) -> None:
+    """GitHub marks some bots as app accounts and not others; the configured
+    list is what covers the ones that run as ordinary users."""
+    _with_levels(
+        config,
+        CUSTOM_LEVELS,
+        default="soon",
+        bot="robots",
+        bot_logins=("RenovateBot",),
+    )
+    item = pr(11)
+    result = project(
+        item,
+        [
+            ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="renovatebot"),
+            ev(item, EventKind.REVIEW_REQUESTED, at(hours=1), actor="alice"),
+        ],
+        config,
+    )
+    assert result.priority == "robots"
+
+
+def test_a_human_authored_pr_lands_at_the_default(config: Config) -> None:
+    _with_levels(
+        config, CUSTOM_LEVELS, default="soon", bot="robots", bot_logins=("renovate",)
+    )
+    item = pr(12)
+    result = project(
+        item,
+        [
+            ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+            ev(item, EventKind.REVIEW_REQUESTED, at(hours=1), actor="alice"),
+        ],
+        config,
+    )
+    assert result.priority == "soon"
+
+
+def test_a_bot_authored_issue_reaches_the_bot_level(config: Config) -> None:
+    """The level is about who wrote the item, not what shape it is."""
+    _with_levels(config, CUSTOM_LEVELS, default="soon", bot="robots")
+    item = issue(13)
+    result = project(
+        item,
+        [
+            ev(
+                item,
+                EventKind.ITEM_CREATED,
+                at(hours=0),
+                actor="somebot[bot]",
+                author_is_bot=True,
+            ),
+        ],
+        config,
+    )
+    assert result.priority == "robots"
+
+
+def test_no_bot_level_means_a_bot_pr_lands_at_the_default(config: Config) -> None:
+    _with_levels(config, CUSTOM_LEVELS, default="soon", bot=None)
+    item = pr(14)
+    result = project(
+        item,
+        [
+            ev(
+                item,
+                EventKind.ITEM_CREATED,
+                at(hours=0),
+                actor="dependabot[bot]",
+                author_is_bot=True,
+            ),
+        ],
+        config,
+    )
+    assert result.priority == "soon"
+
+
+def test_a_priority_i_set_overrides_the_bot_level(config: Config) -> None:
+    """"First tracked with no priority history" — once I have moved it, the bot
+    level has had its say, and later resets land on the default like anything else."""
+    _with_levels(config, CUSTOM_LEVELS, default="soon", bot="robots")
+    item = pr(15)
+    events = [
+        ev(
+            item,
+            EventKind.ITEM_CREATED,
+            at(hours=0),
+            actor="dependabot[bot]",
+            author_is_bot=True,
+        ),
+        ev(item, EventKind.REVIEW_REQUESTED, at(hours=1), actor="alice"),
+        ev(item, EventKind.PRIORITY_CHANGED, at(hours=2), priority="now"),
+    ]
+    assert project(item, events, config).priority == "now"
+
+    returned = [
+        *events,
+        ev(item, EventKind.MARKED_DONE, at(hours=3), by_me=True),
+        ev(item, EventKind.REVIEW_REQUESTED, at(hours=4), actor="bob"),
+    ]
+    assert project(item, returned, config).priority == "soon"
+
+
+def test_the_bot_level_is_for_the_first_tracking_and_every_reset_is_the_default(
+    config: Config,
+) -> None:
+    """The document gives the bot level to a pull request "first tracked", and
+    sends *every* reset to the default. So the first entry is the bot's; a done
+    and a return after it land where anything else would."""
+    _with_levels(config, CUSTOM_LEVELS, default="soon", bot="robots")
+    item = pr(17)
+    first = [
+        ev(
+            item,
+            EventKind.ITEM_CREATED,
+            at(hours=0),
+            actor="dependabot[bot]",
+            author_is_bot=True,
+        ),
+        ev(item, EventKind.REVIEW_REQUESTED, at(hours=1), actor="alice"),
+    ]
+    assert project(item, first, config).priority == "robots"
+
+    returned = [
+        *first,
+        ev(item, EventKind.MARKED_DONE, at(hours=2), by_me=True),
+        ev(item, EventKind.REVIEW_REQUESTED, at(hours=3), actor="bob"),
+    ]
+    result = project(item, returned, config)
+    assert result.state is ItemState.ACTIVE
+    assert result.priority == "soon"
+
+
+def test_a_snooze_return_still_restores_what_a_bot_pr_was_snoozed_at(
+    config: Config,
+) -> None:
+    """A wake is not a reset: the item comes back with the priority it had."""
+    _with_levels(config, CUSTOM_LEVELS, default="soon", bot="robots")
+    item = pr(18)
+    result = project(
+        item,
+        [
+            ev(
+                item,
+                EventKind.ITEM_CREATED,
+                at(hours=0),
+                actor="dependabot[bot]",
+                author_is_bot=True,
+            ),
+            ev(item, EventKind.REVIEW_REQUESTED, at(hours=1), actor="alice"),
+            ev(
+                item,
+                EventKind.SNOOZED,
+                at(hours=2),
+                by_me=True,
+                wake_at=at(hours=3).isoformat(),
+                priority="robots",
+            ),
+        ],
+        config,
+        now=at(hours=4),
+    )
+    assert result.state is ItemState.ACTIVE
+    assert result.priority == "robots"
+
+
+def test_a_creation_event_written_before_bots_were_recorded_is_not_a_bot(
+    config: Config,
+) -> None:
+    """Old events carry no claim either way, so they are simply not bots."""
+    _with_levels(config, CUSTOM_LEVELS, default="soon", bot="robots")
+    item = pr(16)
+    result = project(
+        item,
+        [ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="dependabot[bot]")],
+        config,
+    )
+    assert result.priority == "soon"
+
+
 # --- priority ----------------------------------------------------------------
 
 
@@ -518,7 +864,7 @@ def test_priority_sticks_while_active(config: Config) -> None:
         ev(item, EventKind.PRIORITY_CHANGED, at(hours=2), priority="low"),
         ev(item, EventKind.MENTIONED, at(hours=3), actor="bob"),
     ]
-    assert project(item, events, config).priority is Priority.LOW
+    assert project(item, events, config).priority == "low"
 
 
 def test_priority_resets_to_triage_on_a_plain_reactivation(config: Config) -> None:
@@ -532,7 +878,7 @@ def test_priority_resets_to_triage_on_a_plain_reactivation(config: Config) -> No
     ]
     result = project(item, events, config)
     assert result.state is ItemState.ACTIVE
-    assert result.priority is Priority.TRIAGE
+    assert result.priority == "triage"
 
 
 def test_reactivating_a_snoozed_item_keeps_the_priority(config: Config) -> None:
@@ -554,7 +900,7 @@ def test_reactivating_a_snoozed_item_keeps_the_priority(config: Config) -> None:
     ]
     result = project(item, events, config, now=at(hours=5))
     assert result.state is ItemState.ACTIVE
-    assert result.priority is Priority.HIGH
+    assert result.priority == "high"
 
 
 def test_a_snooze_between_the_done_and_the_reactivation_keeps_the_priority(
@@ -579,7 +925,7 @@ def test_a_snooze_between_the_done_and_the_reactivation_keeps_the_priority(
     ]
     result = project(item, events, config, now=at(hours=6))
     assert result.state is ItemState.ACTIVE
-    assert result.priority is Priority.HIGH
+    assert result.priority == "high"
     assert result.reasons == (AttentionReason.REVIEW_REQUESTED,)
 
 
@@ -600,7 +946,7 @@ def test_a_snooze_wake_keeps_the_priority_it_slept_with(config: Config) -> None:
     ]
     result = project(item, events, config, now=at(hours=9))
     assert result.state is ItemState.ACTIVE
-    assert result.priority is Priority.MEDIUM
+    assert result.priority == "medium"
 
 
 def test_made_active_rescinds_the_done_and_keeps_the_priority(config: Config) -> None:
@@ -616,7 +962,7 @@ def test_made_active_rescinds_the_done_and_keeps_the_priority(config: Config) ->
     result = project(item, events, config)
     assert result.state is ItemState.ACTIVE
     assert result.reasons == (AttentionReason.MENTIONED,)
-    assert result.priority is Priority.MEDIUM
+    assert result.priority == "medium"
     assert result.waiting_since == at(hours=1)
     assert result.dismissal_watermark is None
 
@@ -640,7 +986,7 @@ def test_a_reactivation_with_nothing_left_standing_is_its_own_reason(
     assert result.reasons == (AttentionReason.MANUALLY_ADDED,)
     assert result.waiting_since == at(hours=5)
     # The done is taken back, so the item never left: no entry, no reset.
-    assert result.priority is Priority.MEDIUM
+    assert result.priority == "medium"
 
 
 def test_a_reactivation_rescinds_only_the_done_before_it(config: Config) -> None:
@@ -770,6 +1116,49 @@ def test_my_activity_does_not_answer_a_manual_add(config: Config) -> None:
     assert project(item, events, config).reasons == (AttentionReason.MANUALLY_ADDED,)
 
 
+def test_a_hand_added_item_carries_its_type_in_the_log(config: Config) -> None:
+    """The identity row is a lookup index, so the type has to be derivable from
+    the log on its own."""
+    item = ItemIdentity(
+        item_id="gh:gfx-rs/wgpu#81", owner="gfx-rs", repo="wgpu", number=81
+    )
+    events = [
+        ev(
+            item,
+            EventKind.ITEM_ADDED,
+            at(hours=1),
+            reference="gfx-rs/wgpu#81",
+            item_type="issue",
+        )
+    ]
+    assert project(item, events, config).item_type is ItemType.ISSUE
+
+
+def test_what_github_says_outranks_the_hand_added_guess(config: Config) -> None:
+    """`/issues/N` is the URL GitHub redirects a pull request to, so the add's
+    claim gives way however the two are ordered."""
+    item = ItemIdentity(
+        item_id="gh:gfx-rs/wgpu#82", owner="gfx-rs", repo="wgpu", number=82
+    )
+    events = [
+        ev(
+            item,
+            EventKind.ITEM_ADDED,
+            at(hours=1),
+            reference="gfx-rs/wgpu#82",
+            item_type="issue",
+        ),
+        ev(
+            item,
+            EventKind.ITEM_CREATED,
+            at(hours=0),
+            actor="alice",
+            item_type="pr",
+        ),
+    ]
+    assert project(item, events, config).item_type is ItemType.PR
+
+
 # --- archive sort ------------------------------------------------------------
 
 
@@ -880,7 +1269,7 @@ def test_a_reminder_brings_a_done_item_back_at_triage(config: Config) -> None:
     back = project(item, events, config, at(days=3))
     assert back.state is ItemState.ACTIVE
     assert back.reasons == (AttentionReason.REMINDER,)
-    assert back.priority is Priority.TRIAGE
+    assert back.priority == "triage"
     assert back.waiting_since == at(days=2)
     assert back.reminder is None
 
@@ -901,7 +1290,7 @@ def test_a_reminder_on_an_active_item_keeps_its_priority(config: Config) -> None
     after = project(item, events, config, at(days=3))
     assert after.state is ItemState.ACTIVE
     assert after.reasons == (AttentionReason.MENTIONED, AttentionReason.REMINDER)
-    assert after.priority is Priority.HIGH
+    assert after.priority == "high"
     # The older unanswered trigger still owns the clock.
     assert after.waiting_since == at(hours=1)
 
@@ -963,7 +1352,7 @@ def test_a_recorded_reminder_fire_matches_the_virtual_one(config: Config) -> Non
     assert recorded.state is virtual.state
     assert recorded.reasons == virtual.reasons
     assert recorded.waiting_since == virtual.waiting_since
-    assert recorded.priority is virtual.priority
+    assert recorded.priority == virtual.priority
 
 
 def test_a_reminder_that_also_snoozes_is_quiet_then_returns(config: Config) -> None:
@@ -1028,7 +1417,7 @@ def test_a_reminder_fires_through_a_snooze_on_a_done_item(config: Config) -> Non
     assert back.state is ItemState.ACTIVE
     assert back.reasons == (AttentionReason.REMINDER,)
     # Returning from done is an entry, so the reminder's Triage reset applies.
-    assert back.priority is Priority.TRIAGE
+    assert back.priority == "triage"
     assert back.snooze is None
     assert back.waiting_since == at(days=2)
 
@@ -1036,7 +1425,7 @@ def test_a_reminder_fires_through_a_snooze_on_a_done_item(config: Config) -> Non
     later = project(item, events, config, at(days=9))
     assert later.state is ItemState.ACTIVE
     assert later.reasons == (AttentionReason.REMINDER,)
-    assert later.priority is Priority.TRIAGE
+    assert later.priority == "triage"
     assert later.waiting_since == at(days=2)
 
 
@@ -1070,13 +1459,13 @@ def test_a_reminder_resurfaces_an_item_a_snooze_was_suppressing(
     )
     # A suppressed item resurfacing returns on the snooze's terms, keeping the
     # priority it preserved; the Triage reset belongs to a return from done.
-    assert back.priority is Priority.HIGH
+    assert back.priority == "high"
     assert back.snooze is None
     assert back.waiting_since == at(hours=1)
 
     later = project(item, events, config, at(days=9))
     assert later.reasons == back.reasons
-    assert later.priority is Priority.HIGH
+    assert later.priority == "high"
     assert later.waiting_since == at(hours=1)
 
 
@@ -1105,7 +1494,7 @@ def test_a_recorded_fire_through_a_snooze_matches_the_virtual_one(
         result = project(item, recorded, config, at(days=9))
         assert result.state is virtual.state
         assert result.reasons == virtual.reasons
-        assert result.priority is virtual.priority
+        assert result.priority == virtual.priority
         assert result.waiting_since == virtual.waiting_since
         assert result.snooze is None
 
@@ -1138,7 +1527,7 @@ def test_a_combined_snooze_and_reminder_on_an_active_item(config: Config) -> Non
     back = project(item, events, config, at(days=3))
     assert back.state is ItemState.ACTIVE
     assert back.reasons == (AttentionReason.MENTIONED, AttentionReason.REMINDER)
-    assert back.priority is Priority.HIGH
+    assert back.priority == "high"
     assert back.waiting_since == at(hours=1)
     assert back.snooze is None
 
@@ -1171,7 +1560,7 @@ def test_a_combined_snooze_and_reminder_on_a_done_item_returns_at_triage(
     back = project(item, events, config, at(days=3))
     assert back.state is ItemState.ACTIVE
     assert back.reasons == (AttentionReason.REMINDER,)
-    assert back.priority is Priority.TRIAGE
+    assert back.priority == "triage"
     assert back.waiting_since == at(days=2)
     assert back.snooze is None
 
@@ -1272,3 +1661,133 @@ def test_a_watermark_i_wrote_myself_still_settles_by_time(config: Config) -> Non
         _recorded(ev(item, EventKind.ASSIGNED, at(hours=3), actor="alice"), 9),
     ]
     assert project(item, events, config).state is ItemState.DONE
+
+
+# --- watched activity --------------------------------------------------------
+
+
+def test_watched_activity_returns_an_item_i_never_joined(config: Config) -> None:
+    """The #596 shape: filed done from a watched repo, then somebody speaks."""
+    item = pr(596)
+    events = [
+        _recorded(ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"), 1),
+        _recorded(ev(item, EventKind.SYNTHETIC_DONE, at(hours=1)), 2),
+        _recorded(ev(item, EventKind.COMMENT, at(days=4), actor="bob"), 9),
+    ]
+    result = project(item, events, config)
+    assert result.state is ItemState.ACTIVE
+    assert result.reasons == (AttentionReason.WATCHED_ACTIVITY,)
+    assert result.waiting_since == at(days=4)
+
+
+def test_a_review_by_someone_else_is_watched_activity(config: Config) -> None:
+    item = pr(597)
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(item, EventKind.REVIEW, at(hours=2), actor="bob"),
+    ]
+    assert project(item, events, config).reasons == (AttentionReason.WATCHED_ACTIVITY,)
+
+
+def test_a_bot_comment_is_watched_activity_too(config: Config) -> None:
+    item = pr(598)
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(item, EventKind.COMMENT, at(hours=2), actor="dependabot[bot]"),
+    ]
+    assert project(item, events, config).reasons == (AttentionReason.WATCHED_ACTIVITY,)
+
+
+def test_backfilled_comments_behind_the_watermark_stay_settled(
+    config: Config,
+) -> None:
+    """Nothing mass-activates: the log the watermark covered stays covered."""
+    item = pr(599)
+    events = [
+        _recorded(ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"), 1),
+        _recorded(ev(item, EventKind.COMMENT, at(hours=2), actor="bob"), 2),
+        _recorded(ev(item, EventKind.COMMENT, at(hours=3), actor="carol"), 3),
+        _recorded(ev(item, EventKind.SYNTHETIC_DONE, at(hours=4)), 4),
+    ]
+    result = project(item, events, config)
+    assert result.state is ItemState.DONE
+    assert result.reasons == ()
+
+
+def test_a_thread_i_joined_replies_rather_than_watches(config: Config) -> None:
+    item = pr(600)
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(item, EventKind.REVIEW, at(hours=1), by_me=True, actor="me"),
+        ev(item, EventKind.COMMENT, at(hours=2), actor="bob"),
+    ]
+    # One event, one reason: participation decides which, never both.
+    assert project(item, events, config).reasons == (AttentionReason.THREAD_REPLY,)
+
+
+def test_my_comment_answers_watched_activity_and_joins_the_thread(
+    config: Config,
+) -> None:
+    item = pr(601)
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(item, EventKind.COMMENT, at(hours=1), actor="bob"),
+    ]
+    assert project(item, events, config).reasons == (AttentionReason.WATCHED_ACTIVITY,)
+
+    events.append(ev(item, EventKind.COMMENT, at(hours=2), by_me=True, actor="me"))
+    answered = project(item, events, config)
+    assert answered.reasons == ()
+    assert answered.waiting_since is None
+
+    # I have participated now, so what comes next is a reply to me.
+    events.append(ev(item, EventKind.COMMENT, at(hours=3), actor="carol"))
+    assert project(item, events, config).reasons == (AttentionReason.THREAD_REPLY,)
+
+
+def test_watched_activity_rearms_after_i_act(config: Config) -> None:
+    item = pr(602)
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(item, EventKind.COMMENT, at(hours=1), actor="bob"),
+        # A push is an action of mine but not participation in the thread.
+        ev(item, EventKind.PUSHED, at(hours=2), by_me=True, actor="me"),
+    ]
+    assert project(item, events, config).reasons == ()
+
+    events.append(ev(item, EventKind.COMMENT, at(hours=3), actor="carol"))
+    rearmed = project(item, events, config)
+    assert rearmed.reasons == (AttentionReason.WATCHED_ACTIVITY,)
+    assert rearmed.waiting_since == at(hours=3)
+
+
+def test_watched_activity_survives_a_snooze(config: Config) -> None:
+    item = pr(603)
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(item, EventKind.COMMENT, at(hours=1), actor="bob"),
+        ev(item, EventKind.SNOOZED, at(hours=2), wake_at=at(days=7).isoformat()),
+        ev(item, EventKind.COMMENT, at(days=3), actor="carol"),
+    ]
+    asleep = project(item, events, config, now=at(days=4))
+    assert asleep.state is ItemState.DONE
+
+    awake = project(item, events, config, now=at(days=8))
+    assert awake.state is ItemState.ACTIVE
+    assert awake.reasons == (AttentionReason.WATCHED_ACTIVITY,)
+    # The clock runs from the oldest unanswered trigger, snooze or no snooze.
+    assert awake.waiting_since == at(hours=1)
+
+
+def test_watched_activity_is_answered_by_my_activity(config: Config) -> None:
+    """Not a `SELF_ANSWERED_ONLY` reason: it settles like a thread reply."""
+    item = pr(604)
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(item, EventKind.COMMENT, at(hours=1), actor="bob"),
+        ev(item, EventKind.PUSHED, at(hours=2), by_me=True, actor="me"),
+    ]
+    settled = project(item, events, config)
+    assert settled.reasons == ()
+    # Answering never takes the item off the list.
+    assert settled.state is ItemState.ACTIVE

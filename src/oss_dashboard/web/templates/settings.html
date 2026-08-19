@@ -1,13 +1,7 @@
 {% extends "base.html" %}
 {% block title %}Settings{% endblock %}
 
-{% block topbar_actions %}
-  <a class="btn" href="/">Back to the list</a>
-{% endblock %}
-
 {% block body %}
-<div class="wrap">
-
   {% if problems %}
   <div class="notice bad">
     <strong>The configuration file has problems.</strong>
@@ -22,6 +16,16 @@
     {% for option in ["light", "dark", "system"] %}
     <label class="opt"><input type="radio" name="theme" value="{{ option }}"{% if theme.value == option %} checked{% endif %}> {{ option }}</label>
     {% endfor %}
+    <button class="btn primary" type="submit">Save</button>
+  </form>
+
+  <h2>Log</h2>
+  <p class="note">Actions that fall this close together show as one entry on the Log page. Zero gives every action its own entry.</p>
+  <form method="post" action="/settings/log" class="inline">
+    <label class="opt">Log cluster window
+      <input type="number" name="cluster_window_minutes" value="{{ cluster_window_minutes }}" min="0" step="1" class="num" aria-label="Log cluster window in minutes">
+      minutes
+    </label>
     <button class="btn primary" type="submit">Save</button>
   </form>
 
@@ -75,6 +79,67 @@
     </select>
     <label class="opt"><input type="checkbox" name="make_default" value="1"{% if add_default %} checked{% endif %}> make default</label>
     <button class="btn primary" type="submit">Add repository</button>
+  </form>
+
+  <h2>Priority levels</h2>
+  <p class="note">The order here is the sort order everywhere. Renaming a level renames it on every past item too, because the log stores the identifier. Removing one leaves those items where they are; they read as the default until you move them.</p>
+  <form method="post" action="/settings/priorities" class="levels">
+    <table class="tbl">
+      <thead><tr><th>Order</th><th>Name</th><th>Colour</th><th>Pill</th><th>Default</th><th>Bot</th><th></th></tr></thead>
+      <tbody>
+        {% for level in priorities.levels %}
+        <tr>
+          <td class="nowrap">
+            <button class="btn" type="submit" form="prio-up-{{ level.id }}" aria-label="Move {{ level.name }} up"{% if loop.first %} disabled{% endif %}>↑</button>
+            <button class="btn" type="submit" form="prio-down-{{ level.id }}" aria-label="Move {{ level.name }} down"{% if loop.last %} disabled{% endif %}>↓</button>
+          </td>
+          <td><input type="text" name="name_{{ level.id }}" value="{{ level.name }}" aria-label="Name"></td>
+          {# A colour input only speaks `#rrggbb`: handed `var(--fgColor-accent)`
+             it shows black and posts black back, destroying a hand-written value
+             on the next save. Anything it cannot hold gets a text field. #}
+          <td>
+            {% if is_hex_colour(level.color) %}
+            <input type="color" name="color_{{ level.id }}" value="{{ level.color }}" aria-label="Colour">
+            {% else %}
+            <input type="text" name="color_{{ level.id }}" value="{{ level.color }}" class="colour" aria-label="Colour">
+            {% endif %}
+          </td>
+          <td><span class="prio" style="{{ priority_style(level) }}"><span class="dot"></span>{{ level.name }}</span></td>
+          <td><label class="opt"><input type="radio" name="default" value="{{ level.id }}"{% if level.id == priorities.default_id %} checked{% endif %}> default</label></td>
+          <td><label class="opt"><input type="radio" name="bot" value="{{ level.id }}"{% if level.id == priorities.bot_id %} checked{% endif %}> bot</label></td>
+          <td>
+            <button class="btn" type="button" data-action="remove-priority" data-priority-id="{{ level.id }}"{% if priorities.levels|length <= 1 %} disabled{% endif %}>Remove</button>
+          </td>
+        </tr>
+        {% endfor %}
+        <tr>
+          <td colspan="6" class="note">Leave the bot column unset for no bot level.</td>
+          <td><label class="opt"><input type="radio" name="bot" value=""{% if not priorities.bot_id %} checked{% endif %}> none</label></td>
+        </tr>
+      </tbody>
+    </table>
+    <label class="opt block">Bot logins
+      <input type="text" name="bot_logins" value="{{ bot_logins_text }}" placeholder="dependabot, renovate" aria-label="Bot logins">
+    </label>
+    <p class="note">Accounts GitHub marks as apps are already bots. List here only the ones that run as plain user accounts, separated by commas.</p>
+    <button class="btn primary" type="submit">Save levels</button>
+  </form>
+
+  {# Outside the table, so a reorder is its own submission and never carries the
+     edits above it. Referenced by `form=` from the buttons in each row. #}
+  {% for level in priorities.levels %}
+  <form method="post" action="/settings/priorities/move" id="prio-up-{{ level.id }}" hidden>
+    <input type="hidden" name="id" value="{{ level.id }}"><input type="hidden" name="direction" value="up">
+  </form>
+  <form method="post" action="/settings/priorities/move" id="prio-down-{{ level.id }}" hidden>
+    <input type="hidden" name="id" value="{{ level.id }}"><input type="hidden" name="direction" value="down">
+  </form>
+  {% endfor %}
+
+  <form method="post" action="/settings/priorities/add" class="inline">
+    <input type="text" name="name" placeholder="new level" aria-label="New level name" required>
+    <label class="opt">colour <input type="color" name="color" value="#6e7781" aria-label="New level colour"></label>
+    <button class="btn primary" type="submit">Add level</button>
   </form>
 
   <h2>Time presets</h2>
@@ -145,6 +210,4 @@
     <input type="hidden" name="count" value="{{ presets|length + 1 }}">
     <button class="btn primary" type="submit">Save presets</button>
   </form>
-
-</div>
 {% endblock %}

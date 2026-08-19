@@ -59,6 +59,11 @@ class FakeTransport:
         #: at all raises `NotFound`, which is what the real transport does with
         #: GitHub's typed `NOT_FOUND`.
         self.repositories: dict[tuple[str, str], Mapping[str, Any] | None] = {}
+        #: (owner, name) -> how a bulk walk of it fails. "null" answers with a
+        #: null repository field; "not_found" raises the way the real transport
+        #: does with GitHub's typed `NOT_FOUND`. A renamed, deleted or newly
+        #: private repository is one of these two.
+        self.unreadable_repos: dict[tuple[str, str], str] = {}
 
         #: Anything in here raises instead of answering: "notifications",
         #: "pulls", "issues", "search", "nodes", "resolve", and
@@ -116,12 +121,16 @@ class FakeTransport:
             return data
         if "pullRequests(" in query:
             self._maybe_fail("pulls")
+            if self._unreadable(variables):
+                return {**data, "repository": None}
             data["repository"] = {
                 "pullRequests": self._page(self.repo_pulls, variables)
             }
             return data
         if "issues(" in query:
             self._maybe_fail("issues")
+            if self._unreadable(variables):
+                return {**data, "repository": None}
             data["repository"] = {"issues": self._page(self.repo_issues, variables)}
             return data
         raise AssertionError(f"the fake does not know this query:\n{query}")
@@ -170,6 +179,17 @@ class FakeTransport:
     def _maybe_fail(self, name: str) -> None:
         if name in self.fail:
             raise FakeError(f"{name} is set to fail")
+
+    def _unreadable(self, variables: Mapping[str, Any]) -> bool:
+        """Whether this repository answers a bulk walk at all."""
+        how = self.unreadable_repos.get((variables["owner"], variables["name"]))
+        if how is None:
+            return False
+        if how == "not_found":
+            raise NotFound(
+                f"no such repository: {variables['owner']}/{variables['name']}"
+            )
+        return True
 
     def _timeline_nodes(
         self, ids: list[str], wanted: str, since: datetime | None
@@ -320,6 +340,9 @@ def pull_request(
     name: str = "solo",
     title: str = "A pull request",
     author: str = "someone",
+    #: `Bot` is how GitHub marks an app account. Anything else is a person, and
+    #: is what a bot running as a plain user account looks like here too.
+    author_type: str = "User",
     created_at: str = "2026-03-01T09:00:00Z",
     updated_at: str = "2026-03-01T12:00:00Z",
     closed_at: str | None = None,
@@ -339,12 +362,13 @@ def pull_request(
         "title": title,
         "url": f"https://github.com/{owner}/{name}/pull/{number}",
         "state": state,
-        "isDraft": False,
         "createdAt": created_at,
         "updatedAt": updated_at,
         "closedAt": closed_at,
         "mergedAt": merged_at,
-        "author": {"login": author} if author else None,
+        "author": (
+            {"__typename": author_type, "login": author} if author else None
+        ),
         "repository": repository(owner, name),
         "assignees": {"nodes": [{"login": login} for login in assignees]},
         "reviewRequests": {

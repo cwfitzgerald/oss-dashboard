@@ -1,0 +1,40 @@
+{# Removing a level asks first. Nothing in the log is rewritten: the items
+   pointing at this level keep pointing at it and simply read as the default.
+
+   Everything here names the configuration as it will be *after* the removal —
+   which level becomes the default, and that no level is left marked the bot
+   level. Naming the level being removed would be the one thing that is not
+   true. #}
+<div class="modal-body" data-priority-id="{{ level.id }}">
+  <div class="modal-head">
+    <h3>Remove {{ level.name }}?</h3>
+    <button class="iconbtn" type="button" data-action="dismiss" aria-label="Dismiss">&times;</button>
+  </div>
+  <p class="sub">
+    {% if affected == 1 %}
+    1 item is on this level.
+    {% else %}
+    {{ affected }} items are on this level.
+    {% endif %}
+    {% if affected and default_level %}
+    They keep the level in their history and show, sort and filter as
+    <strong>{{ default_level.name }}</strong> until you move them.
+    {% endif %}
+    Nothing is deleted.
+  </p>
+  {% if removing_default and default_level %}
+  <p class="sub"><strong>{{ level.name }}</strong> is the default; <strong>{{ default_level.name }}</strong> becomes the default.</p>
+  {% endif %}
+  {% if removing_bot %}
+  <p class="sub">This is the bot level; no level will be the bot level.</p>
+  {% endif %}
+  {% if is_last %}
+  <p class="sub">This is the last level, so it cannot be removed.</p>
+  {% else %}
+  <form method="post" action="/settings/priorities/remove">
+    <input type="hidden" name="id" value="{{ level.id }}">
+    <button class="act danger" type="submit">Remove {{ level.name }}</button>
+  </form>
+  {% endif %}
+  <button class="act quiet" type="button" data-action="dismiss">Cancel</button>
+</div>

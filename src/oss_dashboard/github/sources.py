@@ -17,13 +17,15 @@ from dataclasses import dataclass, field
 from datetime import datetime
 
 from ..config import Config
-from ..events import ItemIdentity, ItemType, RepoKind
+from ..events import ItemIdentity, ItemType, RepoKind, utcnow
 from ..service import Service
-from .client import GitHubClient, GitHubError
+from .client import GitHubClient, GitHubError, describe_error
 from .fetch_state import (
     FetchState,
     notifications_etag_key,
     notifications_since_key,
+    repo_backfill_cursor_key,
+    repo_backfill_started_key,
     repo_watermark_key,
 )
 from .queries import REPO_ISSUES, REPO_PULL_REQUESTS, SEARCH_ISSUES
@@ -89,7 +91,12 @@ SEARCH_RESULT_CAP = 1000
 _NOTIFICATIONS_PER_PAGE = 50
 _NOTIFICATIONS_MAX_PAGES = 100
 _SEARCH_PAGE_SIZE = 50
-_BULK_MAX_PAGES = 500
+
+#: Pages one repository's connection may walk in one refresh. A budget per run,
+#: not a limit on the backfill: a walk that spends it stores the cursor it got
+#: to and the next refresh carries on from there, so every refresh covers ground
+#: the last one did not.
+_BULK_MAX_PAGES = 5000
 
 
 @dataclass(slots=True)
@@ -265,7 +272,6 @@ async def exclusive_pulls_source(
         query=REPO_PULL_REQUESTS,
         connection="pullRequests",
         kind="pulls",
-        backfill_states=("OPEN",),
         incremental_states=("OPEN", "CLOSED", "MERGED"),
     )
 
@@ -281,7 +287,6 @@ async def exclusive_issues_source(
         query=REPO_ISSUES,
         connection="issues",
         kind="issues",
-        backfill_states=("OPEN",),
         incremental_states=("OPEN", "CLOSED"),
     )
 
@@ -295,18 +300,27 @@ async def _bulk_source(
     query: str,
     connection: str,
     kind: str,
-    backfill_states: Sequence[str],
     incremental_states: Sequence[str],
 ) -> SourceResult:
     """Walk one connection per exclusive repository, newest update first.
 
     With no watermark this is the first-ever look at the repo: every open item
     is imported, which is the exclusive backfill the design asks for, with no
-    cutoff and no limit. With a watermark the walk also asks for closed and
-    merged items and stops at the first node strictly older than it.
+    cutoff. With a watermark the walk also asks for closed and merged items and
+    stops at the first node strictly older than it.
 
-    A repository whose walk was abandoned keeps its old watermark and says so;
-    the repositories that finished still move.
+    The watermark a finished backfill writes is when the backfill *started*, not
+    the newest item it saw. The newest open item can be years old, and a
+    watermark there would make the next walk import every item closed since.
+
+    A backfill that spends its page budget stores the cursor it reached, so the
+    next refresh carries on from there instead of re-reading the same pages. Its
+    start instant is stored with it, so the watermark still covers everything
+    that moved while the backfill was running, however many refreshes it took.
+
+    A repository whose walk could not be read holds back that repository's
+    watermark and says so; the repositories that finished still move, and their
+    items are still reported.
     """
     result = SourceResult(name=name)
     repos = [
@@ -319,17 +333,35 @@ async def _bulk_source(
     walked: list[str] = []
     for repo in repos:
         key = repo_watermark_key(repo.owner, repo.name, kind)
+        cursor_key = repo_backfill_cursor_key(repo.owner, repo.name, kind)
+        started_key = repo_backfill_started_key(repo.owner, repo.name, kind)
         watermark = fetch_state.get_time(key)
-        states = incremental_states if watermark is not None else backfill_states
-        walk = await _walk_connection(
-            client,
-            query,
-            owner=repo.owner,
-            name=repo.name,
-            connection=connection,
-            states=states,
-            watermark=watermark,
-        )
+        backfilling = watermark is None
+        started: datetime | None = None
+        resume: str | None = None
+        if backfilling:
+            started = fetch_state.get_time(started_key) or utcnow()
+            resume = fetch_state.get(cursor_key) or None
+        try:
+            walk = await _walk_connection(
+                client,
+                query,
+                owner=repo.owner,
+                name=repo.name,
+                connection=connection,
+                states=("OPEN",) if backfilling else incremental_states,
+                watermark=watermark,
+                cursor=resume,
+            )
+        except GitHubError as exc:
+            # A repository this token cannot read is one repository's problem.
+            # Letting it out of here would take the whole sweep with it, and
+            # every other exclusive repo would go unswept for as long as this one
+            # stayed broken.
+            result.abandon(f"{repo.full_name}: {describe_error(exc)}")
+            walked.append(f"{repo.full_name}: unreadable")
+            continue
+
         for snapshot in walk.snapshots:
             result.triggers.append(
                 Trigger(
@@ -339,11 +371,15 @@ async def _bulk_source(
                     item_type=snapshot.item_type,
                 )
             )
-        # One repo giving up holds back that repo's watermark and no other's:
-        # the next refresh re-walks the range it lost, and the repos that
-        # finished are not made to repeat themselves for it.
         if walk.abandoned is not None:
             result.abandon(f"{repo.full_name}: {walk.abandoned}")
+            if backfilling and walk.cursor is not None and started is not None:
+                result.watermarks[cursor_key] = walk.cursor
+                result.watermarks[started_key] = started.isoformat()
+        elif backfilling and started is not None:
+            result.watermarks[key] = started.isoformat()
+            result.watermarks[cursor_key] = ""
+            result.watermarks[started_key] = ""
         elif walk.newest is not None:
             result.watermarks[key] = walk.newest.isoformat()
         walked.append(f"{repo.full_name}: {len(walk.snapshots)}")
@@ -360,6 +396,10 @@ class _Walk:
     newest: datetime | None = None
     #: Why the walk gave up, or None when it ran to the end of what it wanted.
     abandoned: str | None = None
+    #: Where a walk that spent its page budget should carry on from. Only set
+    #: when carrying on is possible, so an abandoned walk with no cursor here
+    #: has to start again.
+    cursor: str | None = None
 
 
 async def _walk_connection(
@@ -371,6 +411,7 @@ async def _walk_connection(
     connection: str,
     states: Sequence[str],
     watermark: datetime | None,
+    cursor: str | None = None,
 ) -> _Walk:
     """Page one repository's connection until the watermark or the end.
 
@@ -378,9 +419,12 @@ async def _walk_connection(
     page" is an abandoned walk, named as such. Reaching the end of the pages
     GitHub will give and going quiet is how a whole range disappears without
     anybody noticing.
+
+    `cursor` resumes a walk an earlier refresh could not finish. A resumed walk
+    reports no `newest`, because the newest pages are behind it.
     """
-    cursor: str | None = None
     walk = _Walk()
+    resumed = cursor is not None
     pages = 0
 
     while True:
@@ -396,7 +440,8 @@ async def _walk_connection(
         )
         repository = data.get("repository")
         if not isinstance(repository, Mapping):
-            raise GitHubError(f"{owner}/{name} is not visible to this token")
+            walk.abandoned = f"{owner}/{name} is not visible to this token"
+            return walk
         raw = repository.get(connection)
         if not isinstance(raw, Mapping):
             walk.abandoned = f"page {pages} carried no {connection} connection"
@@ -407,7 +452,11 @@ async def _walk_connection(
             snapshot = parse_item_node(node if isinstance(node, Mapping) else None)
             if snapshot is None:
                 continue
-            if walk.newest is None and snapshot.updated_at is not None:
+            if (
+                not resumed
+                and walk.newest is None
+                and snapshot.updated_at is not None
+            ):
                 walk.newest = snapshot.updated_at
             # Strictly older, never equal: GitHub timestamps are whole seconds,
             # so an item sharing the watermark's second may be one this walk has
@@ -434,6 +483,7 @@ async def _walk_connection(
             walk.abandoned = (
                 f"stopped after {_BULK_MAX_PAGES} pages with more to read"
             )
+            walk.cursor = next_cursor
             return walk
         cursor = next_cursor
 
@@ -470,7 +520,7 @@ async def _search_source(client: GitHubClient, name: str, query: str) -> SourceR
     issue_count = 0
     pages = 0
 
-    while pages * _SEARCH_PAGE_SIZE < SEARCH_RESULT_CAP:
+    while True:
         pages += 1
         data = await client.graphql(SEARCH_ISSUES, {"q": query, "cursor": cursor})
         search = data.get("search")
@@ -499,6 +549,12 @@ async def _search_source(client: GitHubClient, name: str, query: str) -> SourceR
         next_cursor = page_info.get("endCursor")
         if not isinstance(next_cursor, str) or not next_cursor:
             result.abandon(f"page {pages} promised a next page but named no cursor")
+            break
+        if pages * _SEARCH_PAGE_SIZE >= SEARCH_RESULT_CAP:
+            result.abandon(
+                f"stopped at GitHub's {SEARCH_RESULT_CAP}-result limit with more "
+                "to read"
+            )
             break
         cursor = next_cursor
 

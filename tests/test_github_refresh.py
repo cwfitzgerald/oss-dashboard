@@ -9,13 +9,24 @@ import pytest
 
 from oss_dashboard.bus import Bus, Message
 from oss_dashboard.config import Config
-from oss_dashboard.events import EventKind, ItemIdentity, ItemType, RepoKind
+from oss_dashboard.events import (
+    AttentionReason,
+    EventKind,
+    ItemIdentity,
+    ItemState,
+    ItemType,
+    RepoKind,
+)
 from oss_dashboard.github.client import GitHubClient
 from oss_dashboard.github.fetch_state import (
+    WATERMARK_MARGIN,
     FetchState,
+    item_node_id_key,
     item_timeline_since_key,
+    item_type_key,
     notifications_etag_key,
     notifications_since_key,
+    repo_backfill_cursor_key,
     repo_watermark_key,
 )
 from oss_dashboard.github.queries import TIMELINE_PAGE_SIZE
@@ -32,6 +43,7 @@ from oss_dashboard.github.sources import (
     exclusive_pulls_source,
 )
 from oss_dashboard.routing import GitHubRef
+from oss_dashboard.runs import RunCollector
 from oss_dashboard.service import Service
 from oss_dashboard.store import Store
 
@@ -49,7 +61,11 @@ class Harness:
         )
         self.bus = Bus()
         self.messages = self.bus.subscribe()
-        self.service = Service(self.store, self.config, self.bus, clock=lambda: NOW)
+        #: Settable, so a test can put two refreshes on either side of an action.
+        self.now = NOW
+        self.service = Service(
+            self.store, self.config, self.bus, clock=lambda: self.now
+        )
         self.transport = fake.FakeTransport()
         self.client = GitHubClient(self.transport)
         self.fetch_state = FetchState(self.store)
@@ -104,6 +120,33 @@ def test_a_refresh_records_what_it_saw(harness: Harness) -> None:
     assert EventKind.COMMENT in kinds
 
 
+def test_a_refresh_hands_every_event_it_wrote_to_the_run_collector(
+    harness: Harness,
+) -> None:
+    """What the Log page shows against a run comes from this, so the plumbing
+    has to reach all the way down from the caller to `record_observed`."""
+    with_one_pull_request(harness)
+    collector = RunCollector()
+
+    result = asyncio.run(
+        run_refresh(harness.service, harness.client, collector=collector)
+    )
+
+    assert result.ok, result.error
+    written = {
+        event.seq
+        for event in harness.store.events_for("gh:connorf/solo#1")
+        if event.seq is not None
+    }
+    assert collector.seqs
+    assert set(collector.seqs) == written
+
+    # Repeating it writes nothing, so the second run claims nothing.
+    again = RunCollector()
+    asyncio.run(run_refresh(harness.service, harness.client, collector=again))
+    assert again.seqs == ()
+
+
 def test_a_second_identical_refresh_changes_nothing(harness: Harness) -> None:
     with_one_pull_request(harness)
     harness.refresh()
@@ -153,6 +196,45 @@ def test_a_search_that_gives_up_part_way_is_not_a_success(harness: Harness) -> N
     assert result.incomplete and not result.ok
     assert any("cursor" in warning for warning in result.warnings)
     assert [t.node_id for t in result.triggers] == ["PR9"]  # what it read stands
+
+
+def test_a_search_stopped_by_githubs_own_limit_says_so(
+    harness: Harness, monkeypatch
+) -> None:
+    """Running out of results GitHub will hand over is the one exit that used to
+    leave the loop without a word. `issueCount` is capped too, so it cannot be
+    relied on to notice."""
+    from oss_dashboard.github.sources import SEARCH_ASSIGNED, assigned_source
+
+    monkeypatch.setattr("oss_dashboard.github.sources.SEARCH_RESULT_CAP", 50)
+    harness.transport.searches[SEARCH_ASSIGNED] = {
+        "issueCount": 50,
+        "nodes": [fake.pull_request(9, node_id="PR9")],
+        "pageInfo": {"hasNextPage": True, "endCursor": "c1"},
+    }
+
+    result = asyncio.run(assigned_source(harness.client))
+
+    assert result.incomplete and not result.ok
+    assert any("limit" in warning for warning in result.warnings)
+    assert [t.node_id for t in result.triggers] == ["PR9"]
+
+
+def test_items_seen_counts_items_not_sources_that_named_them(
+    harness: Harness,
+) -> None:
+    """Overlapping sources is the normal case: one pull request is named by the
+    sweep, by its notification and by the tracked source. Summing the sources
+    reports it three times."""
+    with_one_pull_request(harness)
+    harness.transport.notifications = [fake.notification(number=1)]
+
+    result = harness.refresh()
+
+    assert result.ok, result.error
+    assert sum(outcome.count for outcome in result.sources) > 1
+    assert result.items_seen == 1
+    assert result.items_recorded == 1
 
 
 # --- notifications -----------------------------------------------------------
@@ -356,6 +438,64 @@ def test_an_item_sharing_the_watermarks_second_is_still_read(
     assert [t.node_id for t in result.triggers] == ["PR3", "PR2", "PR1"]
 
 
+def test_a_backfill_watermark_is_when_it_started_not_the_newest_item(
+    harness: Harness, monkeypatch
+) -> None:
+    """The newest *open* item can be years old. A watermark there would make the
+    next walk — which also asks for closed and merged — import every item closed
+    since, which is a great deal of history the design never asked for."""
+    begun = datetime(2026, 3, 10, 12, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr("oss_dashboard.github.sources.utcnow", lambda: begun)
+    harness.transport.repo_pulls[SOLO] = [
+        {"nodes": [fake.pull_request(1, node_id="PR1", updated_at="2024-01-01T00:00:00Z")]}
+    ]
+
+    result = asyncio.run(
+        exclusive_pulls_source(harness.client, harness.config, harness.fetch_state)
+    )
+
+    assert result.ok
+    assert result.watermarks[repo_watermark_key(*SOLO, "pulls")] == begun.isoformat()
+
+
+def _apply(fetch_state: FetchState, result) -> None:
+    """What a refresh that got through does with the watermarks a source earned."""
+    for key, value in result.watermarks.items():
+        fetch_state.set(key, value)
+
+
+def test_a_backfill_that_runs_out_of_pages_carries_on_next_time(
+    harness: Harness, monkeypatch
+) -> None:
+    """The page budget is per refresh, not a limit on the backfill: each run
+    resumes where the last one stopped, so every run covers new ground and the
+    import finishes instead of re-reading page one for ever."""
+    begun = datetime(2026, 3, 10, 12, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr("oss_dashboard.github.sources.utcnow", lambda: begun)
+    monkeypatch.setattr("oss_dashboard.github.sources._BULK_MAX_PAGES", 1)
+    harness.transport.repo_pulls[SOLO] = [
+        {"nodes": [fake.pull_request(number, node_id=f"PR{number}")]}
+        for number in (1, 2, 3)
+    ]
+    cursor_key = repo_backfill_cursor_key(*SOLO, "pulls")
+    watermark_key = repo_watermark_key(*SOLO, "pulls")
+
+    seen: list[str] = []
+    for expected_cursor in ("c1", "c2", ""):
+        result = asyncio.run(
+            exclusive_pulls_source(harness.client, harness.config, harness.fetch_state)
+        )
+        seen += [trigger.node_id for trigger in result.triggers]
+        _apply(harness.fetch_state, result)
+        assert harness.fetch_state.get(cursor_key) == expected_cursor
+
+    # Every page read exactly once, and no page read twice.
+    assert seen == ["PR1", "PR2", "PR3"]
+    # Only the run that finished writes the watermark, and it writes the instant
+    # the backfill began, so anything that moved while it ran is newer than it.
+    assert harness.fetch_state.get(watermark_key) == begun.isoformat()
+
+
 def test_a_truncated_repository_walk_advances_no_watermark(harness: Harness) -> None:
     harness.transport.repo_pulls[SOLO] = [
         {
@@ -401,16 +541,45 @@ def test_one_repos_truncation_leaves_another_repos_watermark_alone(
     assert repo_watermark_key("connorf", "other", "pulls") in result.watermarks
 
 
-def test_a_truncated_item_timeline_holds_that_items_watermark_back(
+@pytest.mark.parametrize("how", ["null", "not_found"])
+def test_one_unreadable_repo_does_not_silence_the_whole_sweep(
+    harness: Harness, how: str
+) -> None:
+    """A renamed, deleted or newly private exclusive repo used to take the sweep
+    down with it: the source raised, so it reported no items and earned no
+    watermark for *any* repo, and every other exclusive repo went unswept for as
+    long as this one stayed broken."""
+    harness.config.add_repository("connorf", "gone", RepoKind.EXCLUSIVE)
+    harness.transport.unreadable_repos[("connorf", "gone")] = how
+    harness.transport.repo_pulls[SOLO] = [
+        {"nodes": [fake.pull_request(1, node_id="PR1")]}
+    ]
+
+    result = asyncio.run(
+        exclusive_pulls_source(harness.client, harness.config, harness.fetch_state)
+    )
+
+    assert not result.ok  # the range it could not read is still said out loud
+    assert any("connorf/gone" in warning for warning in result.warnings)
+    # The repo that answered is swept, and keeps the watermark it earned.
+    assert [trigger.node_id for trigger in result.triggers] == ["PR1"]
+    assert repo_watermark_key(*SOLO, "pulls") in result.watermarks
+    assert repo_watermark_key("connorf", "gone", "pulls") not in result.watermarks
+
+
+def test_a_truncated_item_timeline_resumes_at_what_it_read(
     harness: Harness,
 ) -> None:
+    """A walk that gave up part way makes forward progress: the watermark lands
+    at the end of the stretch it read, not back where it started and not at the
+    item's `updatedAt`, which is the far side of the tail it never got to."""
     harness.transport.repo_pulls[SOLO] = [
         {"nodes": [fake.pull_request(1, node_id="PR1")]}
     ]
     harness.transport.nodes["PR1"] = fake.pull_request(
         1,
         node_id="PR1",
-        timeline=(fake.comment("IC_1", author="someone"),),
+        timeline=(fake.comment("IC_1", author="someone", at="2026-03-01T10:00:00Z"),),
         has_next_page=True,
         end_cursor=None,
     )
@@ -418,9 +587,9 @@ def test_a_truncated_item_timeline_holds_that_items_watermark_back(
     result = harness.refresh()
 
     assert any("gh:connorf/solo#1" in message for message in result.item_errors)
-    assert (
-        harness.fetch_state.get(item_timeline_since_key("gh:connorf/solo#1")) is None
-    )
+    assert harness.fetch_state.get_time(
+        item_timeline_since_key("gh:connorf/solo#1")
+    ) == datetime(2026, 3, 1, 10, 0, tzinfo=timezone.utc) - WATERMARK_MARGIN
     kinds = {event.kind for event in harness.store.events_for("gh:connorf/solo#1")}
     assert EventKind.COMMENT in kinds  # the page it did read still counts
     # One item's unread tail is that item's problem, not every source's.
@@ -448,9 +617,6 @@ def test_a_closed_items_unread_timeline_holds_the_sources_back(
     result = harness.refresh()
 
     assert any("gh:connorf/solo#1" in message for message in result.item_errors)
-    assert (
-        harness.fetch_state.get(item_timeline_since_key("gh:connorf/solo#1")) is None
-    )
     assert harness.fetch_state.get(repo_watermark_key(*SOLO, "pulls")) is None
 
 
@@ -521,7 +687,7 @@ def test_a_spent_budget_loses_entries_without_saying_so(harness: Harness) -> Non
         fetch_batch(harness.client, triggers, ItemType.PR, harness.fetch_state)
     )
 
-    short = [entry for entry in fetched if len(entry.timeline) < 100]
+    short = [entry for entry in fetched.items if len(entry.timeline) < 100]
     assert short, "the fake did not model a spent budget"
     assert all(entry.abandoned is None for entry in short)
 
@@ -605,7 +771,7 @@ def test_an_item_watermark_follows_the_item(harness: Harness) -> None:
     harness.refresh()
     assert harness.fetch_state.get_time(
         item_timeline_since_key("gh:connorf/solo#1")
-    ) == datetime(2026, 3, 7, 8, 0, tzinfo=timezone.utc)
+    ) == datetime(2026, 3, 7, 8, 0, tzinfo=timezone.utc) - WATERMARK_MARGIN
 
 
 # --- review requests ---------------------------------------------------------
@@ -658,6 +824,131 @@ def test_a_team_removal_is_believed_because_the_log_remembers_the_request(
     ] == ["team:gfx-rs/wgpu-core"]
 
 
+# --- when a push happened ----------------------------------------------------
+
+
+def _shared_pull_request(harness: Harness, timeline, updated_at: str) -> str:
+    """One pull request in a shared repo, reached by number.
+
+    Shared, so the exclusive sweep is not standing behind it: whether the item is
+    on the list is decided by the activity alone.
+    """
+    harness.config.add_repository("gfx-rs", "wgpu", RepoKind.SHARED)
+    node_id = "PR42"
+    common = {"owner": "gfx-rs", "name": "wgpu", "updated_at": updated_at}
+    harness.transport.by_number[("gfx-rs", "wgpu", 42)] = fake.pull_request(
+        42, node_id=node_id, **common
+    )
+    harness.transport.nodes[node_id] = fake.pull_request(
+        42, node_id=node_id, timeline=timeline, **common
+    )
+    return "gh:gfx-rs/wgpu#42"
+
+
+def test_a_commit_pushed_after_a_done_is_not_filed_before_it(
+    harness: Harness,
+) -> None:
+    """A commit made on the 2nd and pushed on the 8th sits at the 2nd in the
+    timeline: `committedDate` is where GitHub files it, not when it arrived, and
+    `pushedDate` is dead. Recording the 2nd puts the push behind a done pressed
+    on the 5th, and the item never comes back — the trigger is lost silently.
+
+    A windowed read cannot date a commit inside its window, so the item's
+    `updatedAt` stands in: the one timestamp in the answer that cannot be earlier
+    than the moment the push landed. The item is assigned to me, which is what
+    makes somebody else's push a trigger at all.
+    """
+    assigned = fake.assigned("AE_1", assignee=VIEWER, at="2026-03-01T09:00:00Z")
+    item_id = _shared_pull_request(
+        harness,
+        timeline=(assigned,),
+        updated_at="2026-03-01T12:00:00Z",
+    )
+    harness.now = datetime(2026, 3, 4, tzinfo=timezone.utc)
+    harness.service.add_github_item(GitHubRef("gfx-rs", "wgpu", 42), now=harness.now)
+    assert harness.refresh().ok
+
+    harness.now = datetime(2026, 3, 5, tzinfo=timezone.utc)
+    harness.service.mark_done(item_id)
+    assert harness.service.projection(item_id).state is ItemState.DONE
+
+    # The rebased branch lands, carrying its old commit date.
+    harness.transport.nodes["PR42"] = fake.pull_request(
+        42,
+        node_id="PR42",
+        owner="gfx-rs",
+        name="wgpu",
+        updated_at="2026-03-08T09:00:00Z",
+        timeline=(
+            assigned,
+            fake.pushed("PRC_1", author="someone", at="2026-03-02T10:00:00Z"),
+        ),
+    )
+    harness.now = datetime(2026, 3, 8, 10, 0, tzinfo=timezone.utc)
+    assert harness.refresh().ok
+
+    pushed = [
+        event
+        for event in harness.store.events_for(item_id)
+        if event.kind is EventKind.PUSHED
+    ]
+    assert len(pushed) == 1
+    assert pushed[0].occurred_at == datetime(2026, 3, 8, 9, 0, tzinfo=timezone.utc)
+    projection = harness.service.projection(item_id)
+    assert projection is not None
+    assert projection.state is ItemState.ACTIVE
+    assert AttentionReason.ASSIGNED in projection.reasons
+
+
+def test_a_full_read_keeps_every_commit_date_it_is_given(harness: Harness) -> None:
+    """First contact has no window, so nothing about a commit's date is in doubt
+    and the history keeps the dates GitHub gave it."""
+    item_id = _shared_pull_request(
+        harness,
+        timeline=(
+            fake.pushed("PRC_1", author="someone", at="2026-01-05T10:00:00Z"),
+            fake.pushed("PRC_2", author="someone", at="2026-02-09T10:00:00Z"),
+        ),
+        updated_at="2026-03-01T12:00:00Z",
+    )
+    harness.service.add_github_item(GitHubRef("gfx-rs", "wgpu", 42), now=NOW)
+
+    assert harness.refresh().ok
+
+    assert sorted(
+        event.occurred_at
+        for event in harness.store.events_for(item_id)
+        if event.kind is EventKind.PUSHED
+    ) == [
+        datetime(2026, 1, 5, 10, 0, tzinfo=timezone.utc),
+        datetime(2026, 2, 9, 10, 0, tzinfo=timezone.utc),
+    ]
+
+
+def test_a_commit_already_recorded_keeps_the_date_it_was_recorded_with(
+    harness: Harness,
+) -> None:
+    """A push read on first contact is re-read by every later window. Its natural
+    key is unchanged, so the append is dropped and the row keeps its own date
+    rather than being re-dated by the window that saw it again."""
+    item_id = _shared_pull_request(
+        harness,
+        timeline=(fake.pushed("PRC_1", author="someone", at="2026-02-09T10:00:00Z"),),
+        updated_at="2026-03-01T12:00:00Z",
+    )
+    harness.service.add_github_item(GitHubRef("gfx-rs", "wgpu", 42), now=NOW)
+    assert harness.refresh().ok
+    assert harness.refresh().ok
+
+    pushed = [
+        event
+        for event in harness.store.events_for(item_id)
+        if event.kind is EventKind.PUSHED
+    ]
+    assert len(pushed) == 1
+    assert pushed[0].occurred_at == datetime(2026, 2, 9, 10, 0, tzinfo=timezone.utc)
+
+
 # --- items added by hand -----------------------------------------------------
 
 
@@ -674,6 +965,27 @@ def test_a_hand_added_item_is_resolved_by_number(harness: Harness) -> None:
     assert result.ok, result.error
     stored = harness.store.get_item("gh:gfx-rs/wgpu#42")
     assert stored is not None and stored.item_type is ItemType.PR
+
+
+def test_a_node_id_github_no_longer_answers_for_is_reported(
+    harness: Harness,
+) -> None:
+    """A transfer changes an item's node id and a deletion retires it, so the id
+    this tool cached can stop resolving. Dropping the item quietly leaves it
+    triggered by the tracked source every refresh and read by none of them."""
+    harness.service.add_github_item(GitHubRef("gfx-rs", "wgpu", 42), now=NOW)
+    item_id = "gh:gfx-rs/wgpu#42"
+    harness.fetch_state.set(item_node_id_key(item_id), "PR_RETIRED")
+    harness.fetch_state.set(item_type_key(item_id), ItemType.PR.value)
+    with_one_pull_request(harness)
+
+    result = harness.refresh()
+
+    assert result.ok, result.error
+    assert any(item_id in message for message in result.item_errors)
+    # Like a number that does not exist: it will not resolve next time either, so
+    # it holds no watermark back.
+    assert harness.fetch_state.get(repo_watermark_key(*SOLO, "pulls")) is not None
 
 
 def test_a_number_that_does_not_exist_is_one_items_problem(harness: Harness) -> None:

@@ -27,9 +27,10 @@ from dataclasses import dataclass, replace
 
 from ..events import ItemIdentity, ItemType
 from ..routing import GitHubRef
+from ..runs import RunCollector, RunOutcome, RunReport
 from ..service import Service
 from .client import MAX_CONCURRENCY, GitHubClient, describe_error
-from .fetch_state import FetchState, item_node_id_key, item_type_key
+from .fetch_state import FetchState, confirmed_item_type, item_node_id_key
 from .queries import SEARCH_REVIEW_REQUESTED_IN_REPO
 from .refresh import (
     FetchedItem,
@@ -57,6 +58,21 @@ class ItemFetchResult:
     item_id: str
     error: str | None = None
 
+    def run_report(self) -> RunReport:
+        """This fetch, in the shape the durable run record stores.
+
+        A single-item fetch is a run like any other — it contacted GitHub —
+        so it is recorded like one, naming the one item it went for.
+        """
+        return RunReport(
+            outcome=RunOutcome(
+                items_seen=1,
+                items_recorded=1 if self.ok else 0,
+                item_id=self.item_id,
+                error=self.error,
+            )
+        )
+
 
 async def fetch_item(
     service: Service,
@@ -64,6 +80,7 @@ async def fetch_item(
     github: GitHubClient | None = None,
     *,
     concurrency: int = MAX_CONCURRENCY,
+    collector: RunCollector | None = None,
 ) -> ItemFetchResult:
     """Fetch one GitHub item's state and timeline and record what came back.
 
@@ -87,6 +104,7 @@ async def fetch_item(
             FetchState(service.store),
             Trigger(identity=identity, item_type=ref.item_type),
             viewer,
+            collector,
         )
     except Exception as exc:  # noqa: BLE001 - returned as a result, never raised
         error = describe_error(exc)
@@ -103,6 +121,7 @@ async def _fetch_one(
     fetch_state: FetchState,
     trigger: Trigger,
     viewer: str,
+    collector: RunCollector | None = None,
 ) -> str | None:
     """Resolve, fetch and record one item. Returns why it fell short, or None.
 
@@ -116,7 +135,7 @@ async def _fetch_one(
     whole history.
     """
     cached = fetch_state.get(item_node_id_key(trigger.item_id))
-    confirmed = _confirmed_item_type(fetch_state, trigger.item_id)
+    confirmed = confirmed_item_type(fetch_state, trigger.item_id)
     if cached and confirmed is not None:
         trigger.node_id = cached
         trigger.item_type = confirmed
@@ -134,25 +153,13 @@ async def _fetch_one(
         return "GitHub did not say whether this is an issue or a pull request"
 
     fetched = await fetch_batch(client, [trigger], item_type, fetch_state)
-    if not fetched:
+    if not fetched.items:
         return "GitHub did not return the item"
 
-    entry = fetched[0]
+    entry = fetched.items[0]
     await _attribute_team_request(client, entry, viewer)
-    record_item(service, fetch_state, entry, viewer)
+    record_item(service, fetch_state, entry, viewer, collector=collector)
     return entry.abandoned
-
-
-def _confirmed_item_type(fetch_state: FetchState, item_id: str) -> ItemType | None:
-    """The type GitHub gave this item on an earlier fetch, if it gave one."""
-    raw = fetch_state.get(item_type_key(item_id))
-    if raw is None:
-        return None
-    try:
-        item_type = ItemType(raw)
-    except ValueError:
-        return None
-    return item_type if item_type in (ItemType.PR, ItemType.ISSUE) else None
 
 
 async def _attribute_team_request(

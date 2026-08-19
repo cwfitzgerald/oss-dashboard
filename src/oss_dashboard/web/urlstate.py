@@ -17,11 +17,9 @@ from datetime import datetime, timedelta
 from urllib.parse import urlencode
 
 from ..events import (
-    PRIORITY_ORDER,
     AttentionReason,
     ItemState,
     ItemType,
-    Priority,
     RepoKind,
 )
 from ..evaluate import reason_order
@@ -29,6 +27,7 @@ from ..service import (
     WAITING_THRESHOLDS,
     Filters,
     GroupKey,
+    ReminderFilter,
     SnoozeFilter,
     SortKey,
 )
@@ -55,6 +54,7 @@ PARAM_NAMES: tuple[str, ...] = (
     "state",
     "snooze",
     "waking_before",
+    "reminder",
     "priority",
     "repo",
     "kind",
@@ -69,7 +69,7 @@ PARAM_NAMES: tuple[str, ...] = (
 
 #: Axes that hold several values at once; everything else is single-valued.
 MULTI_AXES: frozenset[str] = frozenset(
-    {"snooze", "priority", "repo", "kind", "type", "reason"}
+    {"snooze", "reminder", "priority", "repo", "kind", "type", "reason"}
 )
 
 
@@ -155,7 +155,15 @@ def parse_view(params) -> View:
         states=states,
         snooze=_enum_set(get("snooze"), SnoozeFilter),
         waking_before=waking_before,
-        priorities=_enum_set(get("priority"), Priority),
+        # Both values together constrain nothing, which is what an absent axis
+        # already means, so they are kept as picked rather than collapsed: the
+        # menu has to show what I ticked, and untick one of the two.
+        reminders=_enum_set(get("reminder"), ReminderFilter),
+        # Level identifiers, kept as written. This module has no configuration to
+        # check them against, and it must not need one: a token naming a level I
+        # have since removed simply selects nothing, and starts selecting again
+        # if I add that level back.
+        priorities=frozenset(p.strip() for p in get("priority") if p.strip()),
         repositories=frozenset(r.lower() for r in get("repo") if r),
         repo_kinds=_enum_set(get("kind"), RepoKind),
         item_types=_enum_set(get("type"), ItemType),
@@ -206,9 +214,8 @@ def view_to_params(view: View) -> list[tuple[str, str]]:
     out.extend(("snooze", s.value) for s in sorted(f.snooze))
     if f.waking_before is not None:
         out.append(("waking_before", f.waking_before.isoformat()))
-    out.extend(
-        ("priority", p.value) for p in sorted(f.priorities, key=PRIORITY_ORDER.__getitem__)
-    )
+    out.extend(("reminder", r.value) for r in sorted(f.reminders))
+    out.extend(("priority", p) for p in sorted(f.priorities))
     out.extend(("repo", r) for r in sorted(f.repositories))
     out.extend(("kind", k.value) for k in sorted(f.repo_kinds))
     out.extend(("type", t.value) for t in sorted(f.item_types))

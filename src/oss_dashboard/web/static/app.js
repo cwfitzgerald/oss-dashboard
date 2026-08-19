@@ -4,7 +4,10 @@
 
 (() => {
   const $ = (sel, root = document) => root.querySelector(sel);
-  const list = $('#list');
+  // The wrapper outlives the fragment inside it, which is replaced whole when
+  // the stream reopens, so `list` is re-read rather than captured once.
+  const listWrap = $('#list-wrap');
+  let list = $('#list');
 
   // ---------- narrow layout -------------------------------------------------
   // Measured from the list itself, not the viewport, so a split pane behaves.
@@ -13,9 +16,101 @@
     if (!list) return;
     list.classList.toggle('is-narrow', list.getBoundingClientRect().width < NARROW_AT);
   }
-  if (list) {
+  if (listWrap) {
     new ResizeObserver(measure).observe(document.documentElement);
-    new ResizeObserver(measure).observe(list);
+    new ResizeObserver(measure).observe(listWrap);
+    measure();
+  }
+
+  // ---------- collapsed groups ----------------------------------------------
+  // Which sections are collapsed is the browser's, not the URL's, so a
+  // bookmarked filter stays a filter. The key is the grouping axis plus the
+  // group's own identifier, so "Triage" collapsed under priority says nothing
+  // about a repository of the same name.
+  const COLLAPSED_KEY = 'oss-dashboard:collapsed-groups';
+
+  function collapsedSet() {
+    try {
+      const raw = JSON.parse(localStorage.getItem(COLLAPSED_KEY) || '[]');
+      return new Set(Array.isArray(raw) ? raw : []);
+    } catch (err) {
+      return new Set(); // unreadable storage costs the memory, not the page
+    }
+  }
+
+  function storeCollapsed(set) {
+    try {
+      localStorage.setItem(COLLAPSED_KEY, JSON.stringify([...set]));
+    } catch (err) { /* private mode, or a full quota: not worth failing over */ }
+  }
+
+  function collapseKeyFor(groupKey) {
+    const axis = list ? list.dataset.groupAxis || '' : '';
+    return axis + ':' + groupKey;
+  }
+
+  function applyCollapsed(section) {
+    const header = section.querySelector(':scope > [data-group-toggle]');
+    if (!header) return;
+    const collapsed = collapsedSet().has(header.dataset.collapseKey);
+    section.classList.toggle('collapsed', collapsed);
+    header.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+  }
+
+  function restoreCollapsed() {
+    if (!list) return;
+    list.querySelectorAll('.grp').forEach(applyCollapsed);
+  }
+
+  document.addEventListener('click', (event) => {
+    const header = event.target.closest('[data-group-toggle]');
+    if (!header) return;
+    const section = header.closest('.grp');
+    if (!section) return;
+    const key = header.dataset.collapseKey;
+    const collapsed = !section.classList.contains('collapsed');
+    section.classList.toggle('collapsed', collapsed);
+    header.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+    const set = collapsedSet();
+    if (collapsed) set.add(key); else set.delete(key);
+    storeCollapsed(set);
+  });
+
+  restoreCollapsed();
+
+  // A link from the Log names one row, and the browser scrolls to it on its
+  // own. The one case it cannot is a row inside a section this browser has
+  // folded away: open that section and scroll there instead. The stored
+  // collapsed set is left alone — this is a visit, not a choice.
+  function revealTarget(scroll = true) {
+    if (!list || !window.location.hash) return;
+    const row = document.getElementById(decodeURIComponent(window.location.hash.slice(1)));
+    if (!row) return;
+    const section = row.closest('.grp');
+    if (!section || !section.classList.contains('collapsed')) return;
+    section.classList.remove('collapsed');
+    const header = section.querySelector(':scope > [data-group-toggle]');
+    if (header) header.setAttribute('aria-expanded', 'true');
+    if (scroll) requestAnimationFrame(() => row.scrollIntoView({ block: 'center' }));
+  }
+
+  revealTarget();
+  window.addEventListener('hashchange', revealTarget);
+
+  // The list as the server has it now. The stream carries no ids and the bus
+  // keeps no history, so a connection that dropped cannot be replayed — re-read
+  // the same fragment the page was rendered with instead.
+  async function relist() {
+    if (!listWrap) return;
+    const res = await fetch('/list' + window.location.search, {
+      headers: { accept: 'text/html' },
+      cache: 'no-store',
+    });
+    if (!res.ok) return;
+    listWrap.innerHTML = await res.text();
+    list = $('#list');
+    restoreCollapsed();
+    revealTarget(false);
     measure();
   }
 
@@ -43,6 +138,13 @@
 
     if (action === 'dismiss') { closeModal(); return; }
     if (action === 'pick-preset') { pickPreset(trigger); return; }
+    if (action === 'remove-priority') {
+      // Removing a level asks first, and says how many items point at it.
+      await openModal(
+        '/settings/priorities/confirm-remove?id=' + encodeURIComponent(trigger.dataset.priorityId)
+      );
+      return;
+    }
     if (!itemId) return;
 
     switch (action) {
@@ -163,12 +265,13 @@
       const res = await post('/add', { text: input.value });
       const data = await res.json().catch(() => ({}));
       if (res.ok) {
-        // The item is added; `add_error` only says its fetch fell short, so the
-        // field clears and the complaint stays under it.
+        // The item is added either way. `add_error` says its fetch fell short and
+        // `add_note` that the row cannot show here, so the field clears and the
+        // remark stays under it.
         input.value = '';
-        renderResolved(
-          data.add_error ? { kind: 'error', message: data.add_error } : { kind: 'empty' }
-        );
+        if (data.add_error) renderResolved({ kind: 'error', message: data.add_error });
+        else if (data.add_note) renderResolved({ kind: 'note', message: data.add_note });
+        else renderResolved({ kind: 'empty' });
       } else {
         renderResolved(data);
       }
@@ -290,9 +393,9 @@
   function renderResolved(data) {
     if (!resolved) return;
     if (!data || data.kind === 'empty') { resolved.textContent = ''; return; }
-    if (data.kind === 'error') {
+    if (data.kind === 'error' || data.kind === 'note') {
       // The message already names the tied candidates; do not repeat them.
-      resolved.innerHTML = '<span class="bad"></span>';
+      resolved.innerHTML = '<span class="' + (data.kind === 'note' ? 'warn' : 'bad') + '"></span>';
       resolved.firstChild.textContent = data.message;
       return;
     }
@@ -322,14 +425,70 @@
   const logBody = $('#log-body');
   const rateLimit = $('#ratelimit');
 
+  // ---------- log page ------------------------------------------------------
+  // The run you are watching streams into a card of its own; when it ends, the
+  // durable entry replaces the feed beneath it. One fetch of the fragment the
+  // page already rendered — no polling, and no second SSE topic.
+  const feed = $('#log-feed');
+  const liveWrap = $('#live-wrap');
+  const liveStream = $('#live-stream');
+  const liveRest = $('#live-rest');
+
+  function measureFeed() {
+    if (!feed) return;
+    const narrow = feed.getBoundingClientRect().width < NARROW_AT;
+    feed.classList.toggle('is-narrow', narrow);
+    if (liveWrap) liveWrap.classList.toggle('is-narrow', narrow);
+  }
+  if (feed) {
+    new ResizeObserver(measureFeed).observe(document.documentElement);
+    new ResizeObserver(measureFeed).observe(feed);
+    measureFeed();
+  }
+
+  function liveStart(msg) {
+    if (!liveWrap) return;
+    liveStream.textContent = '';
+    if (liveRest) liveRest.textContent = '· running · started ' + clockOf(msg.at);
+    liveWrap.hidden = false;
+  }
+
+  // A tab that connected mid-run never saw `refresh_started`, so it opens the
+  // card without claiming a start time it does not know.
+  function liveJoin() {
+    if (!liveWrap || !liveWrap.hidden) return;
+    if (liveRest) liveRest.textContent = '· running';
+    liveWrap.hidden = false;
+  }
+
+  function clockOf(iso) {
+    const when = new Date(iso);
+    return isNaN(when) ? '' : when.toTimeString().slice(0, 5);
+  }
+
+  async function liveEnd() {
+    if (!feed) return;
+    if (liveWrap) liveWrap.hidden = true;
+    const res = await fetch('/log/feed' + window.location.search, {
+      headers: { accept: 'text/html' },
+      cache: 'no-store',
+    });
+    if (!res.ok) return;
+    feed.innerHTML = await res.text();
+    measureFeed();
+  }
+
   function logLine(text, cls) {
-    if (!logBody) return;
-    log.hidden = false;
+    // The log page's live card, or the dismissible panel every page carries.
+    const body = liveStream || logBody;
+    if (!body) return;
+    if (body === liveStream) liveJoin();
+    else if (log) log.hidden = false;
     const line = document.createElement('div');
     line.className = 'line' + (cls ? ' ' + cls : '');
     line.textContent = text;
-    logBody.appendChild(line);
-    logBody.scrollTop = logBody.scrollHeight;
+    body.appendChild(line);
+    body.scrollTop = body.scrollHeight;
   }
   if ($('#log-dismiss')) $('#log-dismiss').addEventListener('click', () => { log.hidden = true; });
 
@@ -361,18 +520,27 @@
   }
 
   function onRefreshMessage(msg) {
+    const isError = msg.type === 'source_error' || msg.type === 'refresh_error';
+    const isDone = msg.type === 'refresh_done';
+    const isEnd = isDone || msg.type === 'refresh_error';
+    if (msg.type === 'refresh_started') liveStart(msg);
+
     const parts = [];
     if (msg.source) parts.push(msg.source);
     parts.push(msg.detail || msg.type);
     if (msg.count !== null && msg.count !== undefined) parts.push('(' + msg.count + ')');
-    const isError = msg.type === 'source_error' || msg.type === 'refresh_error';
-    const isDone = msg.type === 'refresh_done';
     logLine(parts.join(' · '), isError ? 'err' : (isDone ? 'ok' : ''));
     if (msg.rate_limit && rateLimit) {
       rateLimit.textContent = 'rate limit ' + msg.rate_limit.remaining + '/' + msg.rate_limit.limit;
     }
-    if (msg.type === 'refresh_started') setRefreshBusy(true);
-    if (isDone || msg.type === 'refresh_error') setRefreshBusy(false);
+
+    // Any frame that is not the last one means a run is in flight, whether or
+    // not this tab was here when it started.
+    setRefreshBusy(!isEnd);
+    if (isEnd) {
+      // The run is over and its record is written; show the durable entry.
+      liveEnd();
+    }
   }
 
   // ---------- SSE -----------------------------------------------------------
@@ -382,6 +550,13 @@
     return list ? list.querySelector('[data-item-id="' + CSS.escape(itemId) + '"]') : null;
   }
 
+  // A section built here matches the server's markup, collapse control included,
+  // and starts in whatever state this browser last left that group in.
+  function chevron() {
+    const chev = list && list.querySelector('.grp .chev');
+    return chev ? chev.innerHTML : '';
+  }
+
   function groupSection(info) {
     let section = list.querySelector('.grp[data-group-key="' + CSS.escape(info.key) + '"]');
     if (section) return section;
@@ -389,10 +564,19 @@
     section.className = 'grp';
     section.dataset.groupKey = info.key;
     section.dataset.groupSort = info.sort;
-    section.innerHTML = '<div class="group"><span class="label"></span> <span class="count">0</span></div>';
-    section.querySelector('.label').textContent = info.label;
+    const header = document.createElement('button');
+    header.className = 'group';
+    header.type = 'button';
+    header.setAttribute('data-group-toggle', '');
+    header.dataset.collapseKey = collapseKeyFor(info.key);
+    header.innerHTML =
+      '<span class="chev">' + chevron() + '</span>' +
+      '<span class="label"></span><span class="count">0</span>';
+    header.querySelector('.label').textContent = info.label;
+    section.appendChild(header);
     const after = [...list.querySelectorAll('.grp')].find((s) => s.dataset.groupSort > info.sort);
     list.insertBefore(section, after || list.querySelector('.empty'));
+    applyCollapsed(section);
     return section;
   }
 
@@ -442,6 +626,17 @@
   });
 
   const source = new EventSource('/events' + window.location.search);
+
+  // The browser reconnects on its own, on a fresh subscription that knows
+  // nothing of the gap. Re-read both fragments; the next frame says whether a
+  // refresh is still running, so the button starts from unlocked.
+  let opened = false;
+  source.addEventListener('open', () => {
+    if (!opened) { opened = true; return; }
+    setRefreshBusy(false);
+    relist();
+    liveEnd();
+  });
   source.addEventListener('item', (event) => {
     try { onItemMessage(JSON.parse(event.data)); } catch (err) { /* malformed frame */ }
   });

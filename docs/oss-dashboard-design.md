@@ -1,8 +1,8 @@
 # OSS Maintainership Dashboard
 
-We are building an OSS dashboard to help me manage all my maintainership responsibilities. At its core it is an auto-populating todo list. Items are tracked when I add them manually or when a source triggers them; they become active when evaluation says something is waiting on me. Items marked done become active again when something happens that needs my attention.
+We are building an OSS dashboard to help me manage all my maintainership responsibilities. At its core it is an auto-populating todo list. An item is tracked when I add it by hand or when a source names it; it becomes active when evaluation finds that something is waiting on me. An item I marked done becomes active again when something happens that needs my attention. An active item stays active until I mark it done, even after everything waiting on me is answered.
 
-Nothing ever gets "removed", things just move between states. This is especially important as it prevents me from losing anything and gives me visibility into everything that changed.
+No item and no event is ever deleted; items only move between states. This is especially important as it prevents me from losing anything and gives me visibility into everything that changed.
 
 This product is only for me and does not involve the concerns of other people. For now all data will be stored locally. This will change in the future.
 
@@ -12,180 +12,200 @@ This will be a python based webserver which serves up an HTML frontend which I i
 
 ## Data Flow
 
-Items get triggered for evaluation from a variety of sources. This does not intrinsically do anything to the item, merely adds it to the list if it isn't already present, then starts the analysis of its state. A refresh triggers re-evaluation from:
+A source names items for evaluation. Naming an item does not intrinsically do anything to it, merely tracks it if it isn't already tracked, then starts its evaluation. A refresh visits every tracked open item. On top of that it discovers new items from every GitHub source that can name one:
 
 - Notifications
-- All issues on exclusive repos
-- All PRs on exclusive repos
+- Every issue and PR on an exclusive repo that changed since the last refresh, closed and merged ones included. The first sweep of a newly added repo takes its open items only (see Repositories)
 - All items assigned to me
 - All PRs where review is requested from me
-- Every tracked open item no other source covers
 
-The last source exists because notifications only arrive for threads I am subscribed to; an item I added by hand in a repo I have no involvement with generates none, and would otherwise never see its own merge. Maintain that set explicitly.
+The coverage rule comes first because notifications only arrive for threads I am subscribed to; an item I added by hand in a repo I have no involvement with generates none, and a refresh would otherwise never see that item merge. The app recomputes the set of tracked open items from the event log on every refresh, and contacts nothing to build it. A per-run page budget may defer part of a source's fetch, however large that budget is; successive refreshes always make forward progress from where the last one stopped, so no item is permanently unreachable. The budget is the only thing that may keep a refresh from visiting a tracked open item.
 
-A snooze timer expiring also triggers re-evaluation, locally and without a refresh.
+A snooze wake and a reminder fire also start a re-evaluation, locally and without a refresh.
 
 ### States
 
-An item is either **active** (on the todo list) or **done**. There is no third state. An item that is triggered, tracked, and evaluated to need no attention is done, with a **synthetic watermark** written at the time of that evaluation. Observed activity never moves an active item to done; only marking done, snoozing, or the item closing or merging do. Snooze is not a state: snoozing suppresses an item until the chosen time. It leaves the list if it was on it, new activity cannot bring it back while the suppression holds, and at the wake time it is simply re-evaluated: unanswered triggers bring it back with their reasons; nothing new means it stays done. Everything else is derived from the event log.
+An item is either **active** (on the todo list) or **done**. There is no third state. An item that a source named — so it is tracked — and that evaluates to need no attention is done, with a **synthetic watermark**: a dismissal watermark the app writes itself. The app writes it when the item first evaluates to done. A later re-evaluation that again finds no attention does not rewrite or advance it. A close or a merge writes a watermark of its own, at the close or merge time, and that one is not synthetic.
 
-Each item carries a **dismissal watermark**: the timestamp at which it last became done, whether I marked it or the app wrote it synthetically. The attention evaluation only considers events strictly after that watermark. Without this, every item I mark done immediately reappears on the next refresh. The watermark governs *whether* an item is on the list; it has nothing to do with the waiting-time clock below. A synthetic watermark covers only what the tool had already recorded when it wrote it: an event discovered later re-opens the question even if it happened earlier. Explicitly making an item active again rescinds its most recent dismissal watermark: the item re-evaluates as if that done had never been pressed, and surviving triggers return with their original reasons and clock. If nothing is left unanswered, the manual reactivation stands as its own reason with the clock from that moment.
+Observed activity never moves an active item to done. Only these do: I mark it done, I snooze it, or the item closes or merges.
 
-Snoozing does not advance the watermark, and an item that returns from a snooze keeps the priority it had when snoozed.
+Snooze is not a state: snoozing suppresses an item until the chosen time. It leaves the list if it was on it, new activity cannot bring it back while the suppression holds, and at the wake time it is simply re-evaluated: unanswered reasons bring it back with those reasons; nothing unanswered means it stays done. Marking the item done, closing it, merging it, and making it active again each cancel a pending snooze. Everything else is derived from the event log.
 
-**Remind me** is a separate action, available on any item: it guarantees the item is active at the chosen time, with its own attention reason — reminder. When the fire brings the item back from done, priority resets to Triage; an item already active when it fires gains the reason and keeps its priority. Where snooze suppresses, a reminder guarantees a return; it does not suppress anything, so earlier activity can still bring the item back sooner. A reminder fires through a standing snooze: at its instant the item returns, and the snooze's remaining suppression ends.
+Each item carries a **dismissal watermark**: the timestamp written by the most recent of three acts. I mark the item done; the item closes or merges; or the app evaluates the item to need no attention and writes a synthetic watermark. A snooze writes none. The attention evaluation only considers events strictly after the watermark. Without this, every item I mark done immediately reappears on the next refresh. The watermark governs *whether* an item is on the list; it has nothing to do with the waiting clock below. A synthetic watermark is the one exception to "strictly after": it covers only what the app had already recorded when it wrote it, so an event discovered later re-opens the question even if it happened earlier. A watermark from the other two acts has no such exception; it settles everything before its timestamp. Making an item active again rescinds the item's most recent dismissal watermark: the item re-evaluates as if that done had never been pressed, and surviving reasons return with their original triggering events and clock. If nothing is left unanswered, the reactivation is itself the reason, with the clock from that moment.
+
+**Remind me** is a separate action, available on any item: it guarantees the item is active at the chosen time, with its own attention reason — reminder. An item already active when the reminder fires gains that reason. Where a snooze suppresses, a reminder guarantees a return; it does not suppress anything, so earlier activity can still bring the item back sooner. A reminder fires through a snooze that is still in force: at that instant the item returns, and the snooze's remaining suppression ends.
 
 ### Evaluation
 
-The evaluation determines a few properties of the item. First, whether it actually needs my attention. The general rule: *someone or something is waiting on me to do something, and I have not done it since they started waiting.* Apply this per event, not once over the item: my most recent action sets a cutoff, and every triggering event later than both that cutoff and the dismissal watermark contributes its reason. An item carries as many reasons as it has unanswered triggers, and a reason re-arms if it triggers again after I act. The list below is closed — these are the reason values the filters and storage use, and adding a condition means adding a value here first:
+The evaluation determines whether the item actually needs my attention. The general rule: *someone or something is waiting on me to do something, and I have not done it since they started waiting.* Apply this per event, not once over the item: my most recent action sets an action cutoff, and every triggering event later than both that cutoff and the dismissal watermark contributes its reason. An item carries as many reasons as it has unanswered triggering events, and a reason re-arms if a later triggering event raises it again after I act. The list below is closed — these are the reason values the filters and storage use, and adding a condition means adding a value here first:
 
-- Someone requested review from me (directly or via a team) and I have not reviewed since.
-- It is assigned to me: the assignment itself is a trigger, and so are any later reply from the author and any push by someone else.
-- Someone has pinged me and I have not replied.
-- Someone has replied in a thread I participated in.
-- I have explicitly made it active again.
-- A reminder I set has fired.
-- **Exclusive sweep**: it is open in an exclusive repo, where I am the only one who can move anything. This is the one reason that needs nobody to have involved me.
+- Someone requested review from me (directly or via a team) and I have not reviewed since. Withdrawing the request clears the reason.
+- It is assigned to me: the assignment itself is a triggering event, and so are any later reply from the author and any push by someone else. Withdrawing the assignment clears the reason.
+- Someone has mentioned me and I have not replied.
+- Someone has replied in a thread I participated in — authored, commented on, or reviewed.
+- **Watched activity**: someone has commented or reviewed in a tracked item I did not participate in. Nothing has to name me; the item reached my list, so later activity by others returns it.
+- **Manually added**: I added the item by hand, or I made it active again and nothing else was left unanswered. One reason value covers both acts. Standing.
+- A reminder I set has fired. Standing.
+- **Exclusive sweep**: it is open in an exclusive repo, where I am the only one who can move anything. This is the one reason that needs no activity at all. Standing. A reopen re-arms it, and so does the repo becoming exclusive.
 
-"I have done something" means: submitted a review, commented, pushed a commit, or closed/merged the item. Reactions do not count. Any one of these answers every outstanding trigger at once — the tool does not match actions to the specific requests they satisfy. Answering governs whether a done item returns, the reason pills, and the waiting clock — it never takes an item off the list. An item leaves the list only when I mark it done, snooze it, or it closes or merges. An active item with every trigger answered stays active, showing no reasons and no waiting clock. Exclusive sweep is never answered by activity: its pill and clock stand as long as the item is open. Manually added behaves the same: it stands until I mark the item done. Reminder behaves the same: once fired, it stands until I mark the item done.
+A reason is either **answerable** or **standing**, and it is answerable unless the list above marks it standing. My activity answers an answerable reason. Activity never answers a standing reason: its pill and clock hold until a new dismissal watermark is written, which means I mark the item done or it closes or merges. Marking done sticks. A snooze writes no watermark, so a standing reason survives a snooze and comes back at the wake.
 
-A PR or issue that becomes merged or closed marks itself done, with a synthetic watermark at the merge/close time. This is one-shot, not permanent suppression: later activity past that watermark can bring it back like any other item, and so can I.
+"I have done something" means: submitted a review, commented, pushed a commit, or closed/merged the item. Reactions do not count. Any one of these answers every outstanding answerable reason at once — the tool does not match actions to the specific requests they satisfy. Answering governs whether a done item returns, the reason pills, and the waiting clock. It never changes list membership. An active item with every reason answered stays active, showing no reasons and no waiting clock.
 
-This also computes how long it has been **waiting on me**. The clock runs from the oldest still-unanswered triggering event across the item's current attention reasons — the moment they started waiting, not the moment I last touched it. For an exclusive sweep the trigger is the item's creation, or its most recent reopen if it has been closed and reopened. Actions taken in this tool do not touch this clock: marking done, snoozing, and changing priority all leave it running, and later activity on an already-waiting item does not reset it. The number answers "how long has someone been waiting on me", not "how long has it been in my list".
+A PR or issue that becomes merged or closed marks itself done, with its own watermark at the merge/close time. This is one-shot, not permanent suppression: later activity past that watermark can bring it back like any other item, and so can I. A reopen raises no reason of its own outside an exclusive repo: it reopens the item without returning it to the list.
+
+This also computes how long it has been **waiting on me**. The clock runs from the oldest still-unanswered triggering event across the item's current attention reasons — the moment they started waiting, not the moment I last touched it. For an exclusive sweep that event is the item's creation, or its most recent reopen if it has been closed and reopened. A repo becoming exclusive arms the sweep but does not move that clock. Nothing I do in this tool answers or advances the clock: marking done, snoozing, and changing priority all leave it running, and later activity on an already-waiting item does not reset it. Two of my actions start a new clock, because each raises a new reason: making an item active again, and a reminder fire. The number answers "how long has someone been waiting on me", not "how long has it been in my list".
 
 Items can be github based, but they can also be plain TODOs tracked the same way.
 
-Priorities stick to each item for as long as it is active. Priorities are "Triage/High/Medium/Low". When an item transitions from done to active it resets to Triage, except on a snooze wake and except when I explicitly reactivate it — a rescinded done restores the priority along with everything else.
+An item's priority is remembered for its whole life, active or done, and the priority sort and filter use it in both states. The levels are a configured, ordered list, edited in Settings (see Priority levels), which owns the level an item enters at. Nothing changes an item's priority without my action except one reset to the default level, which happens on a done-to-active transition. A snooze wake does not reset it, and making an item active again does not reset it. A reminder fire from done resets it, except when the reminder fires through a snooze, where the priority the snooze preserved holds.
 
 ## UI Views
 
 ### Main View
 
-The front page is in todo list shape, with various sorting and filtering options. At the top is a single field which adds stuff to the list. There are no tabs; what you type is routed by its shape:
+The front page is in todo list shape, with various sorting and filtering options. At the top is a single field which adds stuff to the list. There are no tabs; what I type is routed by its shape, and the rules are tried in this order:
 
-- **A single whitespace-free token containing a `#`** → a GitHub item. `#2345` uses the default repository, a settings key holding an owner/name. `wg#2345` matches the token against configured repositories only, case-insensitively, as a closest match: candidates rank exact name, then name prefix, then in-order subsequence of `owner/name`, ties broken toward fewest unmatched characters; the single best candidate wins, and only an exact tie is an error naming the candidates. The field shows what it resolves to live as I type. `gfx-rs/wgpu#2345` is an exact owner/name reference and needs no configuration, which is how external repos are reached.
-- **A URL** → dispatched to whichever integration claims that URL pattern. GitHub is the only one today; the routing table exists so others can be added without changing this input.
+- **A URL** → dispatched to whichever integration claims that URL pattern. GitHub is the only one today; the routing table exists so others can be added without changing this input. A URL takes this branch even when it carries a `#` fragment.
+- **A single whitespace-free token containing a `#`** → a GitHub item. `#2345` uses the default repository, the one marked default in the repository table. `wg#2345` matches the token against configured repositories only, case-insensitively, as a closest match: candidates rank exact name, then name prefix, then in-order subsequence of `owner/name`, ties broken toward fewest unmatched characters; the single best candidate wins, and only an exact tie is an error naming the candidates. The field shows what it resolves to live as I type. `gfx-rs/wgpu#2345` is an exact owner/name reference and needs no configuration, which is how external repos are reached.
 - **Anything else** → a plain TODO, stored verbatim. Multiple tokens are a TODO even if one of them contains a `#`.
 
-Input that took the GitHub branch but does not resolve is an error, surfaced in the field, not silently downgraded to a TODO. A token whose best matches tie across more than one configured repository is such an error and names the candidates.
+Input that took the GitHub branch but does not resolve is an error, surfaced in the field, not silently downgraded to a TODO.
 
-Routing is a pure function of the input and the configured repository list, so the field can show what it resolved to before you commit. It re-resolves when that list changes. Adding a GitHub item fetches that one item immediately, so it arrives with its real title, type, and evaluated state; if the fetch fails the item is still tracked as added and fills in on the next refresh.
+Routing is a pure function of the input and the configured repository list, so the field can show what it resolved to before I commit it. It re-resolves when that list changes. Adding a GitHub item fetches that one item immediately, so it arrives with its real title, type, and reasons; if the fetch fails the item is still tracked as added and fills in on the next refresh. Either way the item is active, because manually added is a standing reason.
 
-Grouping should be available by priority as well as by repository. Sorting should be available by the same, plus by waiting time. Triage should sort highest.
+Grouping should be available by priority as well as by repository. Sorting should be available by the same, plus by waiting time and by archive order (see Archive). Priority sorts in the configured order of levels. Active views sort by priority by default; views showing only done items sort by archive order by default. An item with no waiting clock sorts last under waiting time. Each group section collapses from its header and shows its item count either way; collapse state is remembered by the browser, not the URL.
 
-The list looks like a github PR list. On the right hand side of each item is a "done" and a "snooze" button. Snooze and Remind me are separate buttons on every row; both menus draw their durations from the same configured presets (see Time presets). In both menus, presets and the explicit date-time only select a time; two buttons at the bottom apply the selection. The snooze menu offers **Snooze** and **Also remind**; the remind menu offers **Remind me** and **Also snooze**. The combined button applies both: quiet until the time, a guaranteed return at it.
+The list looks like a github PR list. Each row carries four buttons: done, snooze, remind me, and history. Snooze and Remind me draw their durations from the same configured presets (see Time presets). In both menus, presets and the explicit date-time only select a time; two buttons at the bottom apply the selection. The snooze menu offers **Snooze** and **Also remind**; the remind menu offers **Remind me** and **Also snooze**. The combined button applies both: quiet until the time, a guaranteed return at it.
 
-This main screen *only* shows active items.
+This main screen shows only active items by default.
 
 ### Refresh
 
-The top bar has a refresh button. It is the only thing in the UI that bulk-fetches from GitHub. Every source fans out in parallel. While it runs, a log panel on the page streams what it is doing — per-source start, completion, item counts, errors, and rate-limit state — over the same SSE channel as everything else. The panel is dismissible and the page stays interactive throughout. Items update as their results land, not in one batch at the end.
+The top bar and the **refresh panel** are shared chrome: identical on every page, the Log page and Settings included. The top bar carries the refresh button, which is the only thing in the UI that bulk-fetches from GitHub. Every source fans out in parallel. While it runs, the panel streams what it is doing — per-source start, completion, item counts, errors, and rate-limit state — over the same SSE channel as everything else. The panel closes on request and the page stays interactive throughout. Items update as their results land, not in one batch at the end. The panel is transient; the Log page keeps the durable record of every run.
+
+### Log page
+
+The **Log page**, linked from the top bar beside Settings, is the durable record of everything that changed the list, newest first. Its entries come from two records:
+
+- **Fetch runs** — every refresh and every single-item fetch is recorded as a run: when it started and finished, what each source did, counts, warnings, rate-limit state, and the error if it failed. A run that changed nothing is still an entry; the record is what proves it ran. Runs are recorded from now on; runs before this feature existed cannot be reconstructed.
+- **Event log entries** — everything else is projected from the event log, so these cover all history: my in-tool actions, snooze wakes, and reminder fires. Entries within a configured window of each other (a setting, default ten minutes) collapse into one — marked 5 done, reprioritized 3 — and expanding shows the per-item lines. A cluster holds one class only: my in-tool actions with my in-tool actions, wakes and fires with wakes and fires.
+
+A run entry expands to the changes it caused, grouped by outcome: became active (with reasons), closed or merged, newly tracked, marked done, and observed without a state change. The groups are disjoint; each item lands in the first of them that fits. These are computed from the event log by comparing each touched item's derived state at the run's boundaries — the run record stores its own outcome and which events of the event log it wrote; everything shown about items is re-derived from the event log. Run records are append-only: never updated after they finish, never deleted. While a refresh is running, the page shows it streaming live over the same SSE channel as the refresh panel.
 
 ### Filters
 
-Filters are GitHub-style dropdown selectors in a bar above the list. Axes combine with AND; values within an axis combine with OR. (This may change later.)
+Filters are GitHub-style dropdown selectors in a bar above the list. Axes combine with AND; values within an axis combine with OR. (This may change later.) An axis whose values are a named set offers that whole set, in its defined order; the set is defined once elsewhere and is never copied here.
 
 - **State** — active / done / all. Defaults to active.
-- **Snooze** — has a pending wake / plain done / waking before a given time. Any value here implies done, and overrides a conflicting State selection rather than intersecting to nothing.
-- **Priority** — Triage / High / Medium / Low.
+- **Snooze** — has a pending wake / plain done / waking before a given time. Plain done means done with no pending wake. Any value here implies done, and overrides a conflicting State selection rather than intersecting to nothing.
+- **Reminder** — has a pending reminder / none. A reminder can be pending on an active item or on a done one, so this axis implies nothing about state and nothing about the Snooze axis: a done item with a pending reminder and no pending wake is plain done.
+- **Priority** — any priority level.
 - **Repository** — configured repos, plus a bucket for external one-offs and a bucket for TODOs.
-- **Repo kind** — exclusive / shared / external / TODO.
-- **Item type** — PR / issue / TODO.
-- **Attention reason** — review requested / assigned / mentioned / thread reply / manually added / reminder / exclusive sweep.
-- **Waiting longer than** — 1d / 3d / 1w.
+- **Repo kind** — any repo kind.
+- **Item type** — any item type.
+- **Attention reason** — any attention reason.
+- **Waiting longer than** — 1d / 3d / 1w. These three values are fixed and are not configurable.
 - **Title search** — substring, not fuzzy.
 
-The active filter set is encoded in the URL and is entirely optional; a bare URL means defaults. Filters are not persisted anywhere else, so a bookmark is how you keep one.
+The active filter set is encoded in the URL and is entirely optional; a bare URL means defaults. Filters are not persisted anywhere else, so a bookmark is how I keep one.
 
 Do not get fancy with styling other than following GitHub. It should be simple and readable. This is a practical tool not a pretty one.
 
 ### Archive
 
-Everything that is done can be seen if you change the filters to things that are not currently visible. By default done items sort by their most recent in-tool action — marking done, snoozing, changing priority. Items that were never acted on in the tool sort by the event that made them done. This is not the waiting clock and shares nothing with it.
+Everything that is done can be seen if I change the filters to values that are not currently visible. **Archive order** sorts a done item by its most recent in-tool action, and an item never acted on in this tool by the event that made it done. An item with neither — an active item I have never touched — sorts last. Archive order is not the waiting clock and shares nothing with it.
 
-Items throughout the app should update themselves immediately when an action is taken on them, and when a refresh or a snooze wake changes their state. Nothing here implies background fetching. I should not need to reload. Use SSE.
+Items throughout the app should update themselves immediately when an action is taken on them, and when a refresh, a snooze wake, or a reminder fire changes their state. Nothing here implies background fetching. I should not need to reload. Use SSE.
 
 ## Authentication
 
-The login token should be extracted from `gh`. This token should be used with all further queries. It should be requeried as needed and not stored on disk.
+The GitHub login token comes from `GH_TOKEN`, then `GITHUB_TOKEN`, then `gh`; the first of the three that holds a value wins. This token should be used with all further queries. It is read again for every operation that contacts GitHub, and it is not stored on disk.
 
-A missing token, or one whose scopes do not include `notifications`, is a hard error: refresh fails and says so rather than silently skipping a source.
+A missing token is a hard error: refresh fails and says so rather than silently skipping a source. A token whose scopes do not include `notifications` is the same hard error, and so is a fine-grained token, which cannot read notifications at all.
 
 ## Viewing an Item
 
-If it's a GitHub item, clicking it opens the item on github.com in a new tab and simultaneously opens a small modal in the dashboard. The modal shows the repo/number and the actions: done, snooze, and dismiss. Dismiss closes the modal and nothing else; it never closes the GitHub item. This way, when I come back from the tab, the action I want to take is already in front of me. Done and snooze also close the modal.
+Clicking an item's title opens a small modal in the dashboard. If it's a GitHub item, the click also opens the item on github.com in a new tab, and the modal heads with the repo/number; a TODO opens no tab and heads with TODO. Either way the modal offers the same actions: done, snooze, remind me, priority, and close. Its priority dropdown is where I change an item's level, and on a done item it is also where I make the item active again. Close closes the modal and nothing else; it never closes the GitHub item. This way, when I come back from the tab, the action I want to take is already in front of me. Done and snooze also close the modal.
 
 ## Item History
 
-There should be a button on each item which brings up a modal. This shows the history of that item: when and what caused it to be brought to my attention, and when I marked it done.
+There should be a button on each item which brings up a modal. This shows the history of that item: every recorded event, oldest first, one line each, with my in-tool actions marked apart from what happened on GitHub.
 
 On the item itself it should show the time someone has been waiting on me, and every reason it is currently in the list. There's a lot of information on each item so use space wisely.
 
 ## Settings
 
-The settings page is a pragmatic screen with all the customization points. This is where theme selection goes: light, dark, or follow-system, using GitHub's palettes. There are no other theming options. The settings are backed by a TOML file, and everything on this screen is also editable there by hand. The file must be robust to human editing even when the UI changes: unknown keys and comments survive a round trip, missing keys fall back to defaults, and the file carries a schema version with migrations. Round-tripping comments rules out `tomllib`, which cannot write at all — use a format-preserving library.
+The settings page is a pragmatic screen with all the customization points. This is where theme selection goes: light, dark, or follow-system, using GitHub's palettes. There are no other theming options. It also holds the default wake time, which is the time a named-day preset uses in the snooze menu and in the remind menu alike, and the window the Log page collapses entries within. The settings are backed by a TOML file, and everything on this screen is also editable there by hand. The file must be robust to human editing even when the UI changes: unknown keys and comments survive a round trip, missing keys fall back to defaults, and the file carries a schema version with migrations. Round-tripping comments rules out `tomllib`, which cannot write at all — use a format-preserving library.
 
 Anything the UI writes goes through the same path as a hand edit, so a settings change never reformats the file or drops a comment I left.
 
 ### Repositories
 
-The configuration file and menus will store the list of repositories and what kind they are.
+The settings screen has a repository table: add by `owner/name`, remove, and set the kind. The kind control offers the configured kinds only. One configured repo is marked the default, which is the repo a bare `#2345` resolves against.
 
-The settings screen has a repository table: add by `owner/name`, remove, and set the kind. The kind control offers exclusive and shared only — external and TODO are derived and never chosen. One configured repo is marked the default, which is the repo a bare `#2345` resolves against.
+Adding a repository checks that it exists — a small targeted query, not a bulk fetch. Changing a repository's kind is recorded against every tracked item in it. Making a repo exclusive arms the sweep from that moment for open items already tracked, with the clock still running from each item's creation, or from its most recent reopen.
 
-Adding a repository checks that it exists — a small targeted query, not an import. The exclusive backfill happens on the next refresh, which already sweeps all issues and PRs on exclusive repos, so the import falls out of the normal path rather than being a second thing that contacts GitHub. Changing a repository's kind is recorded against every tracked item in it. Making a repo exclusive arms the sweep from that moment for open items already tracked, with the clock still running from each item's creation.
+Removing a repository removes a setting and nothing else: its tracked items and their events stay in the event log, and the repository reads as external from then on. Removing the default repository hands the default flag to the first repository left. Removing the last one leaves no default at all, and a bare `#2345` is then an error in the add field, as it is before any repository is configured. Removing the repository does not disarm the sweep: items it already covers keep that reason until each is marked done or closes or merges.
 
-I have two different kinds of repositories I need to follow. **Shared** repos are those which I share responsibility for. These I need to be aware of anything that I am explicitly mentioned on or asked to participate in. Someone needs to involve me.
+Someone has to involve me for an item in a **shared** repo to reach my list. In an **exclusive** repo everything open reaches it. Items I opened myself are tracked like any other but the exclusive sweep is not a reason for them, so they arrive done unless some other reason independently matched.
 
-**Exclusive** repos are ones where I'm the only maintainer. I need to be notified of everything that happens: all issues made, all PRs. Items I opened myself are tracked like any other but the exclusive sweep is not a reason for them, so they arrive done unless some other reason independently matched.
+The first refresh after adding an exclusive repo sweeps the repo's open issues and PRs, mine included, and tracks them all. Every refresh after that sees all updates in the repo, closed and merged items included, which is how an exclusive item's close is observed without a notification. Those that need attention are active; the rest are done with a synthetic watermark. This is intended: never add a date cutoff, because no refresh may skip an item for being old. The page budget in Data Flow is the only bound allowed.
 
-On first adding an exclusive repo, every currently open issue and PR is imported, mine included. Those that need attention are active at Triage; the rest are done with a synthetic watermark. This is intended; do not add a cutoff or a backfill limit.
+### Priority levels
 
-Of course anything explicitly added by me should stay on the list until I've marked it done.
+The priority levels are a configured, ordered list. Each level has a stable identifier, a display name, and a single color; the pill's dot, text, and background are derived from that color and follow the light and dark themes. The configured order is the sort order everywhere. The shipped default list is Triage, High, Medium, Low.
+
+Exactly one level is marked the default: new items enter at it unless the bot level applies, and every done-to-active reset lands on it. The shipped default is Triage.
+
+One level may optionally be marked the bot level. A pull request or issue authored by a bot lands at the bot level instead of the default when it is first tracked with no priority history. This holds wherever items enter, the first sweep of a newly added exclusive repo included. A bot is an author GitHub marks as an app account, or one whose login is in a configured list for bots that are plain user accounts.
+
+Events reference levels by identifier, so renaming a level renames it everywhere, past items included. Removing a level asks for confirmation; items pointing at a removed level display, sort, and filter as the default until I change them — nothing in the event log is rewritten. The settings screen edits all of this: reorder, rename, recolor, add, remove, and choose the default and bot levels.
 
 ### Time presets
 
-The snooze menu on each row is a configured, ordered list of presets. Editing that list — reorder, rename, add, remove — is a settings screen. Two kinds:
+The snooze and remind menus on each row draw on a configured, ordered list of presets. The settings screen edits that list: reorder, rename, add, remove. Two kinds:
 
 - **Offset** — a duration from now. `3 days from now`, `4 hours from now`, `1 week from now`.
 - **Named day** — the next occurrence of a weekday, with an optional time. `next Wednesday at 11am`, `next Friday`.
 
 A named-day preset with no time uses the configured default wake time. "Next Friday" means the coming Friday, and if today is Friday it means the one seven days out, never today. Offsets in units of a day or longer preserve wall-clock time across a DST boundary rather than adding a fixed number of hours.
 
-A preset resolves to an absolute instant at the moment I snooze, and that instant is what gets stored. Presets are never re-resolved later, so editing or deleting a preset does not move anything already asleep.
+A preset resolves to an absolute instant at the moment I pick it, in either menu, and that instant is what gets stored. Presets are never re-resolved later, so editing or removing a preset does not move anything already asleep.
 
-The menu also always offers picking an explicit date and time, which is not a preset and is not configurable away.
+Both menus also always offer picking an explicit date and time, which is not a preset and is not configurable away. Both refuse a time that is not in the future, a preset and an explicit date-time alike.
 
 ## Implementation
 
 Use Python and uv for package management. Don't roll stuff yourself, use packages for GitHub and other things you need.
 
-Storage is SQLite, event sourced: an append-only event log is the source of truth, and item state is derived from it. Item history is a projection of the same log. Observed GitHub activity lands in that same log alongside my in-tool actions.
+Storage is SQLite, event sourced: an append-only event log is the source of truth, and item state is derived from it. Item history is a projection of the same event log. Observed GitHub activity lands in that same event log alongside my in-tool actions.
 
-Items and events both need stable identities, by whatever scheme you like. Refetching the same comment, review, or notification must be recognised as the event already recorded rather than appended again; refresh is repeatable and overlapping sources see the same activity twice.
+Items and events both need stable identities, by whatever scheme you like. Refetching the same comment, review, or notification must be recognised as the event already recorded rather than appended again; a refresh is repeatable and overlapping sources see the same activity twice.
 
-Fetching from GitHub is manual only. Nothing contacts the GitHub API on a timer, on startup, or in the background; the refresh button owns all bulk fetching; individual actions make only the small targeted queries they need. This is a constraint on outbound API traffic, not on the app's internals — local background work (snooze timers, SSE pushes to the frontend) is fine and expected. Issue conditional requests (`If-Modified-Since` / `ETag`) so unchanged fetches don't consume rate limit. Use notification `since` watermarks and per-repo `updated_at` watermarks; fetch bulk state over GraphQL rather than per-item REST, since exclusive repos would otherwise exhaust the hourly budget.
+Issue conditional requests (`If-Modified-Since` / `ETag`) so unchanged fetches don't consume rate limit. Keep a fetch cursor per notification stream and per repo (`since` and `updated_at`), and fetch bulk state over GraphQL rather than per-item REST, since exclusive repos would otherwise exhaust the hourly budget.
 
-Snooze expiry needs no API call: a snooze wake is evaluated locally against the clock, so a snoozed item returns to active on its own the moment its timer passes.
+A snooze wake needs no API call: the app re-evaluates the item locally the moment its timer passes. Whether the item returns to the list is that re-evaluation's answer, not the timer's.
 
-There should be a doctor flag. There should not be subcommands yet. Doctor checks:
-
-- `gh` token present, and its scopes include `notifications` (the default `gh` token does not)
-- config file parses, and its schema version is understood
-- SQLite database present, readable, migrations applied
-- GitHub API reachable, and current rate-limit headroom
+There should be a doctor flag. There should not be subcommands yet. Doctor checks every precondition the app needs before it can work: a token from `GH_TOKEN`, `GITHUB_TOKEN`, or `gh`, that it is not fine-grained, and that its scopes include `notifications` (the default `gh` token does not have that scope); the config file's parse and its schema version; the SQLite database's presence, readability, and applied migrations; and GitHub reachability with current rate-limit headroom.
 
 ## Definitions
 
 - **item** = PR/issue/TODO
-- **tracked** = present in the database, in either state; everything triggered once is tracked forever
+- **tracked** = present in the database, in either state; everything a source names once is tracked forever
 - **active** = on the todo list
-- **done** = off the todo list, possibly with a scheduled re-trigger from a snooze
-- **trigger** = a source naming an item, which tracks it and starts evaluation but does not by itself make it active
+- **done** = off the todo list, possibly with a scheduled return from a snooze or a reminder
+- **source** = something that names items for evaluation. Naming an item tracks it, but does not by itself make it active
+- **triggering event** = one recorded event that can raise an attention reason
+- **observed activity** = what people did, as read from GitHub: comments, reviews, pushes, assignments, review requests, mentions. The item's own transitions — closed, merged, reopened — are recorded events but are not observed activity
+- **in-tool action** = any action I take in this app on an item: mark done, snooze, remind, make active again, change priority. Never a write to GitHub
 - **refresh** = the manual, user-initiated fan-out across all sources
-- **attention reason** = one of the closed set of reasons an item is active: review requested / assigned / mentioned / thread reply / manually added / reminder / exclusive sweep. An item may hold several
-- **dismissal watermark** = the timestamp at which an item last became done, marked by me or written synthetically. Evaluation only considers events strictly after it. Governs membership of the list, never the waiting clock
-- **waiting clock** = how long someone has been waiting on me, measured from the oldest unanswered triggering event. Untouched by anything I do in this tool
+- **run** = the durable record of one refresh, or of one single-item fetch
+- **attention reason** = one of the closed set of reasons defined in Evaluation. An item may hold several, or none while it is active
+- **dismissal watermark** = the timestamp written by the most recent of three acts: I marked the item done, the item closed or merged, or the app wrote a synthetic watermark. A snooze writes none. Its rules are in States
+- **synthetic watermark** = a dismissal watermark the app wrote itself, because the item evaluated to need no attention. A close or a merge writes its own watermark, which is not this. Only a synthetic watermark carries the exception to "strictly after"
+- **waiting clock** = how long someone has been waiting on me. Its rules are in Evaluation
+- **event log** = the append-only log of every event, and the source of truth. The **Log page** shows it; the **refresh panel** is the transient in-page stream during a refresh
 - **repo kind** = **exclusive** / **shared** / **external** / **TODO**. The first two are configured; external is any repo reached by exact `owner/name` without configuration; TODO is a plain TODO with no repo
 - **exclusive repo** = a repository that I am the only one responsible for moving anything in, so I need to be aware of *everything* happening
 - **shared repo** = a repository I co-maintain, where I only need to be aware of things I am explicitly involved in
@@ -194,8 +214,8 @@ There should be a doctor flag. There should not be subcommands yet. Doctor check
 
 These hold everywhere and outrank any section above that appears to say otherwise.
 
-- Nothing is ever deleted. Items move between states; the event log is append-only.
+- Nothing is ever deleted. Items move between states; the event log is append-only. Settings can remove a repository, a priority level, or a preset; that removes a setting, never an item and never an event.
 - This tool never writes to GitHub. No closing, merging, commenting, or marking notifications read.
-- GitHub is contacted only in direct response to an action I just took, never on a timer, on startup, or in the background. Bulk fetching — sweeping repos, notifications, batches of timelines — happens only in a refresh I pressed; single deliberate actions (adding an item, adding a repository, the doctor check) make only the small targeted queries they need. Local background work — snooze wakes, SSE pushes — is unrestricted.
-- The event log is the only source of truth. Every state, history entry, clock, and reason is derived from it.
+- GitHub is contacted only in direct response to an action I just took, never on a timer, on startup, or in the background. Bulk fetching — sweeping repos, notifications, batches of timelines — happens only in a refresh I pressed; single deliberate actions (adding an item, adding a repository, the doctor check) make only the small targeted queries they need. Local background work — snooze wakes, reminder fires, SSE pushes — is unrestricted.
+- The event log is the only source of truth. Every state, history entry, clock, and reason is derived from it. Run records are the one exception: they are observations of fetch mechanics, recorded beside the event log. They derive no item state, they are append-only, and they reconstruct nothing from before the feature existed.
 - Repeating a refresh changes nothing beyond what actually changed on GitHub.

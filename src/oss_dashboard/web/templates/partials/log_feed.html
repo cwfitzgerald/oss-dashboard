@@ -1,0 +1,119 @@
+{# One page of the merged feed, newest first.
+
+   Rendered both inside the page and on its own, so a run that has just landed
+   can replace this without a reload and read exactly as it will after one. #}
+
+{# The reference goes to the item's row in the list; the mark beside it is the
+   only way out to github.com. #}
+{% macro item_ident(target, label) %}
+<span class="ident"><a class="ref" href="{{ item_list_href(target) }}">{{ label }}</a>
+{% set gh = item_href(target) %}
+{% if gh %}<a class="gh" href="{{ gh }}" target="_blank" rel="noopener" title="Open on GitHub" aria-label="Open on GitHub">{{ icon("mark-github", "sm") }}</a>{% endif %}
+</span>
+{% endmacro %}
+{% set ns = namespace(day=None) %}
+{% for entry in page.entries %}
+{% set day = day_label(entry.at) %}
+{% if day != ns.day %}
+<div class="daysep">{{ day }}</div>
+{% set ns.day = day %}
+{% endif %}
+
+{% if entry.is_run %}
+{% set run = entry.run %}
+{% set failed = not run.run.ok %}
+{# A run that failed before writing anything has nothing to expand. One that
+   wrote events before it died has a real diff, and shows it beside the error. #}
+{% if failed and not run.run.wrote_events %}
+<div class="entry run failed">
+  <div class="head">
+    {{ icon("alert", "sm") }}
+    <span class="what">{{ run_label(run.run.kind) }}</span>
+    <span class="rest">{{ run_headline(run) }}</span>
+  </div>
+  <div class="note-line">Nothing was read and nothing changed.</div>
+</div>
+{% else %}
+<details class="entry run{% if failed %} failed{% endif %}">
+  <summary class="head">
+    {{ icon("alert" if failed else "refresh", "sm") }}
+    <span class="what">{{ run_label(run.run.kind) }}</span>
+    <span class="rest">{{ run_headline(run) }}</span>
+    <span class="spacer"></span>
+    {{ icon("chevron-down", "sm disc") }}
+  </summary>
+  <div class="body">
+    {% if failed %}
+    <div class="note-line">{{ run.run.outcome.error }}</div>
+    {% endif %}
+    {% for group in run.groups %}
+    <div class="chgroup">
+      <h3>{{ change_group_title(group.outcome) }} <span class="count">({{ group.count }})</span></h3>
+      {% for change in group.changes %}
+      {% set glyph = icon_for(change.item) %}
+      {# The line reads as the run left it, but its links go where the item is
+         now: the state it shows here may be several runs old. #}
+      {% set target = current.get(change.item.item_id) or change.item %}
+      <div class="item">
+        <span class="type">{{ icon(glyph.name, "sm " ~ glyph.css) }}</span>
+        {{ item_ident(target, item_reference(change.item)) }}
+        <span class="name">{{ item_title(change.item) }}</span>
+        <span class="did {{ change_detail_class(change) }}">— {{ change_detail(change) }}</span>
+      </div>
+      {% endfor %}
+    </div>
+    {% endfor %}
+    {# What each source did. A source that failed or gave up part way is marked,
+       because a run whose notifications never landed is not a quiet run. #}
+    {% if run.run.outcome.sources %}
+    <div class="srcs">
+      {% for source in run.run.outcome.sources %}
+      <div class="src{{ ' ' ~ source_class(source) if source_class(source) }}">{{ source_line(source) }}</div>
+      {% endfor %}
+    </div>
+    {% endif %}
+    {% for warning in run.run.outcome.warnings %}
+    <div class="note-line">{{ warning }}</div>
+    {% endfor %}
+    {% for problem in run.run.outcome.item_errors %}
+    <div class="note-line">{{ problem }}</div>
+    {% endfor %}
+    {% set foot = run_foot(run) %}
+    {% if foot %}<div class="foot">{{ foot }}</div>{% endif %}
+  </div>
+</details>
+{% endif %}
+
+{% else %}
+{% set cluster = entry.cluster %}
+<details class="entry cluster">
+  <summary class="head">
+    {{ icon("person" if cluster.cluster == ClusterClass.ACTIONS else "snooze", "sm") }}
+    <span class="who{% if cluster.cluster == ClusterClass.ACTIONS %} you{% endif %}">{{ cluster_title(cluster) }}</span>
+    <span class="rest">· {{ cluster_when(cluster) }} · {{ cluster_summary(cluster) }}</span>
+    <span class="spacer"></span>
+    {{ icon("chevron-down", "sm disc") }}
+  </summary>
+  <div class="body">
+    {% for line in cluster.lines %}
+    <div class="act">
+      <span class="verb">{{ cluster_verb(line.event, priorities) }}</span><span class="dash">—</span>
+      {% if line.item %}
+      {{ item_ident(line.item, item_reference(line.item)) }}
+      <span class="name">{{ item_title(line.item) }}</span>
+      {% else %}
+      <span class="ref">{{ line.item_id }}</span>
+      {% endif %}
+    </div>
+    {% endfor %}
+  </div>
+</details>
+{% endif %}
+
+{% else %}
+<div class="empty">Nothing here yet. Refreshes you press and things you do land here.</div>
+{% endfor %}
+
+{% if page.older_offset is not none %}
+<div class="older"><a class="btn" href="/log?offset={{ page.older_offset }}">Older</a></div>
+{% endif %}

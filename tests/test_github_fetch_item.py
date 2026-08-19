@@ -24,13 +24,17 @@ from oss_dashboard.events import (
 from oss_dashboard.github.client import GitHubClient
 from oss_dashboard.github.fetch_item import fetch_item
 from oss_dashboard.github.fetch_state import (
+    WATERMARK_MARGIN,
     FetchState,
     item_node_id_key,
     item_timeline_since_key,
+    notifications_since_key,
+    repo_watermark_key,
 )
 from oss_dashboard.github.refresh import run_refresh
 from oss_dashboard.github.sources import SEARCH_REVIEW_REQUESTED
 from oss_dashboard.routing import GitHubRef
+from oss_dashboard.runs import RunCollector
 from oss_dashboard.service import Filters, Service
 from oss_dashboard.store import Store
 from oss_dashboard.web.display import icon_for
@@ -97,6 +101,26 @@ def with_the_item(harness: Harness, **kwargs) -> None:
 # --- the happy path ----------------------------------------------------------
 
 
+def test_the_fetch_claims_its_own_events_and_not_the_add(harness: Harness) -> None:
+    """`tool.item_added` is my action and happened before the run opened; the
+    fetch's collector holds what the fetch itself wrote and nothing else."""
+    with_the_item(harness)
+    harness.add()
+    added = {event.seq for event in harness.store.events_for(ITEM_ID)}
+    collector = RunCollector()
+
+    result = asyncio.run(
+        fetch_item(harness.service, REF, harness.client, collector=collector)
+    )
+
+    assert result.ok, result.error
+    assert collector.seqs
+    assert not set(collector.seqs) & added
+    assert set(collector.seqs) | added == {
+        event.seq for event in harness.store.events_for(ITEM_ID)
+    }
+
+
 def test_the_item_arrives_with_its_state_and_timeline(harness: Harness) -> None:
     with_the_item(harness)
     harness.add()
@@ -117,14 +141,17 @@ def test_the_item_arrives_with_its_state_and_timeline(harness: Harness) -> None:
 
 
 def test_the_node_id_and_the_timeline_watermark_are_stored(harness: Harness) -> None:
+    """The watermark stops one margin short of what was read, so a second thing
+    sharing that whole second is not filtered out of the next window."""
     with_the_item(harness)
     harness.add()
     harness.fetch()
 
     assert harness.fetch_state.get(item_node_id_key(ITEM_ID)) == NODE_ID
-    assert harness.fetch_state.get_time(
-        item_timeline_since_key(ITEM_ID)
-    ) == datetime(2026, 3, 1, 12, 0, tzinfo=timezone.utc)
+    assert (
+        harness.fetch_state.get_time(item_timeline_since_key(ITEM_ID))
+        == datetime(2026, 3, 1, 12, 0, tzinfo=timezone.utc) - WATERMARK_MARGIN
+    )
 
 
 def test_first_contact_asks_for_the_whole_history(harness: Harness) -> None:
@@ -146,7 +173,9 @@ def test_only_the_item_is_fetched(harness: Harness) -> None:
     harness.add()
     harness.fetch()
 
-    assert all(key.startswith("item:") for key in harness.fetch_state.all())
+    assert harness.fetch_state.get(notifications_since_key()) is None
+    assert harness.fetch_state.get(repo_watermark_key(*WGPU, "pulls")) is None
+    assert harness.fetch_state.get(repo_watermark_key(*WGPU, "issues")) is None
     assert [url for url, _ in harness.transport.rest_calls] == ["/user"]
 
 
@@ -226,15 +255,17 @@ def test_a_client_this_call_built_is_closed_on_the_way_out(
     assert harness.transport.closed
 
 
-def test_an_abandoned_timeline_withholds_the_watermark(harness: Harness) -> None:
-    """What was read is recorded; the watermark is what does not move."""
+def test_an_abandoned_timeline_resumes_where_it_stopped(harness: Harness) -> None:
+    """What was read is recorded, and the watermark moves to the end of it, so
+    the next read asks for the tail rather than these pages over again. It never
+    reaches the item's own `updatedAt`, which is what says there is more."""
     with_the_item(harness)
     harness.transport.nodes[NODE_ID] = fake.pull_request(
         7412,
         node_id=NODE_ID,
         owner=WGPU[0],
         name=WGPU[1],
-        timeline=(fake.comment("IC_1", author="someone"),),
+        timeline=(fake.comment("IC_1", author="someone", at="2026-03-01T10:00:00Z"),),
         has_next_page=True,
         end_cursor=None,
     )
@@ -246,7 +277,10 @@ def test_an_abandoned_timeline_withholds_the_watermark(harness: Harness) -> None
     assert "cursor" in (result.error or "")
     assert EventKind.COMMENT in harness.kinds()
     assert harness.fetch_state.get(item_node_id_key(ITEM_ID)) == NODE_ID
-    assert harness.fetch_state.get(item_timeline_since_key(ITEM_ID)) is None
+    assert (
+        harness.fetch_state.get_time(item_timeline_since_key(ITEM_ID))
+        == datetime(2026, 3, 1, 10, 0, tzinfo=timezone.utc) - WATERMARK_MARGIN
+    )
 
 
 def test_a_failed_timeline_page_keeps_what_the_first_one_said(
@@ -259,7 +293,7 @@ def test_a_failed_timeline_page_keeps_what_the_first_one_said(
         node_id=NODE_ID,
         owner=WGPU[0],
         name=WGPU[1],
-        timeline=(fake.comment("IC_1", author="someone"),),
+        timeline=(fake.comment("IC_1", author="someone", at="2026-03-01T10:00:00Z"),),
         has_next_page=True,
         end_cursor="c1",
     )
@@ -271,7 +305,10 @@ def test_a_failed_timeline_page_keeps_what_the_first_one_said(
     assert not result.ok
     assert "timeline_page is set to fail" in (result.error or "")
     assert EventKind.COMMENT in harness.kinds()
-    assert harness.fetch_state.get(item_timeline_since_key(ITEM_ID)) is None
+    assert (
+        harness.fetch_state.get_time(item_timeline_since_key(ITEM_ID))
+        == datetime(2026, 3, 1, 10, 0, tzinfo=timezone.utc) - WATERMARK_MARGIN
+    )
 
 
 # --- what the reference claims, and what GitHub says --------------------------
@@ -398,7 +435,7 @@ def test_a_team_request_nobody_could_attribute_waits_for_the_next_refresh(
         harness.service.projection(ITEM_ID).reasons
     )
     held = harness.fetch_state.get_time(item_timeline_since_key(ITEM_ID))
-    assert held == REQUESTED_AT
+    assert held == REQUESTED_AT - WATERMARK_MARGIN
 
     # A refresh has what the add did not: the review-requested search names the
     # item, and the window it asks for still reaches back to the request.

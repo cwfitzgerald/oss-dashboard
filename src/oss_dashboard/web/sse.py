@@ -21,14 +21,14 @@ from sse_starlette.sse import EventSourceResponse
 from starlette.requests import Request
 from starlette.responses import PlainTextResponse, Response
 
-from ..bus import Subscription
+from ..bus import Bus, Subscription
 from ..evaluate import Projection
 from ..service import TOPIC_ITEM, TOPIC_REFRESH, Service
 from . import display
 from .templating import render_row
 from .urlstate import View, parse_view
 
-__all__ = ["event_stream", "events_endpoint", "item_message"]
+__all__ = ["event_stream", "events_endpoint", "item_message", "open_stream"]
 
 logger = logging.getLogger(__name__)
 
@@ -51,30 +51,23 @@ def item_message(
         "match": matched,
     }
     if matched:
-        group = display.group_descriptor(projection, view.group)
+        priorities = service.priorities
+        group = display.group_descriptor(projection, view.group, priorities)
         payload["html"] = render_row(
             templates,
             projection,
             view,
             now,
-            presets=_presets(service),
+            presets=service.snooze_presets,
+            priorities=priorities,
         )
         payload["group"] = {
             "key": group.key,
             "label": group.label,
             "sort": group.sort,
         }
-        payload["sort"] = display.sort_key_string(projection, view.sort)
+        payload["sort"] = display.sort_key_string(projection, view.sort, priorities)
     return payload
-
-
-def _presets(service: Service):
-    try:
-        return service.config.snooze_presets
-    except Exception:  # pragma: no cover - a broken config must not kill the stream
-        from ..snooze import DEFAULT_SNOOZE_PRESETS
-
-        return DEFAULT_SNOOZE_PRESETS
 
 
 async def event_stream(
@@ -103,6 +96,23 @@ async def event_stream(
         subscription.close()
 
 
+async def open_stream(
+    templates, service: Service, bus: Bus, view: View
+) -> AsyncIterator[dict[str, str]]:
+    """Subscribe when the response starts reading, not when the route returns.
+
+    A response nobody ever iterates — a client that aborts during the handshake —
+    would otherwise leave a subscription attached to the bus for good.
+    """
+    subscription = bus.subscribe([TOPIC_ITEM, TOPIC_REFRESH])
+    stream = event_stream(templates, service, subscription, view)
+    try:
+        async for frame in stream:
+            yield frame
+    finally:
+        await stream.aclose()
+
+
 async def events_endpoint(request: Request) -> Response:
     service: Service = request.app.state.service
     templates = request.app.state.templates
@@ -110,11 +120,8 @@ async def events_endpoint(request: Request) -> Response:
     if bus is None:
         return PlainTextResponse("no event bus is attached", status_code=503)
 
-    view = parse_view(request.query_params)
-    subscription = bus.subscribe([TOPIC_ITEM, TOPIC_REFRESH])
-
     return EventSourceResponse(
-        event_stream(templates, service, subscription, view),
+        open_stream(templates, service, bus, parse_view(request.query_params)),
         ping=PING_SECONDS,
         shutdown_event=getattr(request.app.state, "shutdown_event", None),
     )

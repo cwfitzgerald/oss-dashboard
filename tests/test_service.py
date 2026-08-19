@@ -1,19 +1,20 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 from datetime import timedelta
 
 import pytest
 from conftest import at, ev, issue, pr
 
 from oss_dashboard.bus import Bus
-from oss_dashboard.config import Config
+from oss_dashboard.config import Config, PriorityLevel
 from oss_dashboard.events import (
     AttentionReason,
+    Event,
     EventKind,
     ItemState,
     ItemType,
-    Priority,
     RepoKind,
 )
 from oss_dashboard.routing import GitHubRef
@@ -55,13 +56,13 @@ def test_add_a_github_item_by_reference(service: Service) -> None:
 def test_priority_change_and_reactivation(service: Service) -> None:
     """Reactivating takes the done back, so the priority it was filed at stands."""
     item = service.add_manual_item("do the thing", now=at(hours=1))
-    service.set_priority(item.item_id, Priority.HIGH, now=at(hours=2))
-    assert service.projection(item.item_id).priority is Priority.HIGH
+    service.set_priority(item.item_id, "high", now=at(hours=2))
+    assert service.projection(item.item_id).priority == "high"
 
     service.mark_done(item.item_id, now=at(hours=3))
     revived = service.make_active(item.item_id, now=at(hours=4))
     assert revived.state is ItemState.ACTIVE
-    assert revived.priority is Priority.HIGH
+    assert revived.priority == "high"
     # The manual add was never answered, so it is what the item comes back on.
     assert revived.reasons == (AttentionReason.MANUALLY_ADDED,)
     assert revived.waiting_since == at(hours=1)
@@ -78,7 +79,7 @@ def test_priority_change_and_reactivation(service: Service) -> None:
 
 def test_history_is_the_event_log(service: Service) -> None:
     item = service.add_manual_item("x", now=at(hours=1))
-    service.set_priority(item.item_id, Priority.LOW, now=at(hours=2))
+    service.set_priority(item.item_id, "low", now=at(hours=2))
     service.mark_done(item.item_id, now=at(hours=3))
     kinds = [event.kind for event in service.history(item.item_id)]
     assert kinds == [
@@ -196,6 +197,47 @@ def test_a_done_item_returns_only_for_an_unanswered_trigger(service: Service) ->
     assert returned.reasons == (AttentionReason.MENTIONED,)
 
 
+def test_a_batch_and_its_watermark_land_together(
+    service: Service, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Half of this write is worse than none: the events alone leave the item on
+    the list with nothing outstanding, and the next refresh reads it as one that
+    was already active and never files it."""
+    item = pr(105)
+    service.record_observed(
+        item,
+        [ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice", key="t1")],
+        now=at(hours=1),
+    )
+    assert service.projection(item.item_id, at(hours=1)).state is ItemState.DONE
+
+    real_append = Store.append
+
+    def fail_on_watermark(self: Store, event: Event) -> Event | None:
+        if event.kind is EventKind.SYNTHETIC_DONE:
+            raise sqlite3.OperationalError("disk full")
+        return real_append(self, event)
+
+    monkeypatch.setattr(Store, "append", fail_on_watermark)
+    batch = [
+        ev(item, EventKind.MENTIONED, at(hours=2), actor="bob", key="t2"),
+        ev(item, EventKind.COMMENT, at(hours=3), by_me=True, actor="me", key="t3"),
+    ]
+    with pytest.raises(sqlite3.OperationalError):
+        service.record_observed(item, batch, now=at(hours=4))
+
+    monkeypatch.setattr(Store, "append", real_append)
+    # Nothing of the batch survived, so the item is still what the first refresh
+    # left it, and the refresh that replays the batch can still file it.
+    assert [e.kind for e in service.history(item.item_id)] == [
+        EventKind.ITEM_CREATED,
+        EventKind.SYNTHETIC_DONE,
+    ]
+    replayed = service.record_observed(item, batch, now=at(hours=5))
+    assert replayed.state is ItemState.DONE
+    assert replayed.dismissal_watermark == at(hours=5)
+
+
 def test_exclusive_backfill_splits_active_from_done(service: Service) -> None:
     theirs = issue(200)
     mine = issue(201)
@@ -219,7 +261,7 @@ def test_exclusive_backfill_splits_active_from_done(service: Service) -> None:
         now=at(hours=1),
     )
     assert active.state is ItemState.ACTIVE
-    assert active.priority is Priority.TRIAGE
+    assert active.priority == "triage"
     assert active.reasons == (AttentionReason.EXCLUSIVE_SWEEP,)
     assert quiet.state is ItemState.DONE
 
@@ -229,7 +271,7 @@ def test_exclusive_backfill_splits_active_from_done(service: Service) -> None:
 
 def test_snooze_then_wake(service: Service) -> None:
     item = service.add_manual_item("later", now=at(hours=1))
-    service.set_priority(item.item_id, Priority.MEDIUM, now=at(hours=2))
+    service.set_priority(item.item_id, "medium", now=at(hours=2))
     asleep = service.snooze(item.item_id, at(hours=10), now=at(hours=3))
     assert asleep.state is ItemState.DONE
     assert asleep.snooze is not None
@@ -238,14 +280,14 @@ def test_snooze_then_wake(service: Service) -> None:
     assert service.due_snoozes(now=at(hours=9)) == []
     assert service.next_wake_at(now=at(hours=9)) == at(hours=10)
 
-    woken = service.process_due_snoozes(now=at(hours=11))
+    woken = service.process_due_wakes(now=at(hours=11))
     assert [w.item_id for w in woken] == [item.item_id]
     assert woken[0].projection.state is ItemState.ACTIVE
-    assert woken[0].projection.priority is Priority.MEDIUM
+    assert woken[0].projection.priority == "medium"
     assert woken[0].projection.reasons == (AttentionReason.MANUALLY_ADDED,)
 
     # Repeating it is a no-op.
-    assert service.process_due_snoozes(now=at(hours=12)) == []
+    assert service.process_due_wakes(now=at(hours=12)) == []
 
 
 def test_a_snooze_wakes_quietly_when_i_acted_while_it_slept(service: Service) -> None:
@@ -267,7 +309,7 @@ def test_a_snooze_wakes_quietly_when_i_acted_while_it_slept(service: Service) ->
     assert asleep.state is ItemState.DONE
     assert asleep.snooze is not None
 
-    woken = service.process_due_snoozes(now=at(hours=11))
+    woken = service.process_due_wakes(now=at(hours=11))
     assert [w.item_id for w in woken] == [item.item_id]
     assert woken[0].projection.state is ItemState.DONE
     assert woken[0].projection.reasons == ()
@@ -284,7 +326,7 @@ def test_reactivating_a_snoozed_item_cancels_its_wake(service: Service) -> None:
     # Nothing is pending, so the timer has nothing left to fire.
     assert service.next_wake_at(now=at(hours=4)) is None
     assert service.due_snoozes(now=at(days=8)) == []
-    assert service.process_due_snoozes(now=at(days=8)) == []
+    assert service.process_due_wakes(now=at(days=8)) == []
     assert service.projection(item.item_id, at(days=8)).state is ItemState.ACTIVE
 
 
@@ -315,9 +357,54 @@ def test_a_wake_time_that_has_already_passed_is_refused(service: Service) -> Non
     # Another item's snooze runs the timer repeatedly; nothing accumulates here.
     other = service.add_manual_item("much later", now=at(hours=3))
     service.snooze(other.item_id, at(days=5), now=at(hours=4))
-    service.process_due_snoozes(now=at(days=6))
-    service.process_due_snoozes(now=at(days=7))
+    service.process_due_wakes(now=at(days=6))
+    service.process_due_wakes(now=at(days=7))
     assert [e.kind for e in service.history(item.item_id)] == [EventKind.ITEM_ADDED]
+
+
+def test_a_wake_time_with_no_offset_is_refused(service: Service) -> None:
+    """Nothing knows what it means, so it cannot even be compared."""
+    item = service.add_manual_item("later", now=at(hours=1))
+    naive = at(days=5).replace(tzinfo=None)
+    with pytest.raises(ValueError, match="timezone-aware"):
+        service.snooze(item.item_id, naive, now=at(hours=2))
+    with pytest.raises(ValueError, match="timezone-aware"):
+        service.set_reminder(item.item_id, naive, now=at(hours=2))
+    assert [e.kind for e in service.history(item.item_id)] == [EventKind.ITEM_ADDED]
+
+
+def test_run_timers_fires_what_is_due_and_says_when_to_return(
+    service: Service,
+) -> None:
+    soon = service.add_manual_item("soon", now=at(hours=1))
+    later = service.add_manual_item("later", now=at(hours=1))
+    service.snooze(soon.item_id, at(days=2), now=at(hours=2))
+    service.snooze(later.item_id, at(days=9), now=at(hours=2))
+
+    woken, next_at = service.run_timers(now=at(days=3))
+    assert [wake.item_id for wake in woken] == [soon.item_id]
+    assert next_at == at(days=9)
+
+    # Nothing left due, and the one still asleep is still what is next.
+    woken, next_at = service.run_timers(now=at(days=4))
+    assert woken == []
+    assert next_at == at(days=9)
+
+
+def test_run_timers_reports_the_next_wake_after_a_reminder_ended_a_snooze(
+    service: Service,
+) -> None:
+    """The fire ends the suppression the snooze had left, so the snooze's own
+    wake is no longer what to come back for."""
+    item = service.add_manual_item("both", now=at(hours=1))
+    other = service.add_manual_item("later", now=at(hours=1))
+    service.snooze(item.item_id, at(days=8), now=at(hours=2))
+    service.set_reminder(item.item_id, at(days=2), now=at(hours=2))
+    service.snooze(other.item_id, at(days=20), now=at(hours=2))
+
+    woken, next_at = service.run_timers(now=at(days=3))
+    assert [wake.kind for wake in woken] == [WakeKind.REMINDER]
+    assert next_at == at(days=20)
 
 
 def test_snooze_with_a_preset(service: Service) -> None:
@@ -536,18 +623,99 @@ def test_waiting_longer_than(service: Service) -> None:
     assert [p.item_id for p in long_waiters] == [ids["sweep"]]
 
 
+def test_a_bot_pull_request_reaches_the_bot_level_through_the_github_layer(
+    service: Service,
+) -> None:
+    """The seam: what `translate` writes on the creation event is what the fold
+    reads. Tested end to end because the two halves are in different modules and
+    a renamed payload key would break silently."""
+    import fake_github as fake
+    from oss_dashboard.github.translate import events_from_snapshot, parse_item_node
+
+    service.config.set_bot_priority("low")
+
+    bot = parse_item_node(
+        fake.pull_request(number=7, author="dependabot", author_type="Bot")
+    )
+    human = parse_item_node(fake.pull_request(number=8, author="alice"))
+    assert bot is not None and human is not None
+
+    from_bot = service.record_observed(
+        bot.identity, events_from_snapshot(bot, "me"), now=at(days=3)
+    )
+    from_human = service.record_observed(
+        human.identity, events_from_snapshot(human, "me"), now=at(days=3)
+    )
+
+    assert from_bot.priority == "low"
+    assert from_human.priority == "triage"
+
+
+def test_the_configured_order_is_the_sort_and_group_order(service: Service) -> None:
+    """Not alphabetical and not the order the levels were added: the list in the
+    file is the order, so moving a level in settings moves the whole list."""
+    service.config.set_priority_levels(
+        [
+            PriorityLevel("zulu", "Zulu", "#0969da"),
+            PriorityLevel("alpha", "Alpha", "#cf222e"),
+            PriorityLevel("mike", "Mike", "#6e7781"),
+        ]
+    )
+    service.config.set_default_priority("zulu")
+    now = at(days=3)
+    for text, level in (("a", "mike"), ("b", "zulu"), ("c", "alpha")):
+        item = service.add_manual_item(text, now=now)
+        service.set_priority(item.item_id, level, now=now)
+
+    active = service.filter_items(service.projections(now), Filters(), now)
+    ordered = service.sort_items(active, SortKey.PRIORITY)
+    assert [p.priority for p in ordered] == ["zulu", "alpha", "mike"]
+    assert [g.key for g in service.group_items(ordered, GroupKey.PRIORITY)] == [
+        "zulu",
+        "alpha",
+        "mike",
+    ]
+
+    # Reordering the configuration reorders the list, with nothing rewritten.
+    service.config.move_priority_level("mike", -2)
+    ordered = service.sort_items(active, SortKey.PRIORITY)
+    assert [p.priority for p in ordered] == ["mike", "zulu", "alpha"]
+
+
+def test_an_item_on_a_removed_level_groups_sorts_and_filters_as_the_default(
+    service: Service,
+) -> None:
+    now = at(days=3)
+    item = service.add_manual_item("orphan", now=now)
+    service.set_priority(item.item_id, "low", now=now)
+    service.config.remove_priority_level("low")
+
+    projection = service.projection(item.item_id, now)
+    # The log is untouched; only the reading of it moves.
+    assert projection.priority == "low"
+
+    groups = service.group_items([projection], GroupKey.PRIORITY)
+    assert [(g.key, g.label) for g in groups] == [("triage", "Triage")]
+    assert service.matches(projection, Filters(priorities=frozenset({"triage"})), now)
+    assert not service.matches(projection, Filters(priorities=frozenset({"low"})), now)
+
+    # Adding the level back returns the item to it: nothing was ever rewritten.
+    service.config.add_priority_level("Low", "#6e7781", level_id="low")
+    assert service.group_items([projection], GroupKey.PRIORITY)[0].key == "low"
+
+
 def test_sorting_and_grouping(service: Service) -> None:
     ids = _populate(service)
     now = at(days=3)
     active = service.filter_items(service.projections(now), Filters(), now)
 
-    by_waiting = service.sort_items(active, SortKey.WAITING, now=now)
+    by_waiting = service.sort_items(active, SortKey.WAITING)
     assert by_waiting[0].item_id == ids["sweep"]  # waiting since five days before T0
 
-    service.set_priority(ids["todo"], Priority.LOW, now=now)
+    service.set_priority(ids["todo"], "low", now=now)
     active = service.filter_items(service.projections(now), Filters(), now)
-    by_priority = service.sort_items(active, SortKey.PRIORITY, now=now)
-    assert by_priority[0].priority is Priority.TRIAGE
+    by_priority = service.sort_items(active, SortKey.PRIORITY)
+    assert by_priority[0].priority == "triage"
     assert by_priority[-1].item_id == ids["todo"]
 
     groups = service.group_items(active, GroupKey.PRIORITY)
@@ -592,7 +760,7 @@ def test_an_item_with_no_clock_sorts_as_the_least_waiting(service: Service) -> N
 
     now = at(days=1)
     active = service.filter_items(service.projections(now), Filters(), now)
-    ordered = service.sort_items(active, SortKey.WAITING, now=now)
+    ordered = service.sort_items(active, SortKey.WAITING)
     assert [p.item_id for p in ordered] == [waiting.item_id, answered.item_id]
     assert ordered[-1].waiting_since is None
 
@@ -607,7 +775,7 @@ def test_archive_sorts_most_recently_acted_on_first(service: Service) -> None:
     done = service.filter_items(
         service.projections(now), Filters(states=frozenset({ItemState.DONE})), now
     )
-    ordered = service.sort_items(done, SortKey.ARCHIVED, now=now)
+    ordered = service.sort_items(done, SortKey.ARCHIVED)
     assert [p.item_id for p in ordered] == [first.item_id, second.item_id]
 
 
@@ -616,7 +784,7 @@ def test_archive_sorts_most_recently_acted_on_first(service: Service) -> None:
 
 def test_a_reminder_brings_a_done_item_back_at_triage(service: Service) -> None:
     item = service.add_manual_item("later", now=at(hours=1))
-    service.set_priority(item.item_id, Priority.HIGH, now=at(hours=2))
+    service.set_priority(item.item_id, "high", now=at(hours=2))
     service.mark_done(item.item_id, now=at(hours=3))
     scheduled = service.set_reminder(item.item_id, at(days=2), now=at(hours=4))
     assert scheduled.state is ItemState.DONE
@@ -630,7 +798,7 @@ def test_a_reminder_brings_a_done_item_back_at_triage(service: Service) -> None:
     assert [(w.item_id, w.kind) for w in woken] == [(item.item_id, WakeKind.REMINDER)]
     assert woken[0].projection.state is ItemState.ACTIVE
     assert woken[0].projection.reasons == (AttentionReason.REMINDER,)
-    assert woken[0].projection.priority is Priority.TRIAGE
+    assert woken[0].projection.priority == "triage"
     assert woken[0].projection.waiting_since == at(days=2)
 
     # Repeating it is a no-op.
@@ -641,7 +809,7 @@ def test_a_reminder_on_an_active_item_keeps_its_priority(service: Service) -> No
     """Remind me is available on any item. Firing on one I can already see adds
     the reason without touching the priority."""
     item = service.add_manual_item("keep", now=at(hours=1))
-    service.set_priority(item.item_id, Priority.HIGH, now=at(hours=2))
+    service.set_priority(item.item_id, "high", now=at(hours=2))
     service.set_reminder(item.item_id, at(days=2), now=at(hours=3))
 
     wakes = service.process_due_wakes(now=at(days=3))
@@ -649,7 +817,7 @@ def test_a_reminder_on_an_active_item_keeps_its_priority(service: Service) -> No
     after = service.projection(item.item_id, at(days=3))
     assert after.state is ItemState.ACTIVE
     assert after.reasons == (AttentionReason.MANUALLY_ADDED, AttentionReason.REMINDER)
-    assert after.priority is Priority.HIGH
+    assert after.priority == "high"
     assert after.waiting_since == at(hours=1)
 
 
@@ -723,7 +891,7 @@ def test_a_reminder_fires_through_a_standing_snooze(service: Service) -> None:
     """An unrelated snooze does not swallow a reminder set for earlier. The item
     resurfaces with its reasons at the reminder, and the snooze is over."""
     item = service.add_manual_item("later", now=at(hours=1))
-    service.set_priority(item.item_id, Priority.HIGH, now=at(hours=2))
+    service.set_priority(item.item_id, "high", now=at(hours=2))
     service.snooze(item.item_id, at(days=8), now=at(hours=3))
     service.set_reminder(item.item_id, at(days=2), now=at(hours=4))
     assert service.projection(item.item_id, at(days=1)).state is ItemState.DONE
@@ -733,7 +901,7 @@ def test_a_reminder_fires_through_a_standing_snooze(service: Service) -> None:
     back = wakes[0].projection
     assert back.state is ItemState.ACTIVE
     assert back.reasons == (AttentionReason.MANUALLY_ADDED, AttentionReason.REMINDER)
-    assert back.priority is Priority.HIGH
+    assert back.priority == "high"
     assert back.snooze is None
 
     # The snooze's remaining suppression ended with the fire, so its own wake is
@@ -747,7 +915,7 @@ def test_a_reminder_through_a_snooze_returns_a_done_item_at_triage(
     service: Service,
 ) -> None:
     item = service.add_manual_item("later", now=at(hours=1))
-    service.set_priority(item.item_id, Priority.HIGH, now=at(hours=2))
+    service.set_priority(item.item_id, "high", now=at(hours=2))
     service.mark_done(item.item_id, now=at(hours=3))
     service.snooze(item.item_id, at(days=8), now=at(hours=4))
     service.set_reminder(item.item_id, at(days=2), now=at(hours=5))
@@ -757,7 +925,7 @@ def test_a_reminder_through_a_snooze_returns_a_done_item_at_triage(
     back = wakes[0].projection
     assert back.state is ItemState.ACTIVE
     assert back.reasons == (AttentionReason.REMINDER,)
-    assert back.priority is Priority.TRIAGE
+    assert back.priority == "triage"
     assert back.snooze is None
 
 
@@ -874,7 +1042,7 @@ def test_a_repo_becoming_exclusive_recovers_the_items_it_settled(
     swept = service.projection(item.item_id, at(days=30))
     assert swept.state is ItemState.ACTIVE
     assert swept.reasons == (AttentionReason.EXCLUSIVE_SWEEP,)
-    assert swept.priority is Priority.TRIAGE
+    assert swept.priority == "triage"
     # The clock runs from the item's creation, not from the kind change.
     assert swept.waiting_since == at(hours=0)
 
@@ -923,24 +1091,106 @@ def test_the_first_reconciliation_repairs_an_already_exclusive_repo(
     assert _kinds_recorded(second_boot, item.item_id) == ["exclusive"]
 
 
-def test_dropping_an_exclusive_repo_from_the_configuration_retires_its_sweep(
+def test_dropping_an_exclusive_repo_keeps_the_sweeps_it_already_covers(
     store: Store,
 ) -> None:
+    """Removing a repository removes a setting and nothing else. The sweep is a
+    standing reason, so it holds until a new dismissal watermark is written."""
     service = Service(store, _solo(RepoKind.EXCLUSIVE), clock=lambda: at(days=30))
     item = issue(158)
-    service.record_observed(
+    swept = service.record_observed(
         item,
         [ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice", key="rk4")],
         now=at(hours=1),
     )
+    assert swept.reasons == (AttentionReason.EXCLUSIVE_SWEEP,)
     service.reconcile_repo_kinds(now=at(hours=2))
 
     service.reload_config(Config.defaults())
     after = service.projection(item.item_id, at(days=30))
-    assert after.repo_kind is RepoKind.EXTERNAL
     assert after.state is ItemState.ACTIVE
-    assert after.reasons == ()
-    assert _kinds_recorded(service, item.item_id) == ["exclusive", "external"]
+    assert after.reasons == (AttentionReason.EXCLUSIVE_SWEEP,)
+    assert after.waiting_since == at(hours=0)
+    # The repository reads external from here on, and the removal wrote nothing.
+    assert after.repo_kind is RepoKind.EXTERNAL
+    assert _kinds_recorded(service, item.item_id) == ["exclusive"]
+
+
+def test_marking_done_sticks_after_the_repo_was_removed(store: Store) -> None:
+    """The watermark is what ends a standing reason, and nothing re-arms the
+    sweep in a repository that is no longer exclusive."""
+    service = Service(store, _solo(RepoKind.EXCLUSIVE), clock=lambda: at(days=30))
+    item = issue(159)
+    service.record_observed(
+        item,
+        [ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice", key="rk5")],
+        now=at(hours=1),
+    )
+    service.reload_config(Config.defaults())
+
+    done = service.mark_done(item.item_id, now=at(hours=3))
+    assert done.state is ItemState.DONE
+    assert done.reasons == ()
+
+    # Later activity brings the item back on its own reason, never on the sweep.
+    back = service.record_observed(
+        item,
+        [ev(item, EventKind.COMMENT, at(hours=5), actor="bob", key="rk6")],
+        now=at(hours=6),
+    )
+    assert back.state is ItemState.ACTIVE
+    assert back.reasons == (AttentionReason.WATCHED_ACTIVITY,)
+    assert back.waiting_since == at(hours=5)
+
+
+def test_a_reopen_after_the_repo_was_removed_arms_no_sweep(store: Store) -> None:
+    """A reopen arms the sweep afresh, and arming reads the configuration as it
+    stands: the repository is external now, so the reopen raises nothing."""
+    service = Service(store, _solo(RepoKind.EXCLUSIVE), clock=lambda: at(days=30))
+    item = issue(160)
+    service.record_observed(
+        item,
+        [
+            ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice", key="rk7"),
+            ev(item, EventKind.CLOSED, at(hours=2), actor="alice", key="rk8"),
+        ],
+        now=at(hours=3),
+    )
+    assert service.projection(item.item_id, at(hours=3)).state is ItemState.DONE
+    service.reload_config(Config.defaults())
+
+    reopened = service.record_observed(
+        item,
+        [ev(item, EventKind.REOPENED, at(days=1), actor="alice", key="rk9")],
+        now=at(days=1, hours=1),
+    )
+    assert reopened.is_open is True
+    assert reopened.reasons == ()
+    assert reopened.state is ItemState.DONE
+
+
+def test_a_reopen_while_the_repo_is_still_exclusive_re_arms_the_sweep(
+    store: Store,
+) -> None:
+    """The converse of the test above, so the two cannot drift."""
+    service = Service(store, _solo(RepoKind.EXCLUSIVE), clock=lambda: at(days=30))
+    item = issue(161)
+    service.record_observed(
+        item,
+        [
+            ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice", key="rl1"),
+            ev(item, EventKind.CLOSED, at(hours=2), actor="alice", key="rl2"),
+        ],
+        now=at(hours=3),
+    )
+    reopened = service.record_observed(
+        item,
+        [ev(item, EventKind.REOPENED, at(days=1), actor="alice", key="rl3")],
+        now=at(days=1, hours=1),
+    )
+    assert reopened.state is ItemState.ACTIVE
+    assert reopened.reasons == (AttentionReason.EXCLUSIVE_SWEEP,)
+    assert reopened.waiting_since == at(days=1)
 
 
 # --- late-discovered activity ------------------------------------------------

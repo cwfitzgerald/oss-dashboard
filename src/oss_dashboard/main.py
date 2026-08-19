@@ -30,9 +30,10 @@ from .config import (
 )
 from .github.doctor import format_report, run_doctor
 from .github.fetch_item import ItemFetchResult, fetch_item
-from .github.refresh import run_refresh
+from .github.refresh import RefreshResult, run_refresh
 from .github.repo_check import RepoCheckResult, check_repository
 from .routing import GitHubRef
+from .runs import RunCollector
 from .service import Service
 from .store import Store, StoreError
 from .web import create_app
@@ -97,13 +98,20 @@ def _serve() -> int:
     service = Service(store, config, Bus())
     _reconcile(service)
 
-    async def refresh_fn() -> None:
-        """The one caller of `run_refresh`, reached only by the refresh button."""
-        await run_refresh(service)
+    async def refresh_fn(collector: RunCollector | None = None) -> RefreshResult:
+        """The one caller of `run_refresh`, reached only by the refresh button.
 
-    async def fetch_item_fn(ref: GitHubRef) -> ItemFetchResult:
+        The result is handed straight back, because the web layer records the
+        run from it. The collector comes the other way: the web layer opened the
+        run, so it owns the list of events this refresh writes.
+        """
+        return await run_refresh(service, collector=collector)
+
+    async def fetch_item_fn(
+        ref: GitHubRef, collector: RunCollector | None = None
+    ) -> ItemFetchResult:
         """The one caller of `fetch_item`, reached only by adding an item."""
-        return await fetch_item(service, ref)
+        return await fetch_item(service, ref, collector=collector)
 
     async def check_repo_fn(owner: str, name: str) -> RepoCheckResult:
         """The one caller of `check_repository`, reached only by adding a repo."""
@@ -141,10 +149,28 @@ def _load_config(path: Path) -> Config:
     config = Config.load(path)
     migrated = config.migrate()
     promoted = _promote_default_repository(config)
-    config.validate(raise_on_error=True)
+    _check(config)
     if first_run or migrated or promoted:
         config.save(path)
     return config
+
+
+def _check(config: Config) -> None:
+    """Refuse to boot over a broken file, but warn over a merely stale pointer.
+
+    `priorities.default` and `priorities.bot` naming a level that is not there
+    is the stale case: both accessors already stand in gracefully, so the tool
+    works, and refusing would put the settings screen that fixes it behind the
+    thing that is broken — the same reasoning as `_promote_default_repository`.
+    The warning is printed here and stands on the settings screen, which lists
+    every problem the file has. Everything else still refuses.
+    """
+    warnings = config.priority_pointer_problems()
+    problems = [problem for problem in config.validate() if problem not in warnings]
+    if problems:
+        raise ConfigError("; ".join(problems))
+    for warning in warnings:
+        print(f"oss-dashboard: {warning}")
 
 
 def _promote_default_repository(config: Config) -> bool:

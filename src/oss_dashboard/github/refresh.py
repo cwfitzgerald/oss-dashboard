@@ -30,16 +30,19 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 
 from ..bus import Message
 from ..events import Event, EventKind, ItemType, utcnow
+from ..runs import RunCollector, RunOutcome, RunReport, SourceReport
 from ..service import TOPIC_REFRESH, Service
 from .auth import TokenError, fetch_token_scopes, resolve_token, scope_failure_message
 from .client import MAX_CONCURRENCY, GitHubClient, describe_error, open_client
 from .fetch_state import (
+    WATERMARK_MARGIN,
     FetchState,
+    confirmed_item_type,
     item_node_id_key,
     item_timeline_since_key,
     item_type_key,
@@ -73,6 +76,7 @@ from .translate import (
     dedupe,
     events_from_snapshot,
     events_from_timeline,
+    newest_timeline_moment,
     parse_item_node,
     team_mention_event,
     team_reviewer_slug,
@@ -82,6 +86,7 @@ from .translate import (
 __all__ = [
     "NODES_BATCH_SIZE",
     "TIMELINE_BATCH_BUDGET",
+    "FetchedBatch",
     "FetchedItem",
     "RefreshResult",
     "SourceOutcome",
@@ -111,10 +116,12 @@ TIMELINE_BATCH_BUDGET = 1000
 #: the items in it turn out to hold.
 NODES_BATCH_SIZE = TIMELINE_BATCH_BUDGET // TIMELINE_PAGE_SIZE
 
-#: How far one item's timeline is followed past its batched first page. An item
-#: with more than 5000 timeline entries in one window is not a shape this tool
-#: expects; reaching this is reported, never passed over.
-_TIMELINE_MAX_PAGES = 50
+#: How far one item's timeline is followed past its batched first page, in one
+#: refresh. A budget per run, not a limit on the item: the timeline pages
+#: forwards in time, so a walk that spends this has read a contiguous stretch
+#: from its window's start, and the watermark moves to the end of what it read.
+#: The next refresh carries on from there. Reaching this is reported either way.
+_TIMELINE_MAX_PAGES = 500
 
 
 @dataclass(frozen=True, slots=True)
@@ -155,18 +162,55 @@ class RefreshResult:
     def duration(self) -> float:
         return (self.finished_at - self.started_at).total_seconds()
 
+    def run_report(self) -> RunReport:
+        """This refresh, in the shape the durable run record stores.
+
+        Only what the refresh itself did. Which items moved and how is not in
+        here and never will be: the Log page derives that from the event log.
+        """
+        return RunReport(
+            outcome=RunOutcome(
+                sources=tuple(
+                    SourceReport(
+                        name=source.name,
+                        ok=source.ok,
+                        count=source.count,
+                        detail=source.detail,
+                        error=source.error,
+                        incomplete=source.incomplete,
+                    )
+                    for source in self.sources
+                ),
+                items_seen=self.items_seen,
+                items_recorded=self.items_recorded,
+                events_recorded=self.events_recorded,
+                warnings=self.warnings,
+                item_errors=self.item_errors,
+                rate_limit=dict(self.rate_limit) if self.rate_limit else None,
+                error=self.error,
+            ),
+            viewer=self.viewer,
+            started_at=self.started_at,
+            finished_at=self.finished_at,
+        )
+
 
 async def run_refresh(
     service: Service,
     github: GitHubClient | None = None,
     *,
     concurrency: int = MAX_CONCURRENCY,
+    collector: RunCollector | None = None,
 ) -> RefreshResult:
     """Fetch everything the six sources name and record what changed.
 
     Pass `github` to reuse a client (and to test without a network); leave it
     out and one is built from a freshly resolved token and closed on the way
     out. The token is never cached between refreshes.
+
+    `collector` belongs to the run record this refresh is being written under.
+    It is handed down to every recording call, so what this refresh wrote is
+    known exactly rather than guessed from a span another run may share.
     """
     started_at = utcnow()
     reporter = _Reporter(service)
@@ -192,6 +236,7 @@ async def run_refresh(
     warnings: list[str] = []
     item_errors: list[str] = []
     pending_watermarks: dict[str, str] = {}
+    items_seen = 0
     items_recorded = 0
     incomplete = False
     fatal: str | None = None
@@ -247,6 +292,9 @@ async def run_refresh(
                 pending_watermarks.update(result.watermarks)
 
         triggers = merge_triggers(results)
+        # The distinct items, not the sum of what each source named: overlapping
+        # sources is the normal case, and one item can be in four of them.
+        items_seen = len(triggers)
         reporter.publish(
             "source_started",
             source=SOURCE_ITEMS,
@@ -263,6 +311,7 @@ async def run_refresh(
             triggers=list(triggers.values()),
             reporter=reporter,
             errors=item_errors,
+            collector=collector,
         )
         items_recorded = phase.recorded
         incomplete = phase.incomplete
@@ -308,7 +357,7 @@ async def run_refresh(
         finished_at=finished_at,
         viewer=viewer,
         sources=tuple(outcomes),
-        items_seen=sum(outcome.count for outcome in outcomes),
+        items_seen=items_seen,
         items_recorded=items_recorded,
         events_recorded=events_recorded,
         warnings=tuple(warnings),
@@ -433,8 +482,23 @@ class FetchedItem:
     snapshot: ItemSnapshot
     timeline: list[Mapping[str, object]] = field(default_factory=list)
     #: Why the timeline walk gave up, or None when it read to the end. What was
-    #: read is still recorded; the item's watermark is what does not move.
+    #: read is still recorded, and the watermark moves to the end of it.
     abandoned: str | None = None
+    #: True when the timeline came back filtered by a `since`, which is what
+    #: decides how a commit's date is read. See `translate._pushed_at`.
+    windowed: bool = False
+
+
+@dataclass(slots=True)
+class FetchedBatch:
+    """What one `nodes(ids:)` query answered for, and what it left out."""
+
+    items: list[FetchedItem] = field(default_factory=list)
+    #: Items whose node id GitHub did not answer for. A transfer changes an
+    #: item's node id and a deletion retires it, so the id this tool holds can
+    #: stop resolving; going quiet about it leaves the item stuck being asked for
+    #: and never read.
+    missing: list[str] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -455,6 +519,7 @@ async def _process_triggers(
     triggers: Sequence[Trigger],
     reporter: _Reporter,
     errors: list[str],
+    collector: RunCollector | None = None,
 ) -> _ItemPhase:
     """Resolve, fetch and record every triggered item."""
     phase = _ItemPhase()
@@ -482,26 +547,34 @@ async def _process_triggers(
             phase.incomplete = True
             reporter.publish("source_error", source=SOURCE_ITEMS, detail=message)
             continue
-        for entry in fetched:
+        for item_id in fetched.missing:
+            # Like a number that does not exist: a node id GitHub has retired
+            # will not start resolving on the next refresh, so this holds no
+            # watermark back. It is still said out loud.
+            message = f"{item_id}: GitHub did not return the item"
+            errors.append(message)
+            reporter.publish("source_error", source=SOURCE_ITEMS, detail=message)
+        for entry in fetched.items:
             if entry.abandoned is not None:
-                # The item keeps its old watermark, so the next refresh asks for
-                # the same window again — as long as something names the item
-                # again. An open one always is: the tracked source sweeps every
-                # open item. A closed one is named by nothing once the sources
-                # have stepped over it, so its unread tail holds their
-                # watermarks back rather than being lost with them.
+                # The watermark moves to the end of what this walk did read, so
+                # the next refresh asks for the tail rather than these pages
+                # again — as long as something names the item again. An open one
+                # always is: the tracked source sweeps every open item. A closed
+                # one is named by nothing once the sources have stepped over it,
+                # so its unread tail holds their watermarks back rather than
+                # being lost with them.
                 message = f"{entry.snapshot.identity.item_id}: {entry.abandoned}"
                 errors.append(message)
                 if not entry.snapshot.is_open:
                     phase.incomplete = True
                 reporter.publish("source_error", source=SOURCE_ITEMS, detail=message)
-            record_item(service, fetch_state, entry, viewer)
+            record_item(service, fetch_state, entry, viewer, collector=collector)
             phase.recorded += 1
         reporter.publish(
             "source_done",
             source=SOURCE_ITEMS,
-            detail=f"{len(fetched)} items updated",
-            count=len(fetched),
+            detail=f"{len(fetched.items)} items updated",
+            count=len(fetched.items),
             rate_limit=client.rate_limit_payload(),
         )
     return phase
@@ -520,6 +593,11 @@ async def _resolve_node_ids(
 
     An item added by hand as `#123` has no node id until something looks it up.
     A number that does not exist is that item's problem, not the refresh's.
+
+    A cached node id is only used alongside a type GitHub confirmed, which is the
+    same gate the single-item fetch applies: an `/issues/12` URL is what GitHub
+    redirects a pull request from, so a stored type that came from a reference is
+    a claim, and batching on it asks for the wrong shape entirely.
     """
     ready: list[Trigger] = []
     unknown: list[Trigger] = []
@@ -528,14 +606,12 @@ async def _resolve_node_ids(
             ready.append(trigger)
             continue
         cached = fetch_state.get(item_node_id_key(trigger.item_id))
-        if cached:
+        confirmed = confirmed_item_type(fetch_state, trigger.item_id)
+        if cached and confirmed is not None:
             trigger.node_id = cached
-            if trigger.item_type is None:
-                trigger.item_type = trigger.identity.item_type
-            if trigger.item_type is None:
-                unknown.append(trigger)
-            else:
-                ready.append(trigger)
+            trigger.item_type = confirmed
+            trigger.identity = replace(trigger.identity, item_type=confirmed)
+            ready.append(trigger)
             continue
         unknown.append(trigger)
 
@@ -548,7 +624,10 @@ async def _resolve_node_ids(
     )
     for trigger, outcome in zip(unknown, resolved, strict=True):
         if isinstance(outcome, BaseException):
-            message = f"{trigger.item_id}: {type(outcome).__name__}: {outcome}"
+            message = (
+                f"{trigger.item_id}: {type(outcome).__name__}: "
+                f"{describe_error(outcome)}"
+            )
             errors.append(message)
             phase.incomplete = True
             reporter.publish("source_error", source=SOURCE_ITEMS, detail=message)
@@ -624,7 +703,7 @@ async def fetch_batch(
     batch: Sequence[Trigger],
     item_type: ItemType,
     fetch_state: FetchState,
-) -> list[FetchedItem]:
+) -> FetchedBatch:
     query = TIMELINE_PULL_REQUESTS if item_type is ItemType.PR else TIMELINE_ISSUES
     by_node_id = {trigger.node_id: trigger for trigger in batch if trigger.node_id}
     since = _batch_since(batch, fetch_state)
@@ -633,7 +712,8 @@ async def fetch_batch(
         query,
         {"ids": list(by_node_id), "since": since.isoformat() if since else None},
     )
-    out: list[FetchedItem] = []
+    fetched = FetchedBatch()
+    answered: set[str] = set()
     for node in data.get("nodes") or []:
         if not isinstance(node, Mapping):
             continue
@@ -643,11 +723,22 @@ async def fetch_batch(
         trigger = by_node_id.get(snapshot.node_id)
         if trigger is None:
             continue
+        answered.add(snapshot.node_id)
         timeline, page_info = _timeline_page(node)
-        entry = FetchedItem(trigger=trigger, snapshot=snapshot, timeline=list(timeline))
+        entry = FetchedItem(
+            trigger=trigger,
+            snapshot=snapshot,
+            timeline=list(timeline),
+            windowed=since is not None,
+        )
         await _follow_timeline(client, query, snapshot, since, page_info, entry)
-        out.append(entry)
-    return out
+        fetched.items.append(entry)
+    fetched.missing = [
+        trigger.item_id
+        for node_id, trigger in by_node_id.items()
+        if node_id not in answered
+    ]
+    return fetched
 
 
 def _batch_since(
@@ -734,7 +825,11 @@ async def _follow_timeline(
 
 
 def record_item(
-    service: Service, fetch_state: FetchState, entry: FetchedItem, viewer: str
+    service: Service,
+    fetch_state: FetchState,
+    entry: FetchedItem,
+    viewer: str,
+    collector: RunCollector | None = None,
 ) -> None:
     """Hand one item's observations to the service and note how far we read.
 
@@ -747,6 +842,13 @@ def record_item(
     request with nothing to attribute it is exactly that: stepping over it would
     hide it from the refresh that *could* attribute it, and the request would
     never be seen at all.
+
+    A walk that gave up part way still moves the watermark, to the end of the
+    stretch it did read. The timeline pages forwards in time, so that stretch is
+    contiguous from the window's start and resuming at its end is what makes the
+    next refresh read the tail rather than these pages over again. It never moves
+    backwards: a batch shares one `since`, which can be older than this item's
+    own watermark.
     """
     snapshot = entry.snapshot
     identity = snapshot.identity
@@ -757,6 +859,7 @@ def record_item(
             viewer,
             review_request_attributed=entry.trigger.review_requested_to_me,
             team_requests_seen=_team_requests_seen(service, identity.item_id),
+            windowed=entry.windowed,
         )
     )
     events.extend(events_from_snapshot(snapshot, viewer))
@@ -765,19 +868,31 @@ def record_item(
         for mention in entry.trigger.team_mentions
     )
 
-    service.record_observed(identity, dedupe(events), service.now())
+    service.record_observed(
+        identity, dedupe(events), service.now(), collector=collector
+    )
 
+    since_key = item_timeline_since_key(identity.item_id)
     fetch_state.set(item_node_id_key(identity.item_id), snapshot.node_id)
     fetch_state.set(item_type_key(identity.item_id), snapshot.item_type.value)
-    if snapshot.updated_at is None or entry.abandoned is not None:
-        return
-    undecided = unattributed_team_request(entry.timeline, events)
+
     read_to = (
         snapshot.updated_at
-        if undecided is None
-        else min(snapshot.updated_at, undecided)
+        if entry.abandoned is None
+        else newest_timeline_moment(entry.timeline)
     )
-    fetch_state.set_time(item_timeline_since_key(identity.item_id), read_to)
+    if read_to is None:
+        return
+    undecided = unattributed_team_request(
+        entry.timeline, events, has_team_request=bool(snapshot.requested_teams)
+    )
+    if undecided is not None:
+        read_to = min(read_to, undecided)
+    read_to -= WATERMARK_MARGIN
+    previous = fetch_state.get_time(since_key)
+    if previous is not None and read_to <= previous:
+        return
+    fetch_state.set_time(since_key, read_to)
 
 
 def _team_requests_seen(service: Service, item_id: str) -> set[str]:

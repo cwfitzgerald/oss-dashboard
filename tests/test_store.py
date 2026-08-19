@@ -13,6 +13,7 @@ from oss_dashboard.events import (
     ItemType,
     github_natural_key,
 )
+from oss_dashboard.runs import RunKind, RunRecord
 from oss_dashboard.store import MIGRATIONS, Store
 
 
@@ -129,3 +130,31 @@ def test_events_require_an_existing_item(store: Store) -> None:
     orphan = pr(404)
     with pytest.raises(sqlite3.IntegrityError):
         store.append(ev(orphan, EventKind.COMMENT, at(hours=1)))
+
+
+def test_a_run_row_this_build_cannot_read_is_skipped(store: Store) -> None:
+    """A row a newer version wrote must not fail the whole Log page. Nothing is
+    rewritten; the row stays where it is."""
+    good = RunRecord(
+        run_id="good",
+        kind=RunKind.REFRESH,
+        started_at=at(hours=1),
+        finished_at=at(hours=1, minutes=1),
+        seq_from=0,
+        seq_to=0,
+        event_seqs=(),
+    )
+    store.record_run(good)
+    store.connection.execute(
+        """
+        INSERT INTO refresh_runs
+            (run_id, kind, started_at, finished_at, viewer,
+             seq_from, seq_to, outcome, event_seqs)
+        VALUES ('future', 'something_new', ?, ?, NULL, 0, 0, '{}', '[]')
+        """,
+        (at(hours=2).isoformat(), at(hours=2).isoformat()),
+    )
+
+    assert [record.run_id for record in store.runs()] == ["good"]
+    assert store.get_run("future") is None
+    assert store.run_count() == 2  # the row is still there

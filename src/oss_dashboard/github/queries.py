@@ -31,9 +31,15 @@ __all__ = [
 #: GitHub to return, and that product is what has to stay inside a budget.
 TIMELINE_PAGE_SIZE = 100
 
-_RATE_LIMIT = "rateLimit { remaining limit resetAt cost }"
+_RATE_LIMIT = "rateLimit { remaining limit }"
 
 _REPOSITORY = "repository { name owner { login } }"
+
+_REVIEWER = """
+          __typename
+          ... on User { login }
+          ... on Team { combinedSlug }
+"""
 
 _PULL_REQUEST_FIELDS = f"""
     __typename
@@ -42,22 +48,15 @@ _PULL_REQUEST_FIELDS = f"""
     title
     url
     state
-    isDraft
     createdAt
     updatedAt
     closedAt
     mergedAt
-    author {{ login }}
+    author {{ __typename login }}
     {_REPOSITORY}
     assignees(first: 10) {{ nodes {{ login }} }}
     reviewRequests(first: 10) {{
-      nodes {{
-        requestedReviewer {{
-          __typename
-          ... on User {{ login }}
-          ... on Team {{ combinedSlug }}
-        }}
-      }}
+      nodes {{ requestedReviewer {{ {_REVIEWER} }} }}
     }}
 """
 
@@ -71,7 +70,7 @@ _ISSUE_FIELDS = f"""
     createdAt
     updatedAt
     closedAt
-    author {{ login }}
+    author {{ __typename login }}
     {_REPOSITORY}
     assignees(first: 10) {{ nodes {{ login }} }}
 """
@@ -101,12 +100,6 @@ ISSUE_TIMELINE_ITEM_TYPES = (
     "CLOSED_EVENT",
     "REOPENED_EVENT",
 )
-
-_REVIEWER = """
-          __typename
-          ... on User { login }
-          ... on Team { combinedSlug }
-"""
 
 _PULL_REQUEST_TIMELINE_NODE = f"""
         __typename
@@ -226,15 +219,15 @@ query($q: String!, $cursor: String) {{
 #: waiting on a review from me? `review-requested:@me` resolves team membership
 #: on GitHub's side, which is the only way to tell whether a request naming a
 #: team is one aimed at me. Small on purpose — it is asked while somebody waits
-#: for an item they just added to appear.
+#: for an item they just added to appear. The caller matches on node id, so the
+#: node id is all it asks for.
 SEARCH_REVIEW_REQUESTED_IN_REPO = f"""
 query($q: String!) {{
   {_RATE_LIMIT}
   search(query: $q, type: ISSUE, first: 25) {{
-    issueCount
     nodes {{
       __typename
-      ... on PullRequest {{ id number }}
+      ... on PullRequest {{ id }}
     }}
   }}
 }}
@@ -248,7 +241,7 @@ query($q: String!) {{
 REPOSITORY_EXISTS = f"""
 query($owner: String!, $name: String!) {{
   {_RATE_LIMIT}
-  repository(owner: $owner, name: $name) {{ id nameWithOwner isArchived }}
+  repository(owner: $owner, name: $name) {{ id nameWithOwner }}
 }}
 """
 

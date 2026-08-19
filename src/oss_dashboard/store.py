@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -21,6 +21,7 @@ from typing import Any, NamedTuple, Self
 
 from .config import database_path
 from .events import Event, EventKind, ItemIdentity, ItemType, utcnow
+from .runs import RunKind, RunOutcome, RunRecord
 
 __all__ = ["MIGRATIONS", "SCHEMA", "Migration", "Store", "StoreError"]
 
@@ -91,9 +92,42 @@ _0002 = (
     """,
 )
 
+# Fetch runs: one row per refresh and per single-item fetch, written when the
+# fetch ends. Append-only like the log beside it — this module holds no `UPDATE`
+# and no `DELETE` against this table, and must never grow one. The row records
+# what the run did and which events of the log it wrote; what those events did
+# to any item is derived from the log, never stored here.
+_0003 = (
+    """
+    CREATE TABLE refresh_runs (
+        run_id      TEXT PRIMARY KEY,
+        kind        TEXT NOT NULL,
+        started_at  TEXT NOT NULL,
+        finished_at TEXT NOT NULL,
+        viewer      TEXT,
+        seq_from    INTEGER NOT NULL,
+        seq_to      INTEGER NOT NULL,
+        outcome     TEXT NOT NULL DEFAULT '{}'
+    )
+    """,
+    "CREATE INDEX refresh_runs_by_time ON refresh_runs (started_at, run_id)",
+)
+
+# The exact events a run wrote, as a JSON list of `seq`. A column rather than a
+# key in `outcome`, because `outcome` is the run's own report on itself — what
+# the fetch said it did — and this is the log's account of what was written,
+# which is what `seq_from` and `seq_to` beside it already are.
+#
+# NULL is not an empty list. A row written before this column existed cannot say
+# which events were its own, and the span is all it has; a run recorded since
+# always writes a list, empty when it wrote nothing.
+_0004 = ("ALTER TABLE refresh_runs ADD COLUMN event_seqs TEXT",)
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration("0001_initial", _0001),
     Migration("0002_fetch_state", _0002),
+    Migration("0003_refresh_runs", _0003),
+    Migration("0004_run_event_seqs", _0004),
 )
 
 #: Every DDL statement the current schema is made of, in order.
@@ -101,6 +135,11 @@ SCHEMA: tuple[str, ...] = (
     _MIGRATIONS_TABLE,
     *(statement for migration in MIGRATIONS for statement in migration.statements),
 )
+
+
+#: How many `seq` values one `IN (...)` may carry. SQLite's own limit is far
+#: higher; this stays well under it.
+_SEQ_CHUNK = 500
 
 
 def _dumps(payload: Any) -> str:
@@ -125,6 +164,7 @@ class Store:
 
     def __init__(self, db_path: Path | str | None = None) -> None:
         self._path = Path(db_path) if db_path is not None else database_path()
+        self._depth = 0
         if str(self._path) != ":memory:":
             self._path.parent.mkdir(parents=True, exist_ok=True)
         try:
@@ -162,14 +202,30 @@ class Store:
         self.close()
 
     @contextmanager
-    def _transaction(self) -> Iterator[sqlite3.Connection]:
+    def transaction(self) -> Iterator[sqlite3.Connection]:
+        """Group writes so they land together or not at all.
+
+        Re-entrant: an inner block joins the transaction already open rather
+        than starting a second one, so a caller can wrap several appends that
+        each know how to write on their own. Reads inside see the writes.
+        """
+        if self._depth:
+            self._depth += 1
+            try:
+                yield self._conn
+            finally:
+                self._depth -= 1
+            return
         self._conn.execute("BEGIN IMMEDIATE")
+        self._depth = 1
         try:
             yield self._conn
         except BaseException:
+            self._depth = 0
             self._conn.execute("ROLLBACK")
             raise
         else:
+            self._depth = 0
             self._conn.execute("COMMIT")
 
     # -- migrations -----------------------------------------------------------
@@ -180,7 +236,7 @@ class Store:
         for migration in MIGRATIONS:
             if migration.name in applied:
                 continue
-            with self._transaction() as conn:
+            with self.transaction() as conn:
                 for statement in migration.statements:
                     conn.execute(statement)
                 conn.execute(
@@ -251,13 +307,6 @@ class Store:
         ).fetchone()
         return _row_to_identity(row) if row is not None else None
 
-    def find_github_item(self, owner: str, repo: str, number: int) -> ItemIdentity | None:
-        row = self._conn.execute(
-            "SELECT * FROM items WHERE owner = ? AND repo = ? AND number = ?",
-            (owner.lower(), repo.lower(), number),
-        ).fetchone()
-        return _row_to_identity(row) if row is not None else None
-
     def list_items(self) -> list[ItemIdentity]:
         rows = self._conn.execute("SELECT * FROM items ORDER BY item_id").fetchall()
         return [_row_to_identity(row) for row in rows]
@@ -309,18 +358,12 @@ class Store:
         """Append a batch. Duplicates are skipped; the returned list holds only
         the events that were new."""
         stored: list[Event] = []
-        with self._transaction():
+        with self.transaction():
             for event in events:
                 result = self.append(event)
                 if result is not None:
                     stored.append(result)
         return stored
-
-    def has_event(self, natural_key: str) -> bool:
-        row = self._conn.execute(
-            "SELECT 1 FROM events WHERE natural_key = ?", (natural_key,)
-        ).fetchone()
-        return row is not None
 
     def events_for(self, item_id: str) -> list[Event]:
         rows = self._conn.execute(
@@ -336,16 +379,117 @@ class Store:
         return [_row_to_event(row) for row in rows]
 
     def events_by_item(self) -> dict[str, list[Event]]:
-        """Every event, grouped by item and ordered within each item."""
-        grouped: dict[str, list[Event]] = {
-            identity.item_id: [] for identity in self.list_items()
-        }
+        """Every event, grouped by item and ordered within each item.
+
+        An item with no events is absent; every caller supplies its own empty.
+        """
+        grouped: dict[str, list[Event]] = {}
         for event in self.all_events():
             grouped.setdefault(event.item_id, []).append(event)
         return grouped
 
     def event_count(self) -> int:
         return int(self._conn.execute("SELECT COUNT(*) AS n FROM events").fetchone()["n"])
+
+    def max_event_seq(self) -> int:
+        """The highest `seq` in the log, or 0 when it is empty.
+
+        What a run's span is measured with. A count would do the same job only
+        while `seq` has no gaps; this asks the column the span is expressed in.
+        """
+        row = self._conn.execute(
+            "SELECT COALESCE(MAX(seq), 0) AS seq FROM events"
+        ).fetchone()
+        return int(row["seq"])
+
+    def events_in_span(self, seq_from: int, seq_to: int) -> list[Event]:
+        """Every event in a range: `seq_from` exclusive, `seq_to` inclusive.
+
+        What a run wrote is named event by event; this is only for a run row
+        recorded before that was so, which has nothing better to offer.
+        """
+        rows = self._conn.execute(
+            "SELECT * FROM events WHERE seq > ? AND seq <= ? ORDER BY seq",
+            (int(seq_from), int(seq_to)),
+        ).fetchall()
+        return [_row_to_event(row) for row in rows]
+
+    def events_with_seqs(self, seqs: Sequence[int]) -> list[Event]:
+        """The named events, in log order. An empty list asks nothing."""
+        wanted = [int(seq) for seq in seqs]
+        if not wanted:
+            return []
+        out: list[Event] = []
+        # SQLite caps how many parameters one statement may carry, and a refresh
+        # can write more events than that.
+        for start in range(0, len(wanted), _SEQ_CHUNK):
+            chunk = wanted[start : start + _SEQ_CHUNK]
+            placeholders = ",".join("?" * len(chunk))
+            rows = self._conn.execute(
+                f"SELECT * FROM events WHERE seq IN ({placeholders})", chunk
+            ).fetchall()
+            out.extend(_row_to_event(row) for row in rows)
+        out.sort(key=lambda event: event.seq or 0)
+        return out
+
+    # -- fetch runs -----------------------------------------------------------
+    #
+    # Written once, at the end of the run they describe. There is no statement
+    # here that updates or removes one, and there must never be: a run record is
+    # the proof that a fetch happened, and a rewritten one proves nothing.
+
+    def record_run(self, record: RunRecord) -> RunRecord:
+        """Append one finished run."""
+        self._conn.execute(
+            """
+            INSERT INTO refresh_runs
+                (run_id, kind, started_at, finished_at, viewer,
+                 seq_from, seq_to, outcome, event_seqs)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                record.run_id,
+                RunKind(record.kind).value,
+                _format_ts(record.started_at),
+                _format_ts(record.finished_at),
+                record.viewer,
+                int(record.seq_from),
+                int(record.seq_to),
+                _dumps(record.outcome.to_payload()),
+                None
+                if record.event_seqs is None
+                else _dumps([int(seq) for seq in record.event_seqs]),
+            ),
+        )
+        return record
+
+    def runs(self, limit: int | None = None, offset: int = 0) -> list[RunRecord]:
+        """Recorded runs, newest first.
+
+        A row this build cannot read — one a newer version wrote, or one that
+        got corrupted — is skipped rather than allowed to fail the whole page.
+        Nothing is rewritten; the row stays where it is.
+        """
+        sql = "SELECT * FROM refresh_runs ORDER BY started_at DESC, run_id DESC"
+        params: tuple[int, ...] = ()
+        if limit is not None:
+            sql += " LIMIT ? OFFSET ?"
+            params = (int(limit), int(offset))
+        rows = self._conn.execute(sql, params).fetchall()
+        return [
+            record for row in rows if (record := _row_to_run(row)) is not None
+        ]
+
+    def get_run(self, run_id: str) -> RunRecord | None:
+        row = self._conn.execute(
+            "SELECT * FROM refresh_runs WHERE run_id = ?", (run_id,)
+        ).fetchone()
+        return _row_to_run(row) if row is not None else None
+
+    def run_count(self) -> int:
+        return int(
+            self._conn.execute("SELECT COUNT(*) AS n FROM refresh_runs").fetchone()["n"]
+        )
 
     # -- fetch state ----------------------------------------------------------
     #
@@ -379,6 +523,53 @@ def _row_to_identity(row: sqlite3.Row) -> ItemIdentity:
         repo=row["repo"],
         number=row["number"],
     )
+
+
+def _row_to_run(row: sqlite3.Row) -> RunRecord | None:
+    """One run row, or None when this build cannot read it."""
+    try:
+        payload = json.loads(row["outcome"])
+    except ValueError:
+        payload = {}
+    try:
+        return RunRecord(
+            run_id=row["run_id"],
+            kind=RunKind(row["kind"]),
+            started_at=_parse_ts(row["started_at"]),
+            finished_at=_parse_ts(row["finished_at"]),
+            seq_from=int(row["seq_from"]),
+            seq_to=int(row["seq_to"]),
+            viewer=row["viewer"],
+            outcome=RunOutcome.from_payload(
+                payload if isinstance(payload, dict) else {}
+            ),
+            event_seqs=_event_seqs(row["event_seqs"]),
+        )
+    except (TypeError, ValueError):
+        return None
+
+
+def _event_seqs(raw: object) -> tuple[int, ...] | None:
+    """The events a run named, or None for a row that named none.
+
+    None means "this row cannot say", not "this run wrote nothing"; the two read
+    very differently on the Log page.
+    """
+    if raw is None:
+        return None
+    try:
+        loaded = json.loads(str(raw))
+    except ValueError:
+        return None
+    if not isinstance(loaded, list):
+        return None
+    out: list[int] = []
+    for value in loaded:
+        try:
+            out.append(int(value))
+        except (TypeError, ValueError):
+            continue
+    return tuple(sorted(set(out)))
 
 
 def _row_to_event(row: sqlite3.Row) -> Event:

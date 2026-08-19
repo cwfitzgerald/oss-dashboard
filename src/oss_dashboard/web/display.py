@@ -9,45 +9,80 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from urllib.parse import quote
 
+from ..config import (
+    DEFAULT_PRIORITY_SCHEME,
+    NEUTRAL_BACKGROUND,
+    NEUTRAL_FOREGROUND,
+    PriorityLevel,
+    PriorityScheme,
+    is_colour,
+)
 from ..evaluate import Projection
 from ..events import (
-    PRIORITY_ORDER,
     AttentionReason,
     Event,
     EventKind,
-    ItemState,
     ItemType,
-    Priority,
     RepoKind,
 )
+from ..logbook import ChangeOutcome, ClusterClass, ClusterEntry, ItemChange, RunEntry
+from ..runs import RunKind, SourceReport
 from ..service import (
     TODO_REPOSITORY_BUCKET,
     TODO_REPOSITORY_LABEL,
+    Filters,
     GroupKey,
+    ReminderFilter,
     SortKey,
 )
 from ..snooze import local_timezone
+from .urlstate import View, default_sort, view_query
 
 __all__ = [
     "ICONS",
-    "PRIORITY_CHOICES",
+    "ITEM_TYPE_LABELS",
+    "PILL_BACKGROUND_MIX",
+    "PILL_BORDER_MIX",
+    "PILL_TEXT_MIX",
     "REASON_LABELS",
+    "REMINDER_FILTER_LABELS",
     "WAITING_BAD",
     "WAITING_WARN",
     "GroupInfo",
+    "change_detail",
+    "change_detail_class",
+    "change_group_title",
+    "cluster_summary",
+    "cluster_title",
+    "cluster_verb",
+    "cluster_when",
+    "collapse_key",
+    "day_label",
+    "format_count",
+    "format_duration",
+    "format_stamp",
     "format_waiting",
     "format_when",
     "group_descriptor",
     "history_line",
     "icon_for",
+    "item_anchor",
     "item_href",
-    "priority_class",
-    "priority_label",
+    "item_list_href",
+    "item_type_label",
+    "priority_style",
     "reason_class",
     "reason_label",
+    "reminder_filter_label",
+    "run_foot",
+    "run_headline",
+    "run_label",
     "sort_descending",
     "sort_key_string",
+    "source_class",
+    "source_line",
     "waiting_tier",
 ]
 
@@ -110,6 +145,45 @@ def local_form_value(moment: datetime | None) -> str:
     return moment.astimezone(local_timezone()).strftime("%Y-%m-%dT%H:%M")
 
 
+def format_stamp(moment: datetime | None) -> str:
+    """`Aug 18, 14:02` — what a Log entry's header is dated with."""
+    if moment is None:
+        return "—"
+    local = moment.astimezone(local_timezone())
+    return f"{local:%b} {local.day}, {local:%H:%M}"
+
+
+def format_clock(moment: datetime | None) -> str:
+    """`14:02`, for entries the date separator has already dated."""
+    if moment is None:
+        return "—"
+    return moment.astimezone(local_timezone()).strftime("%H:%M")
+
+
+def day_label(moment: datetime | None) -> str:
+    """`Aug 18` — the Log page's date separator."""
+    if moment is None:
+        return "—"
+    local = moment.astimezone(local_timezone())
+    return f"{local:%b} {local.day}"
+
+
+def format_duration(seconds: float | None) -> str:
+    """`28s` / `4m 12s` — how long a run took."""
+    if seconds is None:
+        return "—"
+    total = max(0, int(seconds))
+    if total < 60:
+        return f"{total}s"
+    minutes, rest = divmod(total, 60)
+    return f"{minutes}m {rest}s"
+
+
+def format_count(value: int) -> str:
+    """A rate-limit number, grouped as GitHub writes it."""
+    return f"{value:,}"
+
+
 # --- reasons and priorities ---------------------------------------------------
 
 REASON_LABELS: dict[AttentionReason, str] = {
@@ -117,6 +191,7 @@ REASON_LABELS: dict[AttentionReason, str] = {
     AttentionReason.ASSIGNED: "assigned",
     AttentionReason.MENTIONED: "mentioned",
     AttentionReason.THREAD_REPLY: "thread reply",
+    AttentionReason.WATCHED_ACTIVITY: "watched activity",
     AttentionReason.MANUALLY_ADDED: "manually added",
     AttentionReason.REMINDER: "reminder",
     AttentionReason.EXCLUSIVE_SWEEP: "exclusive sweep",
@@ -128,22 +203,6 @@ _REASON_CLASSES: dict[AttentionReason, str] = {
     AttentionReason.EXCLUSIVE_SWEEP: "sweep",
 }
 
-_PRIORITY_CLASSES: dict[Priority, str] = {
-    Priority.TRIAGE: "triage",
-    Priority.HIGH: "high",
-    Priority.MEDIUM: "med",
-    Priority.LOW: "low",
-}
-
-#: The order priorities are offered in, wherever one is picked.
-PRIORITY_CHOICES: tuple[Priority, ...] = (
-    Priority.TRIAGE,
-    Priority.HIGH,
-    Priority.MEDIUM,
-    Priority.LOW,
-)
-
-
 def reason_label(reason: AttentionReason) -> str:
     return REASON_LABELS.get(reason, str(reason))
 
@@ -152,12 +211,53 @@ def reason_class(reason: AttentionReason) -> str:
     return _REASON_CLASSES.get(reason, "")
 
 
-def priority_label(priority: Priority) -> str:
-    return priority.value.capitalize()
+#: How the Reminder axis spells its two values. The set itself lives in
+#: `service.ReminderFilter`, so the menu iterates that rather than listing them.
+REMINDER_FILTER_LABELS: dict[ReminderFilter, str] = {
+    ReminderFilter.PENDING: "Has a pending reminder",
+    ReminderFilter.NONE: "None",
+}
 
 
-def priority_class(priority: Priority) -> str:
-    return _PRIORITY_CLASSES.get(priority, "")
+def reminder_filter_label(value: ReminderFilter) -> str:
+    return REMINDER_FILTER_LABELS.get(value, str(value))
+
+
+#: How the pill is mixed from a level's one colour. The background is mostly the
+#: theme's canvas, so it is a light tint in light and a dark one in dark; the
+#: text is mostly the colour, pulled far enough toward the theme's foreground to
+#: stay readable on that background in either. The dot is `currentColor`, so the
+#: text mix carries it. The percentages are the ones that hold up across the
+#: shipped levels and a garish custom colour in both themes.
+PILL_TEXT_MIX = 65
+PILL_BACKGROUND_MIX = 15
+PILL_BORDER_MIX = 35
+
+
+def priority_style(level: PriorityLevel) -> str:
+    """The pill's colours, inline.
+
+    The colour is configured, so it cannot live in the stylesheet without a
+    build step. The mix is against the theme tokens rather than fixed values, so
+    the browser resolves it again under whichever theme is showing.
+
+    A value that is not a colour falls back to the neutral tokens. This is a
+    style attribute, so a hand-edited file holding `red;position:fixed;…` would
+    otherwise be writing CSS rather than naming a colour, and the file is meant
+    to be hand-edited.
+    """
+    if not is_colour(level.color):
+        return (
+            f"color:{NEUTRAL_FOREGROUND};background:{NEUTRAL_BACKGROUND};"
+            f"border-color:color-mix(in srgb,{NEUTRAL_FOREGROUND} "
+            f"{PILL_BORDER_MIX}%,transparent)"
+        )
+    colour = level.color.strip()
+    return (
+        f"color:color-mix(in srgb,{colour} {PILL_TEXT_MIX}%,var(--fg));"
+        f"background:color-mix(in srgb,{colour} {PILL_BACKGROUND_MIX}%,var(--canvas));"
+        f"border-color:color-mix(in srgb,{colour} {PILL_BORDER_MIX}%,transparent)"
+    )
 
 
 # --- icons --------------------------------------------------------------------
@@ -223,10 +323,35 @@ ICONS: dict[str, str] = {
         '<path d="M8 4.466V.534a.25.25 0 0 1 .41-.192l2.36 1.966c.12.1.12.284 0 .384L8.41 '
         '4.658A.25.25 0 0 1 8 4.466Z"/>'
     ),
+    "chevron-down": (
+        '<path d="M12.78 5.22a.749.749 0 0 1 0 1.06l-4.25 4.25a.749.749 0 0 1-1.06 '
+        '0L3.22 6.28a.749.749 0 1 1 1.06-1.06L8 8.939l3.72-3.719a.749.749 0 0 1 1.06 0Z"/>'
+    ),
     "check-circle": (
         '<path d="M8 0a8 8 0 1 0 0 16A8 8 0 0 0 8 0Zm0 1.5a6.5 6.5 0 1 1 0 13 6.5 6.5 0 0 1 '
         '0-13Zm2.28 4.22a.75.75 0 0 1 0 1.06l-3 3a.75.75 0 0 1-1.06 0l-1.5-1.5a.75.75 0 1 1 '
         '1.06-1.06l.97.97 2.47-2.47a.75.75 0 0 1 1.06 0Z"/>'
+    ),
+    "alert": (
+        '<path d="M6.457 1.047c.659-1.234 2.427-1.234 3.086 0l6.082 11.378A1.75 1.75 0 0 1 '
+        '14.082 15H1.918a1.75 1.75 0 0 1-1.543-2.575Zm1.763.707a.25.25 0 0 0-.44 0L1.698 '
+        '13.132a.25.25 0 0 0 .22.368h12.164a.25.25 0 0 0 .22-.368Zm.53 3.996v2.5a.75.75 0 0 '
+        '1-1.5 0v-2.5a.75.75 0 0 1 1.5 0ZM9 11a1 1 0 1 1-2 0 1 1 0 0 1 2 0Z"/>'
+    ),
+    "person": (
+        '<path d="M10.561 8.073a6.005 6.005 0 0 1 3.432 5.142.75.75 0 1 1-1.498.07 4.5 4.5 0 '
+        '0 0-8.99 0 .75.75 0 0 1-1.498-.07 6.004 6.004 0 0 1 3.431-5.142A3.999 3.999 0 0 1 8 '
+        '1a4 4 0 0 1 2.561 7.073ZM10.5 5a2.5 2.5 0 1 0-5 0 2.5 2.5 0 0 0 5 0Z"/>'
+    ),
+    "mark-github": (
+        '<path d="M8 0c4.42 0 8 3.58 8 8a8.013 8.013 0 0 1-5.45 7.59c-.4.08-.55-.17-.55-.38 '
+        '0-.27.01-1.13.01-2.2 0-.75-.25-1.23-.54-1.48 1.78-.2 3.65-.88 3.65-3.95 '
+        '0-.88-.31-1.59-.82-2.15.08-.2.36-1.02-.08-2.12 0 0-.67-.22-2.2.82-.64-.18-1.32-.27-2-.27-.68 '
+        '0-1.36.09-2 .27-1.53-1.03-2.2-.82-2.2-.82-.44 1.1-.16 1.92-.08 '
+        '2.12-.51.56-.82 1.28-.82 2.15 0 3.06 1.86 3.75 3.64 3.95-.23.2-.44.55-.51 '
+        '1.07-.46.21-1.61.55-2.33-.66-.15-.24-.6-.83-1.23-.82-.67.01-.27.38.01.53.34.19.73.9.82 '
+        '1.13.16.45.68 1.31 2.69.94 0 .67.01 1.3.01 1.49 0 .21-.15.45-.55.38A7.995 7.995 0 0 1 '
+        '0 8c0-4.42 3.58-8 8-8Z"/>'
     ),
 }
 
@@ -296,6 +421,25 @@ def item_href(projection: Projection) -> str | None:
     return f"https://github.com/{identity.full_name}/issues/{identity.number}"
 
 
+def item_anchor(projection: Projection) -> str:
+    """The row's element id, so a link can name one row of the list."""
+    return f"item-{projection.item_id}"
+
+
+def item_list_href(projection: Projection) -> str:
+    """The item's own row in the list, as it stands now.
+
+    Only the state axis is set, so no other filter can hide the row, and the
+    state is the item's current one rather than the one it had when whatever
+    is linking to it happened. The fragment is percent-encoded because an item
+    id carries `:`, `/` and `#`.
+    """
+    filters = Filters(states=frozenset({projection.state}))
+    query = view_query(View(filters=filters, sort=default_sort(filters)))
+    anchor = quote(item_anchor(projection), safe="")
+    return f"/?{query}#{anchor}" if query else f"/#{anchor}"
+
+
 # --- grouping and ordering ----------------------------------------------------
 
 
@@ -306,13 +450,18 @@ class GroupInfo:
     sort: str
 
 
-def group_descriptor(projection: Projection, key: GroupKey) -> GroupInfo:
+def group_descriptor(
+    projection: Projection,
+    key: GroupKey,
+    priorities: PriorityScheme = DEFAULT_PRIORITY_SCHEME,
+) -> GroupInfo:
     """Which group a projection belongs to, matching `Service.group_items`."""
     if key is GroupKey.PRIORITY:
+        level = priorities.level(projection.priority)
         return GroupInfo(
-            key=projection.priority.value,
-            label=priority_label(projection.priority),
-            sort=f"{PRIORITY_ORDER[projection.priority]:02d}",
+            key=level.id,
+            label=level.name,
+            sort=f"{priorities.rank(level.id):02d}",
         )
     name = projection.identity.full_name
     if name is None:
@@ -334,7 +483,11 @@ _FAR_FUTURE = datetime.max.replace(tzinfo=timezone.utc)
 _SORT_SEPARATOR = "!"
 
 
-def sort_key_string(projection: Projection, key: SortKey) -> str:
+def sort_key_string(
+    projection: Projection,
+    key: SortKey,
+    priorities: PriorityScheme = DEFAULT_PRIORITY_SCHEME,
+) -> str:
     """An ascending, lexicographically comparable form of the server's sort key.
 
     The browser uses it to slot a live-updated row into the right place without
@@ -343,7 +496,8 @@ def sort_key_string(projection: Projection, key: SortKey) -> str:
     waiting = (projection.waiting_since or _FAR_FUTURE).isoformat()
     match key:
         case SortKey.PRIORITY:
-            return f"{PRIORITY_ORDER[projection.priority]:02d}{_SORT_SEPARATOR}{waiting}"
+            rank = priorities.rank(projection.priority)
+            return f"{rank:02d}{_SORT_SEPARATOR}{waiting}"
         case SortKey.REPOSITORY:
             name = projection.identity.full_name or "￿"
             return f"{name}{_SORT_SEPARATOR}{waiting}"
@@ -359,6 +513,20 @@ def sort_descending(key: SortKey, descending: bool) -> bool:
     return (key is SortKey.ARCHIVED) != descending
 
 
+def collapse_key(group: GroupKey, group_key: str) -> str:
+    """What the browser remembers a collapsed section under.
+
+    The axis and the group's own identifier, so collapsing Triage while grouped
+    by priority says nothing about a repository that happens to be called the
+    same. Deliberately the identifier and not the label: renaming a level keeps
+    the section collapsed, which is the same thing being the same thing.
+
+    The URL never carries this. Collapse state is the browser's, so a bookmarked
+    filter is still just a filter.
+    """
+    return f"{GroupKey(group).value}:{group_key}"
+
+
 # --- history ------------------------------------------------------------------
 
 
@@ -368,8 +536,14 @@ def _actor(event: Event) -> str:
     return event.actor or "someone"
 
 
-def history_line(event: Event) -> str:
-    """One human-readable sentence for an event in the history modal."""
+def history_line(
+    event: Event, priorities: PriorityScheme = DEFAULT_PRIORITY_SCHEME
+) -> str:
+    """One human-readable sentence for an event in the history modal.
+
+    A priority line resolves its stored identifier through the levels as they
+    stand now, so renaming a level renames it in every past entry too.
+    """
     payload = event.payload
     who = _actor(event)
     match event.kind:
@@ -421,8 +595,8 @@ def history_line(event: Event) -> str:
         case EventKind.REMINDER_CANCELLED:
             return "Reminder cancelled"
         case EventKind.PRIORITY_CHANGED:
-            raw = str(payload.get("priority", ""))
-            return f"Priority set to {raw.capitalize() or 'unknown'}"
+            raw = str(payload.get("priority", "")).strip()
+            return f"Priority set to {priorities.label(raw) if raw else 'unknown'}"
         case EventKind.MADE_ACTIVE:
             return "Made active again"
     return event.kind.value
@@ -439,10 +613,215 @@ def _as_datetime(raw: object) -> datetime | None:
     return None
 
 
-def state_label(projection: Projection) -> str:
-    if projection.state is ItemState.ACTIVE:
-        return "active"
-    return "asleep" if projection.snooze is not None else "done"
+# --- the Log page -------------------------------------------------------------
+#
+# Wording only. What a run changed and how events cluster is decided in
+# `logbook`; this is how the answer is spelled on the page.
+
+_RUN_LABELS: dict[RunKind, str] = {
+    RunKind.REFRESH: "Refresh",
+    RunKind.ITEM_FETCH: "Item fetch",
+}
+
+_CHANGE_TITLES: dict[ChangeOutcome, str] = {
+    ChangeOutcome.BECAME_ACTIVE: "Became active",
+    ChangeOutcome.FILED_DONE: "Filed done",
+    ChangeOutcome.CLOSED_OR_MERGED: "Closed or merged",
+    ChangeOutcome.NEWLY_TRACKED: "Newly tracked",
+    ChangeOutcome.OBSERVED: "Observed, no state change",
+}
+
+#: Singular and plural nouns for observed activity on an item that did not move.
+_ACTIVITY_NOUNS: dict[EventKind, tuple[str, str]] = {
+    EventKind.COMMENT: ("comment", "comments"),
+    EventKind.REVIEW: ("review", "reviews"),
+    EventKind.PUSHED: ("push", "pushes"),
+    EventKind.REVIEW_REQUESTED: ("review request", "review requests"),
+    EventKind.REVIEW_REQUEST_REMOVED: (
+        "withdrawn review request",
+        "withdrawn review requests",
+    ),
+    EventKind.ASSIGNED: ("assignment", "assignments"),
+    EventKind.UNASSIGNED: ("unassignment", "unassignments"),
+    EventKind.MENTIONED: ("mention", "mentions"),
+    EventKind.REOPENED: ("reopen", "reopens"),
+    EventKind.CLOSED: ("close", "closes"),
+    EventKind.MERGED: ("merge", "merges"),
+    EventKind.ITEM_CREATED: ("opening", "openings"),
+}
+
+_CLUSTER_TITLES: dict[ClusterClass, str] = {
+    ClusterClass.ACTIONS: "You",
+    ClusterClass.WAKES: "Wakes",
+}
+
+
+def run_label(kind: RunKind) -> str:
+    return _RUN_LABELS.get(RunKind(kind), str(kind))
+
+
+def run_headline(entry: RunEntry) -> str:
+    """The grey half of a run's header, after its name.
+
+    Two numbers, not one: how much moved, and how much was looked at. A quiet
+    run has to read as quiet rather than as a failure.
+    """
+    stamp = format_stamp(entry.run.started_at)
+    if not entry.run.ok:
+        return f"· {stamp} · failed — {entry.run.outcome.error}"
+    duration = format_duration(entry.run.duration)
+    changed = entry.changed
+    if changed == 0:
+        return f"· {stamp} · {duration} · nothing changed"
+    items = "item" if changed == 1 else "items"
+    return f"· {stamp} · {duration} · {changed} {items} changed, {entry.seen} seen"
+
+
+def run_foot(entry: RunEntry) -> str:
+    """The footer line: what the run looked at and left alone, and the budget."""
+    parts: list[str] = []
+    if entry.seen:
+        unchanged = entry.unchanged
+        items = "item" if unchanged == 1 else "items"
+        parts.append(f"{unchanged} {items} unchanged")
+    rate_limit = entry.run.outcome.rate_limit
+    if rate_limit and "remaining" in rate_limit:
+        parts.append(f"rate limit {format_count(rate_limit['remaining'])} remaining")
+    return " · ".join(parts)
+
+
+def source_line(source: SourceReport) -> str:
+    """One line for what a source did, as the run reported it.
+
+    The document says a run entry says what each source did, so a source that
+    failed or gave up part way has to read that way and not as a quiet zero.
+    """
+    detail = source.detail.strip() or f"{source.count} items"
+    if not source.ok or source.error:
+        return f"{source.name} — failed: {source.error or detail}"
+    if source.incomplete:
+        return f"{source.name} — {detail} (incomplete; read again next refresh)"
+    return f"{source.name} — {detail}"
+
+
+def source_class(source: SourceReport) -> str:
+    """`bad` / `warn` / nothing, so a source that fell short is visible."""
+    if not source.ok or source.error:
+        return "bad"
+    return "warn" if source.incomplete else ""
+
+
+def change_group_title(outcome: ChangeOutcome) -> str:
+    return _CHANGE_TITLES.get(ChangeOutcome(outcome), str(outcome))
+
+
+def change_detail(change: ItemChange) -> str:
+    """The tail of one changed item's line, saying what happened to it."""
+    match change.outcome:
+        case ChangeOutcome.BECAME_ACTIVE:
+            reasons = ", ".join(reason_label(reason) for reason in change.reasons)
+            return reasons or "became active"
+        case ChangeOutcome.FILED_DONE:
+            return "nothing was waiting" if change.filed_synthetically else "filed done"
+        case ChangeOutcome.CLOSED_OR_MERGED:
+            verb = "merged" if change.is_merged else "closed"
+            return f"{verb} by {change.closed_by}" if change.closed_by else verb
+        case ChangeOutcome.NEWLY_TRACKED:
+            return "now tracked"
+    return activity_summary(change.activity) or "no new activity"
+
+
+def change_detail_class(change: ItemChange) -> str:
+    """Which of the three tail colours the line takes."""
+    if change.outcome is ChangeOutcome.CLOSED_OR_MERGED and change.is_merged:
+        return "merged"
+    if (
+        change.outcome is ChangeOutcome.BECAME_ACTIVE
+        and AttentionReason.REVIEW_REQUESTED in change.reasons
+    ):
+        return "review"
+    return ""
+
+
+def activity_summary(activity: tuple[tuple[EventKind, int], ...]) -> str:
+    """`3 comments, 1 push` — what a run saw on an item that did not move."""
+    parts: list[str] = []
+    for kind, count in activity:
+        singular, plural = _ACTIVITY_NOUNS.get(kind, (kind.value, kind.value))
+        parts.append(f"{count} {singular if count == 1 else plural}")
+    return ", ".join(parts)
+
+
+def cluster_title(entry: ClusterEntry) -> str:
+    return _CLUSTER_TITLES.get(entry.cluster, str(entry.cluster))
+
+
+def cluster_when(entry: ClusterEntry) -> str:
+    """`13:05–13:09`, or one time when the burst was an instant."""
+    start = format_clock(entry.started_at)
+    if not entry.spans_time:
+        return start
+    return f"{start}–{format_clock(entry.finished_at)}"
+
+
+def cluster_summary(entry: ClusterEntry) -> str:
+    """`marked 5 done · reprioritized 3`, or `2 snoozes woke, 1 reminder fired`."""
+    if entry.cluster is ClusterClass.WAKES:
+        return ", ".join(_wake_phrase(kind, n) for kind, n in entry.counts)
+    return " · ".join(_action_phrase(kind, n) for kind, n in entry.counts)
+
+
+def _action_phrase(kind: EventKind, count: int) -> str:
+    match kind:
+        case EventKind.MARKED_DONE:
+            return f"marked {count} done"
+        case EventKind.PRIORITY_CHANGED:
+            return f"reprioritized {count}"
+        case EventKind.SNOOZED:
+            return f"snoozed {count}"
+        case EventKind.REMINDER_SET:
+            return f"set {count} {'reminder' if count == 1 else 'reminders'}"
+        case EventKind.REMINDER_CANCELLED:
+            return f"cancelled {count} {'reminder' if count == 1 else 'reminders'}"
+        case EventKind.MADE_ACTIVE:
+            return f"made {count} active"
+        case EventKind.ITEM_ADDED:
+            return f"added {count}"
+    return f"{count} × {kind.value}"
+
+
+def _wake_phrase(kind: EventKind, count: int) -> str:
+    if kind is EventKind.SNOOZE_WOKE:
+        return f"{count} {'snooze woke' if count == 1 else 'snoozes woke'}"
+    return f"{count} {'reminder' if count == 1 else 'reminders'} fired"
+
+
+def cluster_verb(
+    event: Event, priorities: PriorityScheme = DEFAULT_PRIORITY_SCHEME
+) -> str:
+    """What one line inside an expanded cluster says happened."""
+    payload = event.payload
+    match event.kind:
+        case EventKind.ITEM_ADDED:
+            return "added"
+        case EventKind.MARKED_DONE:
+            return "marked done"
+        case EventKind.SNOOZED:
+            return f"snoozed until {day_label(_as_datetime(payload.get('wake_at')))}"
+        case EventKind.REMINDER_SET:
+            return f"reminder set for {day_label(_as_datetime(payload.get('wake_at')))}"
+        case EventKind.REMINDER_CANCELLED:
+            return "reminder cancelled"
+        case EventKind.PRIORITY_CHANGED:
+            raw = str(payload.get("priority", "")).strip()
+            return f"priority → {priorities.label(raw) if raw else 'unknown'}"
+        case EventKind.MADE_ACTIVE:
+            return "made active"
+        case EventKind.SNOOZE_WOKE:
+            return "snooze ended"
+        case EventKind.REMINDER_FIRED:
+            return "reminder fired"
+    return event.kind.value
 
 
 def repo_kind_label(kind: RepoKind) -> str:
@@ -450,3 +829,16 @@ def repo_kind_label(kind: RepoKind) -> str:
     if kind is RepoKind.TODO:
         return TODO_REPOSITORY_LABEL
     return kind.value
+
+
+#: How the Item type axis spells its values. The set itself lives in
+#: `events.ItemType`, so the menu iterates that rather than listing them.
+ITEM_TYPE_LABELS: dict[ItemType, str] = {
+    ItemType.PR: "PR",
+    ItemType.ISSUE: "Issue",
+    ItemType.TODO: "TODO",
+}
+
+
+def item_type_label(item_type: ItemType) -> str:
+    return ITEM_TYPE_LABELS.get(item_type, str(item_type))

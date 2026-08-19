@@ -18,13 +18,11 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from functools import cache
 from types import TracebackType
 from typing import Any, Protocol, Self
 
 from .queries import VIEWER
-from .translate import parse_timestamp
 
 __all__ = [
     "MAX_CONCURRENCY",
@@ -67,9 +65,6 @@ class NotFound(GitHubError):
 class RateLimit:
     remaining: int
     limit: int
-    reset_at: datetime | None = None
-    resource: str = "graphql"
-    cost: int | None = None
 
     def as_payload(self) -> dict[str, int]:
         """The shape refresh progress messages carry."""
@@ -265,14 +260,6 @@ class GitHubClient:
         """The most recent reading, GraphQL preferred since most calls are."""
         return self._graphql_rate_limit or self._rest_rate_limit
 
-    @property
-    def graphql_rate_limit(self) -> RateLimit | None:
-        return self._graphql_rate_limit
-
-    @property
-    def rest_rate_limit(self) -> RateLimit | None:
-        return self._rest_rate_limit
-
     def rate_limit_payload(self) -> dict[str, int] | None:
         current = self.rate_limit
         return current.as_payload() if current is not None else None
@@ -344,11 +331,7 @@ class GitHubClient:
             return
         try:
             self._graphql_rate_limit = RateLimit(
-                remaining=int(raw["remaining"]),
-                limit=int(raw["limit"]),
-                reset_at=_parse_reset(raw.get("resetAt")),
-                resource="graphql",
-                cost=int(raw["cost"]) if raw.get("cost") is not None else None,
+                remaining=int(raw["remaining"]), limit=int(raw["limit"])
             )
         except (KeyError, TypeError, ValueError):  # pragma: no cover - defensive
             return
@@ -360,10 +343,7 @@ class GitHubClient:
             return
         try:
             self._rest_rate_limit = RateLimit(
-                remaining=int(remaining),
-                limit=int(limit),
-                reset_at=_parse_epoch(response.header("X-RateLimit-Reset")),
-                resource=response.header("X-RateLimit-Resource") or "core",
+                remaining=int(remaining), limit=int(limit)
             )
         except ValueError:  # pragma: no cover - defensive
             return
@@ -372,16 +352,3 @@ class GitHubClient:
 def open_client(token: str, *, concurrency: int = MAX_CONCURRENCY) -> GitHubClient:
     """Build a client over the real transport. Contacts nothing by itself."""
     return GitHubClient(GitHubKitTransport(token), concurrency=concurrency)
-
-
-def _parse_reset(raw: object) -> datetime | None:
-    return parse_timestamp(raw if isinstance(raw, str) else None)
-
-
-def _parse_epoch(raw: str | None) -> datetime | None:
-    if raw is None:
-        return None
-    try:
-        return datetime.fromtimestamp(int(raw), tz=timezone.utc)
-    except (ValueError, OSError):  # pragma: no cover - defensive
-        return None

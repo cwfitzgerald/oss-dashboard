@@ -13,6 +13,12 @@ and settles everything at or before it. A synthetic one is a point in the log
 and settles only what the tool had already recorded, so activity a later refresh
 reaches back and finds re-opens the question.
 
+Priority is an identifier and nothing more. The fold reads the configuration
+once, for the level a reset lands on and the level a bot's pull request enters
+at; what a level is *called*, what colour it draws in and where it sorts are
+resolved against the configuration wherever the projection is consumed. That is
+what lets a level be renamed, recoloured or removed without touching the log.
+
 Making an item active again takes back the done that preceded it. The watermark
 event stays in the log and in the history; the fold simply reads it as if it had
 never been written, which is what lets the reasons and the clock come back
@@ -29,9 +35,9 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
-from .config import Config
+from .config import DEFAULT_PRIORITY_ID, Config
 from .events import (
     ARCHIVE_SORT_KINDS,
     DISMISSAL_KINDS,
@@ -43,7 +49,6 @@ from .events import (
     ItemIdentity,
     ItemState,
     ItemType,
-    Priority,
     RepoKind,
 )
 
@@ -56,6 +61,8 @@ __all__ = [
     "Trigger",
     "evaluate",
     "reason_order",
+    "reminder_in_force",
+    "snooze_in_force",
 ]
 
 #: Display order for reasons, so a row renders them the same way every time.
@@ -64,6 +71,7 @@ REASON_ORDER: tuple[AttentionReason, ...] = (
     AttentionReason.ASSIGNED,
     AttentionReason.MENTIONED,
     AttentionReason.THREAD_REPLY,
+    AttentionReason.WATCHED_ACTIVITY,
     AttentionReason.MANUALLY_ADDED,
     AttentionReason.REMINDER,
     AttentionReason.EXCLUSIVE_SWEEP,
@@ -103,7 +111,7 @@ class SnoozeInfo:
 
     snoozed_at: datetime
     wake_at: datetime
-    preserved_priority: Priority
+    preserved_priority: str
 
     def is_due(self, now: datetime) -> bool:
         return now >= self.wake_at
@@ -135,13 +143,15 @@ class Projection:
     state: ItemState
     reasons: tuple[AttentionReason, ...]
     triggers: tuple[Trigger, ...]
-    priority: Priority
+    #: The identifier of a configured level. Resolve it through the
+    #: `PriorityScheme` to get a name, colours or a sort rank; an identifier no
+    #: level claims any more resolves as the default.
+    priority: str
     repo_kind: RepoKind
     dismissal_watermark: datetime | None
     waiting_since: datetime | None
     snooze: SnoozeInfo | None
     archive_sort_at: datetime | None
-    last_activity_at: datetime | None
     title: str | None
     url: str | None
     author: str | None
@@ -151,6 +161,10 @@ class Projection:
     text: str | None = None
     #: Filled from `github.item_created` when the identity did not carry one.
     observed_item_type: ItemType | None = None
+    #: What `tool.item_added` claimed, which for a URL add is a guess: GitHub
+    #: redirects a pull request to `/issues/N`. Last resort, behind anything
+    #: observed.
+    added_item_type: ItemType | None = None
     #: A closed item whose close came from `github.merged`. Reopening clears it.
     is_merged: bool = False
     #: A reminder still waiting to fire. Independent of `snooze`; an item can
@@ -160,23 +174,13 @@ class Projection:
     @property
     def item_type(self) -> ItemType | None:
         """PR / issue / TODO, or None for a GitHub item not yet fetched."""
-        return self.identity.item_type or self.observed_item_type
+        return (
+            self.identity.item_type or self.observed_item_type or self.added_item_type
+        )
 
     @property
     def is_active(self) -> bool:
         return self.state is ItemState.ACTIVE
-
-    @property
-    def is_snoozed(self) -> bool:
-        return self.snooze is not None
-
-    @property
-    def has_reminder(self) -> bool:
-        return self.reminder is not None
-
-    @property
-    def display_title(self) -> str:
-        return self.title or self.text or self.item_id
 
     def waiting_for(self, now: datetime) -> timedelta | None:
         """How long someone has been waiting on me, or None if nobody is."""
@@ -218,7 +222,15 @@ class _State:
     #: configuration says now, and moves with each recorded kind change, so an
     #: item swept before a repo went shared keeps its place on the list while
     #: losing the pill.
+    #:
+    #: This is what arms the sweep, and it is why a repository leaving the
+    #: configuration does not disarm one: removal records nothing, so the
+    #: `tool.repo_kind_changed` that armed the sweep still stands here.
     repo_kind: RepoKind = RepoKind.TODO
+    #: What the configuration says right now, which removal does change. Only a
+    #: reopen reads it: arming afresh needs the repo to be exclusive today, while
+    #: a sweep already standing holds like any other standing reason.
+    live_repo_kind: RepoKind = RepoKind.TODO
     watermark: datetime | None = None
     #: Set only when the watermark was written synthetically, in which case it
     #: settles by log order rather than by time.
@@ -226,7 +238,17 @@ class _State:
     watermark_event_at: datetime | None = None
     my_cutoff: datetime | None = None
     triggers: list[_Pending] = field(default_factory=list)
-    priority: Priority = Priority.TRIAGE
+    priority: str = DEFAULT_PRIORITY_ID
+    #: Where the next entry onto the list lands. The configured default, except
+    #: for the *first* entry of a bot's pull request with no priority history,
+    #: which lands at the bot level. Every entry after that one, and every
+    #: `tool.priority_changed`, puts it back to the default: the document gives
+    #: the bot level to an item first tracked, and every reset to the default.
+    entry_priority: str = DEFAULT_PRIORITY_ID
+    default_priority: str = DEFAULT_PRIORITY_ID
+    #: The level a bot's pull request enters at, or None when no level is marked.
+    bot_priority: str | None = None
+    bot_logins: frozenset[str] = frozenset()
     priority_changed_at: datetime | None = None
     snooze: SnoozeInfo | None = None
     reminder: ReminderInfo | None = None
@@ -236,23 +258,26 @@ class _State:
     created_at: datetime | None = None
     reopened_at: datetime | None = None
     assigned: bool = False
-    review_requested: bool = False
     participated: bool = False
     author: str | None = None
     title: str | None = None
     url: str | None = None
     text: str | None = None
-    last_activity_at: datetime | None = None
     last_tool_action_at: datetime | None = None
     observed_item_type: ItemType | None = None
+    added_item_type: ItemType | None = None
     on_list: bool = False
 
     def add_trigger(self, pending: _Pending) -> None:
         if not self.on_list:
-            # A done -> active transition resets priority to Triage. The snooze
-            # wake is the exception and is handled where it is applied.
-            self.priority = Priority.TRIAGE
+            # A done -> active transition resets priority to the entry level.
+            # The snooze wake is the exception and is handled where it is applied.
+            self.priority = self.entry_priority
             self.priority_changed_at = None
+            # The bot level is where a bot's pull request lands when it is first
+            # tracked, and nowhere else: this entry has now happened, so every
+            # reset after it lands on the configured default.
+            self.entry_priority = self.default_priority
         self.triggers.append(pending)
         self.on_list = True
 
@@ -279,7 +304,18 @@ def evaluate(
     """
     ordered = sorted(events, key=lambda e: (e.occurred_at, e.seq or 0))
     repo_kind = config.repo_kind_for(identity.owner, identity.repo)
-    state = _State(repo_kind=repo_kind)
+    # The two config-derived inputs the fold needs, read here and not inside it:
+    # which level a reset lands on, and which one a bot's pull request enters at.
+    scheme = config.priority_scheme
+    state = _State(
+        repo_kind=repo_kind,
+        live_repo_kind=repo_kind,
+        priority=scheme.default_id,
+        entry_priority=scheme.default_id,
+        default_priority=scheme.default_id,
+        bot_priority=scheme.bot_id,
+        bot_logins=frozenset(login.lower() for login in scheme.bot_logins),
+    )
     rescinded = _rescinded_dismissals(ordered)
 
     for event in _with_reminder_fires(list(_with_snooze_wakes(ordered, now)), now):
@@ -307,7 +343,6 @@ def evaluate(
         waiting_since=waiting_since,
         snooze=state.snooze,
         archive_sort_at=state.last_tool_action_at or state.watermark_event_at,
-        last_activity_at=state.last_activity_at,
         title=state.title,
         url=state.url,
         author=state.author,
@@ -316,13 +351,14 @@ def evaluate(
         is_mine=state.is_mine,
         text=state.text,
         observed_item_type=state.observed_item_type,
+        added_item_type=state.added_item_type,
         is_merged=state.is_merged,
         reminder=state.reminder,
     )
 
 
-def _rescinded_dismissals(events: Sequence[Event]) -> frozenset[int]:
-    """The dismissal watermarks a later reactivation takes back, by object id.
+def _rescinded_dismissals(events: Sequence[Event]) -> frozenset[str]:
+    """The dismissal watermarks a later reactivation takes back, by natural key.
 
     Making an item active again rescinds the most recent watermark before it and
     only that one: the item re-evaluates as if that done had never been pressed.
@@ -334,14 +370,14 @@ def _rescinded_dismissals(events: Sequence[Event]) -> frozenset[int]:
     which watermark each reactivation cancels does not depend on the fold's own
     earlier decisions.
     """
-    out: set[int] = set()
+    out: set[str] = set()
     latest: Event | None = None
     for event in events:
         if event.kind in DISMISSAL_KINDS:
             latest = event
         elif event.kind is EventKind.MADE_ACTIVE:
             if latest is not None:
-                out.add(id(latest))
+                out.add(latest.natural_key)
                 latest = None
     return frozenset(out)
 
@@ -357,7 +393,7 @@ def _with_snooze_wakes(events: Sequence[Event], now: datetime) -> Iterator[Event
     re-snooze, a wake, a dismissal, a reactivation, or a reminder firing through
     it — is over, and reviving its wake would cancel whatever replaced it.
     """
-    source = _snooze_in_force(events)
+    source = _live_snooze(events)
     wake_at = (
         None if source is None else _payload_time(source.payload.get("wake_at"))
     )
@@ -379,12 +415,48 @@ def _with_snooze_wakes(events: Sequence[Event], now: datetime) -> Iterator[Event
         yield wake
 
 
-def _snooze_in_force(events: Sequence[Event]) -> Event | None:
-    """The `tool.snoozed` event still standing at the end of `events`.
+def snooze_in_force(events: Sequence[Event]) -> SnoozeInfo | None:
+    """The snooze still standing at the end of `events`, due or not.
 
-    Mirrors what the timer sees, so evaluation and the wake schedule cannot
-    disagree about which snooze is the live one.
+    What the local timer reads. It is the same scan the fold runs, so evaluation
+    and the wake schedule cannot disagree about which snooze is the live one.
+    `events` must be in log order.
     """
+    source = _live_snooze(events)
+    if source is None:
+        return None
+    wake_at = _payload_time(source.payload.get("wake_at"))
+    if wake_at is None:
+        return None
+    return SnoozeInfo(
+        snoozed_at=source.occurred_at,
+        wake_at=wake_at,
+        preserved_priority=_payload_priority(
+            source.payload.get("priority"), DEFAULT_PRIORITY_ID
+        ),
+    )
+
+
+def reminder_in_force(events: Sequence[Event]) -> ReminderInfo | None:
+    """The reminder still standing at the end of `events`, due or not.
+
+    Same contract as `snooze_in_force`.
+    """
+    source = _live_reminder(events)
+    if source is None:
+        return None
+    wake_at = _payload_time(source.payload.get("wake_at"))
+    if wake_at is None:
+        return None
+    return ReminderInfo(
+        set_at=source.occurred_at,
+        wake_at=wake_at,
+        also_snooze=bool(source.payload.get("also_snooze", False)),
+    )
+
+
+def _live_snooze(events: Sequence[Event]) -> Event | None:
+    """The `tool.snoozed` event still standing at the end of `events`."""
     source: Event | None = None
     for event in events:
         if event.kind is EventKind.SNOOZED:
@@ -416,7 +488,7 @@ def _with_reminder_fires(events: Sequence[Event], now: datetime) -> Iterator[Eve
     wake left it: the reminder reason arms either way, and the Triage reset
     follows whether anything was still unanswered underneath.
     """
-    source = _reminder_in_force(events)
+    source = _live_reminder(events)
     fire_at = None if source is None else _payload_time(source.payload.get("wake_at"))
     if source is None or fire_at is None or fire_at > now:
         yield from events
@@ -436,7 +508,7 @@ def _with_reminder_fires(events: Sequence[Event], now: datetime) -> Iterator[Eve
         yield fire
 
 
-def _reminder_in_force(events: Sequence[Event]) -> Event | None:
+def _live_reminder(events: Sequence[Event]) -> Event | None:
     """The `tool.reminder_set` still standing at the end of `events`.
 
     A later set supersedes an earlier one; firing or cancelling ends it. Nothing
@@ -462,18 +534,16 @@ def _virtual_fire(reminder_event: Event, fire_at: datetime) -> Event:
     )
 
 
-def _apply(state: _State, event: Event, rescinded: frozenset[int] = frozenset()) -> None:
+def _apply(state: _State, event: Event, rescinded: frozenset[str] = frozenset()) -> None:
     kind = event.kind
     at = event.occurred_at
-    dismisses = kind in DISMISSAL_KINDS and id(event) not in rescinded
+    dismisses = kind in DISMISSAL_KINDS and event.natural_key not in rescinded
     taken_back = kind in DISMISSAL_KINDS and not dismisses
 
     # A rescinded done is read as if it had never been pressed, so it does not
     # place the item in the archive either.
     if kind in ARCHIVE_SORT_KINDS and not taken_back:
         state.last_tool_action_at = at
-    if kind.is_github and kind is not EventKind.ITEM_METADATA:
-        state.last_activity_at = at
 
     match kind:
         case EventKind.ITEM_CREATED:
@@ -487,6 +557,9 @@ def _apply(state: _State, event: Event, rescinded: frozenset[int] = frozenset())
             )
             if event.by_me:
                 state.participated = True
+            # Before anything can put the item on the list, so the first entry
+            # already knows the pull request is a bot's.
+            _apply_bot_entry(state, event)
             _arm_sweep(state, event)
 
         case EventKind.ITEM_METADATA:
@@ -503,8 +576,13 @@ def _apply(state: _State, event: Event, rescinded: frozenset[int] = frozenset())
                 state.participated = True
                 _my_action(state, at)
             else:
+                # Someone else spoke. In a thread I took part in that is a
+                # reply; in one I only watch it is still activity on an item
+                # that reached my list, so it returns under its own reason.
                 if state.participated:
                     _trigger(state, AttentionReason.THREAD_REPLY, at, event)
+                else:
+                    _trigger(state, AttentionReason.WATCHED_ACTIVITY, at, event)
                 if state.assigned and _is_author(state, event):
                     _trigger(state, AttentionReason.ASSIGNED, at, event)
 
@@ -515,11 +593,9 @@ def _apply(state: _State, event: Event, rescinded: frozenset[int] = frozenset())
                 _trigger(state, AttentionReason.ASSIGNED, at, event)
 
         case EventKind.REVIEW_REQUESTED:
-            state.review_requested = True
             _trigger(state, AttentionReason.REVIEW_REQUESTED, at, event)
 
         case EventKind.REVIEW_REQUEST_REMOVED:
-            state.review_requested = False
             _drop_review_request(state, _reviewer(event))
 
         case EventKind.ASSIGNED:
@@ -546,12 +622,15 @@ def _apply(state: _State, event: Event, rescinded: frozenset[int] = frozenset())
             state.is_open = True
             state.is_merged = False
             state.reopened_at = at
-            _arm_sweep(state, event)
+            _arm_sweep(state, event, rearm=True)
 
         case EventKind.ITEM_ADDED:
             state.text = event.payload.get("text", state.text)
             state.title = event.payload.get("title", state.title)
             state.url = event.payload.get("url", state.url)
+            state.added_item_type = _payload_item_type(
+                event.payload.get("item_type"), state.added_item_type
+            )
             _trigger(state, AttentionReason.MANUALLY_ADDED, at, event)
 
         case EventKind.MADE_ACTIVE:
@@ -635,6 +714,9 @@ def _apply(state: _State, event: Event, rescinded: frozenset[int] = frozenset())
                 event.payload.get("priority"), state.priority
             )
             state.priority_changed_at = at
+            # The item now has priority history, so the bot level has had its
+            # say: every reset from here lands on the configured default.
+            state.entry_priority = state.default_priority
 
 
 def _is_author(state: _State, event: Event) -> bool:
@@ -675,10 +757,9 @@ def _mark_done(state: _State, event: Event, *, by_log_order: bool = False) -> No
     event discovered afterwards outlives it, even though it happened earlier.
     """
     at = event.occurred_at
-    forward = state.watermark is None or at >= state.watermark
     state.watermark = at if state.watermark is None else max(state.watermark, at)
     state.watermark_event_at = at
-    state.watermark_seq = event.seq if by_log_order and forward else None
+    state.watermark_seq = event.seq if by_log_order else None
     state.snooze = None
     settled = state.watermark_seq
     if settled is None:
@@ -823,7 +904,47 @@ def _reviewer(event: Event) -> str | None:
     return raw.strip().lower()
 
 
-def _arm_sweep(state: _State, event: Event, *, since: datetime | None = None) -> None:
+def _apply_bot_entry(state: _State, event: Event) -> None:
+    """Land a bot-authored item at the bot level rather than the default.
+
+    Issues as well as pull requests: a bot opens both, and the level is about
+    who wrote the thing, not what shape it is.
+
+    Only when a level is marked the bot level, and only while the item has no
+    priority history — a `tool.priority_changed` anywhere in the log overrides
+    it, whichever way it went.
+
+    Only the item's first entry, too. The bot level belongs to an item first
+    tracked with no priority history, and every reset lands on the default, so
+    an item that went done and came back lands on the default like anything else.
+
+    A bot is an author GitHub marks as an app account, which the creation event
+    records, or one whose login is in the configured list for bots that are
+    plain user accounts. An item whose creation carries neither — a log written
+    before the field existed, or an item no refresh has described — is simply
+    not a bot's, and lands at the default like everything else.
+    """
+    if state.bot_priority is None:
+        return
+    is_app_account = bool(event.payload.get("author_is_bot", False))
+    if not is_app_account and not _is_bot_login(state, event.actor):
+        return
+    state.entry_priority = state.bot_priority
+    if state.priority_changed_at is None:
+        state.priority = state.bot_priority
+
+
+def _is_bot_login(state: _State, login: str | None) -> bool:
+    return bool(login) and login.lower() in state.bot_logins
+
+
+def _arm_sweep(
+    state: _State,
+    event: Event,
+    *,
+    since: datetime | None = None,
+    rearm: bool = False,
+) -> None:
     """Arm the exclusive sweep: open in an exclusive repo, and not mine.
 
     `event` is what arms it — the item's creation, its reopen, or the repo
@@ -831,15 +952,25 @@ def _arm_sweep(state: _State, event: Event, *, since: datetime | None = None) ->
     against. `since` is where the waiting clock starts, which for a repo that
     only just became exclusive is still the item's creation.
 
+    `rearm` moves the clock to this event when a sweep is already standing,
+    which is what a reopen does: the clock runs from the most recent reopen, and
+    a rescinded close can leave the creation's sweep in place to be replaced.
+    A reopen is arming afresh, so it reads the configuration as it stands today:
+    a repository that has since been removed reads external, and a reopen in it
+    raises nothing.
+
     Deliberately ignores my-action cutoff. It respects only the dismissal
     watermark, because closing or marking done are the only things that answer it.
     """
-    if state.repo_kind is not RepoKind.EXCLUSIVE or state.is_mine or not state.is_open:
+    kind = state.live_repo_kind if rearm else state.repo_kind
+    if kind is not RepoKind.EXCLUSIVE or state.is_mine or not state.is_open:
         return
     if not _after_watermark(state, event):
         return
     if any(p.reason is AttentionReason.EXCLUSIVE_SWEEP for p in state.triggers):
-        return
+        if not rearm:
+            return
+        _drop(state, AttentionReason.EXCLUSIVE_SWEEP)
     state.add_trigger(
         _Pending(
             Trigger(
@@ -852,14 +983,23 @@ def _arm_sweep(state: _State, event: Event, *, since: datetime | None = None) ->
 
 
 def _payload_time(raw: object) -> datetime | None:
+    """An instant from a payload, always timezone-aware.
+
+    A value without an offset is read as UTC, the way the store reads a stored
+    timestamp. A naive one reaching the comparisons below would fail every
+    projection of the item, not just this field.
+    """
+    moment: datetime | None = None
     if isinstance(raw, datetime):
-        return raw
-    if isinstance(raw, str):
+        moment = raw
+    elif isinstance(raw, str):
         try:
-            return datetime.fromisoformat(raw)
+            moment = datetime.fromisoformat(raw)
         except ValueError:
             return None
-    return None
+    if moment is None:
+        return None
+    return moment if moment.tzinfo is not None else moment.replace(tzinfo=timezone.utc)
 
 
 def _payload_item_type(raw: object, fallback: ItemType | None) -> ItemType | None:
@@ -884,12 +1024,13 @@ def _payload_repo_kind(raw: object) -> RepoKind | None:
     return None
 
 
-def _payload_priority(raw: object, fallback: Priority) -> Priority:
-    if isinstance(raw, Priority):
-        return raw
-    if isinstance(raw, str):
-        try:
-            return Priority(raw)
-        except ValueError:
-            return fallback
+def _payload_priority(raw: object, fallback: str) -> str:
+    """The level identifier a payload names, whatever the configuration says.
+
+    Deliberately unvalidated: an identifier belonging to a level I have since
+    removed is kept exactly as written, and reads as the default only where the
+    projection is displayed. Nothing in the log is ever rewritten.
+    """
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
     return fallback

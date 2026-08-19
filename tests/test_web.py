@@ -20,10 +20,20 @@ import pytest
 import uvicorn
 
 from oss_dashboard.bus import Bus
-from oss_dashboard.config import Config
+from oss_dashboard.config import Config, PriorityLevel
 from oss_dashboard.evaluate import Projection
-from oss_dashboard.events import AttentionReason, ItemState, Priority, RepoKind
+from oss_dashboard.events import (
+    AttentionReason,
+    Event,
+    EventKind,
+    ItemIdentity,
+    ItemState,
+    ItemType,
+    RepoKind,
+    utcnow,
+)
 from oss_dashboard.routing import GitHubRef, route
+from oss_dashboard.runs import RunOutcome, RunReport
 from oss_dashboard.service import Service
 from oss_dashboard.snooze import local_timezone
 from oss_dashboard.store import Store
@@ -125,6 +135,61 @@ async def test_pages_are_never_cached(web: Harness) -> None:
 
 
 @pytest.mark.anyio
+async def test_the_list_fragment_is_the_list_the_page_rendered(web: Harness) -> None:
+    """What a reopened stream re-reads: the same fragment, under the same filters."""
+    web.service.add_manual_item("on the list")
+    filed = web.service.add_manual_item("filed away")
+    web.service.mark_done(filed.item_id)
+
+    async with client(web) as http:
+        fragment = await http.get("/list")
+        assert 'id="list"' in fragment.text
+        assert "<html" not in fragment.text
+        assert "on the list" in fragment.text
+        assert "filed away" not in fragment.text
+
+        archive = (await http.get("/list", params={"state": "done"})).text
+        assert "filed away" in archive
+        assert "on the list" not in archive
+
+        assert 'id="list-wrap"' in (await http.get("/")).text
+
+
+@pytest.mark.anyio
+async def test_fragments_are_never_cached(web: Harness) -> None:
+    """A cached fragment would answer for a row the log has already moved."""
+    item = web.service.add_manual_item("fresh please")
+    async with client(web) as http:
+        for path, params in (
+            ("/list", {}),
+            ("/log/feed", {}),
+            ("/items/modal", {"id": item.item_id}),
+            ("/items/history", {"id": item.item_id}),
+            ("/api/resolve", {"q": "#1"}),
+            ("/settings/priorities/confirm-remove", {"id": "low"}),
+        ):
+            response = await http.get(path, params=params)
+            assert response.status_code == 200, path
+            assert response.headers["cache-control"] == "no-store", path
+
+
+@pytest.mark.anyio
+async def test_the_refresh_control_is_the_same_on_every_page(web: Harness) -> None:
+    """One button and one panel, shared chrome rather than a per-page override."""
+    async with client(web) as http:
+        for path in ("/", "/log", "/settings"):
+            page = (await http.get(path)).text
+            for marker in (
+                'id="refresh"',
+                'id="ratelimit"',
+                'id="log-body"',
+                'id="log-dismiss"',
+                'data-unavailable="1"',  # no integration is wired up here
+            ):
+                assert marker in page, f"{marker} missing from {path}"
+
+
+@pytest.mark.anyio
 async def test_main_list_shows_only_active_items(web: Harness) -> None:
     active = web.service.add_manual_item("still waiting on me")
     done = web.service.add_manual_item("already handled")
@@ -157,7 +222,7 @@ async def test_a_snooze_filter_overrides_a_conflicting_state(web: Harness) -> No
 async def test_title_search_and_priority_filter(web: Harness) -> None:
     web.service.add_manual_item("occlusion query support")
     other = web.service.add_manual_item("wayland surface loss")
-    web.service.set_priority(other.item_id, Priority.HIGH)
+    web.service.set_priority(other.item_id, "high")
 
     async with client(web) as http:
         found = (await http.get("/?q=occlusion")).text
@@ -246,13 +311,49 @@ async def test_a_failed_add_comes_back_to_the_same_view_carrying_the_error(
         assert 'value="zzz#1"' in response.text
         assert web.service.store.item_count() == 0
 
-        # The same view survives a successful add, without the error tagging along.
+        # The same view survives a successful add, without the error tagging
+        # along. A TODO enters at the default level, so this view cannot show it
+        # and the redirect says that instead.
         added = await http.post(
             "/add",
             data={"text": "write the audit scope"},
             headers={"referer": "http://dash/?priority=high&add_error=stale"},
         )
-    assert added.headers["location"] == "/?priority=high"
+    location = added.headers["location"]
+    assert location.startswith("/?priority=high")
+    assert "add_error" not in location
+    assert "add_note=added" in location
+
+
+@pytest.mark.anyio
+async def test_an_add_the_current_view_cannot_show_says_so(web: Harness) -> None:
+    """The row arrives over SSE, and a row that does not match is never sent, so
+    nothing else would tell me the add worked."""
+    async with client(web) as http:
+        hidden = await http.post(
+            "/add",
+            data={"text": "write the audit scope"},
+            headers={**form_headers(), "referer": "http://dash/?state=done"},
+        )
+        assert hidden.json()["add_note"] == "added; not shown by the current filters"
+
+        shown = await http.post(
+            "/add",
+            data={"text": "this one is visible"},
+            headers={**form_headers(), "referer": "http://dash/"},
+        )
+        assert "add_note" not in shown.json()
+
+        # Without JavaScript the same remark rides back on the URL.
+        plain = await http.post(
+            "/add",
+            data={"text": "and a third"},
+            headers={"referer": "http://dash/?state=done"},
+        )
+        page = (await http.get(plain.headers["location"])).text
+
+    assert "not shown by the current filters" in page
+    assert web.service.store.item_count() == 3
 
 
 @pytest.mark.anyio
@@ -268,10 +369,17 @@ async def test_adding_a_github_item_fetches_nothing_without_an_integration(
 
 @dataclass
 class FetchOutcome:
-    """Stands in for `ItemFetchResult`, which this package knows nothing about."""
+    """Stands in for `ItemFetchResult`, which this package knows nothing about.
+
+    It answers `run_report` and nothing else, because that protocol is the whole
+    contract between the web layer and a fetch.
+    """
 
     ok: bool
     error: str | None = None
+
+    def run_report(self) -> RunReport:
+        return RunReport(RunOutcome(items_seen=1, error=self.error))
 
 
 def with_fetch(tmp_path: Path, outcome: object) -> tuple[Harness, list]:
@@ -285,7 +393,7 @@ def with_fetch(tmp_path: Path, outcome: object) -> tuple[Harness, list]:
     service = Service(Store(tmp_path / "data.db"), config, Bus())
     calls: list = []
 
-    async def fetch_item_fn(ref):
+    async def fetch_item_fn(ref, collector=None):
         calls.append(ref)
         if isinstance(outcome, Exception):
             raise outcome
@@ -317,6 +425,45 @@ async def test_adding_a_github_item_fetches_that_one_item(tmp_path: Path) -> Non
     assert "add_error" not in added.json()
     assert [str(ref) for ref in calls] == ["gfx-rs/wgpu#7412"]  # not the TODO
     assert web.service.store.item_count() == 2
+
+
+@pytest.mark.anyio
+async def test_a_fetch_result_that_answers_only_the_protocol_is_enough(
+    tmp_path: Path,
+) -> None:
+    """`run_report` is the whole contract, so a result with nothing else on it
+    must not be able to fail the route."""
+
+    class BareResult:
+        def run_report(self) -> RunReport:
+            return RunReport(RunOutcome(items_seen=1, items_recorded=1))
+
+    web, calls = with_fetch(tmp_path, BareResult())
+    async with client(web) as http:
+        added = await http.post(
+            "/add", data={"text": "wg#7412"}, headers=form_headers()
+        )
+
+    assert added.status_code == 200
+    assert "add_error" not in added.json()
+    assert [str(ref) for ref in calls] == ["gfx-rs/wgpu#7412"]
+    assert web.service.store.run_count() == 1
+
+
+@pytest.mark.anyio
+async def test_a_fetch_result_that_answers_nothing_at_all_is_still_a_run(
+    tmp_path: Path,
+) -> None:
+    """Not the protocol either. It still happened, so it is still recorded."""
+    web, _ = with_fetch(tmp_path, object())
+    async with client(web) as http:
+        added = await http.post(
+            "/add", data={"text": "wg#7412"}, headers=form_headers()
+        )
+
+    assert added.status_code == 200
+    assert web.service.store.run_count() == 1
+    assert web.service.store.runs()[0].ok
 
 
 @pytest.mark.anyio
@@ -389,7 +536,7 @@ async def test_priority_change(web: Harness) -> None:
                 "/items/priority", data={"item_id": item.item_id, "priority": "high"}
             )
         ).status_code == 204
-        assert web.service.projection(item.item_id).priority is Priority.HIGH
+        assert web.service.projection(item.item_id).priority == "high"
         assert "High" in (await http.get("/?group=repository")).text
         bad = await http.post(
             "/items/priority", data={"item_id": item.item_id, "priority": "urgent"}
@@ -665,6 +812,146 @@ async def test_the_reminder_reason_is_a_filter_value(tmp_path: Path) -> None:
     assert "nothing scheduled" not in selected
 
 
+@pytest.mark.anyio
+async def test_the_reminder_axis_selects_pending_reminders_in_either_state(
+    tmp_path: Path,
+) -> None:
+    """A reminder can be pending on an active item or on a done one, so the axis
+    holds both and says nothing about state."""
+    web, _ = wound(tmp_path)
+    awake = web.service.add_manual_item("active, bell set").item_id
+    asleep = done_item(web, "done, bell set")
+    web.service.add_manual_item("active, no bell")
+    done_item(web, "done, no bell")
+
+    async with client(web) as http:
+        for item_id in (awake, asleep):
+            posted = await http.post(
+                "/items/remind", data={"item_id": item_id, "preset": "0"}
+            )
+            assert posted.status_code == 204
+
+        assert 'href="?reminder=pending"' in (await http.get("/")).text
+
+        pending = (await http.get("/?state=all&reminder=pending")).text
+        none = (await http.get("/?state=all&reminder=none")).text
+        both = (await http.get("/?state=all&reminder=pending&reminder=none")).text
+
+    assert "active, bell set" in pending
+    assert "done, bell set" in pending
+    assert "active, no bell" not in pending
+    assert "done, no bell" not in pending
+
+    assert "active, no bell" in none
+    assert "done, no bell" in none
+    assert "active, bell set" not in none
+    assert "done, bell set" not in none
+
+    # Both values are alternatives, so together they constrain nothing.
+    for text in (
+        "active, bell set",
+        "done, bell set",
+        "active, no bell",
+        "done, no bell",
+    ):
+        assert text in both
+
+
+@pytest.mark.anyio
+async def test_the_reminder_axis_ands_with_state_and_snooze(tmp_path: Path) -> None:
+    """Plain AND. It never implies done, and a done item holding a reminder with
+    no pending wake is still plain done."""
+    web, _ = wound(tmp_path)
+    awake = web.service.add_manual_item("active with a bell").item_id
+    asleep = done_item(web, "done with a bell")
+
+    async with client(web) as http:
+        for item_id in (awake, asleep):
+            await http.post("/items/remind", data={"item_id": item_id, "preset": "0"})
+
+        # State still narrows, so the axis did not override it.
+        active_only = (await http.get("/?reminder=pending")).text
+        assert "active with a bell" in active_only
+        assert "done with a bell" not in active_only
+
+        done_only = (await http.get("/?state=done&reminder=pending")).text
+        assert "done with a bell" in done_only
+        assert "active with a bell" not in done_only
+
+        # A reminder is not a pending wake: the done one is plain done.
+        plain = (await http.get("/?snooze=plain_done&reminder=pending")).text
+        assert "done with a bell" in plain
+        waking = (await http.get("/?snooze=pending&reminder=pending")).text
+        assert "done with a bell" not in waking
+
+
+@pytest.mark.anyio
+async def test_the_reminder_axis_reaches_the_stream(tmp_path: Path) -> None:
+    """Each connection carries its own filters, so the axis decides the match flag."""
+    from starlette.datastructures import QueryParams
+
+    from oss_dashboard.web.sse import item_message
+    from oss_dashboard.web.templating import build_templates
+    from oss_dashboard.web.urlstate import parse_view
+
+    web, _ = wound(tmp_path)
+    item = web.service.add_manual_item("watched by two connections")
+    templates = build_templates()
+    pending = parse_view(QueryParams("reminder=pending"))
+    none = parse_view(QueryParams("reminder=none"))
+    now = web.service.now()
+
+    assert not item_message(templates, web.service, item, pending, now)["match"]
+    assert item_message(templates, web.service, item, none, now)["match"]
+
+    async with client(web) as http:
+        await http.post(
+            "/items/remind", data={"item_id": item.item_id, "preset": "0"}
+        )
+    with_bell = web.service.projection(item.item_id)
+
+    assert item_message(templates, web.service, with_bell, pending, now)["match"]
+    assert not item_message(templates, web.service, with_bell, none, now)["match"]
+
+
+@pytest.mark.anyio
+async def test_watched_activity_is_a_pill_and_a_filter_value(web: Harness) -> None:
+    item = ItemIdentity.for_github("gfx-rs", "wgpu", 596, ItemType.PR)
+    now = utcnow()
+    web.service.record_observed(
+        item,
+        [
+            Event(
+                item_id=item.item_id,
+                kind=EventKind.ITEM_CREATED,
+                occurred_at=now - timedelta(days=3),
+                natural_key="watched:created",
+                actor="alice",
+                payload={"title": "strangers are talking"},
+            ),
+            Event(
+                item_id=item.item_id,
+                kind=EventKind.COMMENT,
+                occurred_at=now - timedelta(days=1),
+                natural_key="watched:comment",
+                actor="bob",
+            ),
+        ],
+        now=now,
+    )
+    web.service.add_manual_item("nobody said anything here")
+
+    async with client(web) as http:
+        page = (await http.get("/")).text
+        selected = rendered_list((await http.get("/?reason=watched_activity")).text)
+
+    assert ">watched activity</span>" in rendered_list(page)
+    # Offered on the reason axis, not just rendered on the row.
+    assert 'href="?reason=watched_activity"' in page
+    assert "strangers are talking" in selected
+    assert "nobody said anything here" not in selected
+
+
 def _menu(rows: str, mode: str) -> str:
     """The one menu of that mode, from the opening marker to the end of the row."""
     start = rows.index(f'data-menu="{mode}"')
@@ -751,7 +1038,7 @@ def test_the_menus_select_a_time_before_a_button_applies_it() -> None:
 @pytest.mark.anyio
 async def test_history_and_item_modal_fragments(web: Harness) -> None:
     item = web.service.add_manual_item("audit scope")
-    web.service.set_priority(item.item_id, Priority.HIGH)
+    web.service.set_priority(item.item_id, "high")
     web.service.mark_done(item.item_id)
 
     async with client(web) as http:
@@ -789,15 +1076,15 @@ async def test_the_modal_omits_the_waiting_phrase_when_no_clock_runs(
 async def test_the_row_offers_every_priority_at_once(web: Harness) -> None:
     """A menu, not a cycle: with grouping on, cycling moves the row out from
     under the pointer before the second click lands."""
-    from oss_dashboard.web.display import PRIORITY_CHOICES
+    levels = web.config.priority_scheme.levels
 
     web.service.add_manual_item("pick a priority")
     async with client(web) as http:
         rows = rendered_list((await http.get("/")).text)
 
-    for priority in PRIORITY_CHOICES:
-        assert f'data-action="priority" data-priority="{priority.value}"' in rows
-    assert rows.count('data-action="priority"') == len(PRIORITY_CHOICES)
+    for level in levels:
+        assert f'data-action="priority" data-priority="{level.id}"' in rows
+    assert rows.count('data-action="priority"') == len(levels)
     # The one it is on now is ticked, so the menu says where you are.
     assert (
         '<button type="button" class="mi on" data-action="priority" '
@@ -841,7 +1128,7 @@ async def test_refresh_starts_once_and_refuses_a_second(tmp_path: Path) -> None:
     gate = asyncio.Event()
     calls = 0
 
-    async def refresh_fn() -> None:
+    async def refresh_fn(collector=None) -> None:
         nonlocal calls
         calls += 1
         await gate.wait()
@@ -879,6 +1166,30 @@ async def test_theme_write_preserves_comments_and_unknown_keys(web: Harness) -> 
     assert "keep_me = true" in written
     assert 'theme = "dark"' in written
     assert Config.load(web.path).theme.value == "dark"
+
+
+@pytest.mark.anyio
+async def test_a_write_that_failed_leaves_the_app_on_what_the_file_holds(
+    web: Harness,
+) -> None:
+    """The file is the settings. A write that could not land drops the edit
+    rather than serving a value only this process believes in."""
+    web.path.chmod(0o444)
+    try:
+        async with client(web) as http:
+            response = await http.post("/settings/theme", data={"theme": "dark"})
+            assert response.status_code == 303
+            assert "error=" in response.headers["location"]
+
+            page = (await http.get("/settings")).text
+            assert 'value="dark" checked' not in page
+            assert 'value="system" checked' in page
+            assert "data-theme" not in (await http.get("/")).text
+    finally:
+        web.path.chmod(0o644)
+
+    assert web.service.config.theme.value == "system"
+    assert 'theme = "system"' in web.path.read_text(encoding="utf-8")
 
 
 @pytest.mark.anyio
@@ -1340,6 +1651,352 @@ async def test_snooze_preset_editor_reorders_renames_and_removes(web: Harness) -
     assert "[unknown_section]" in web.path.read_text(encoding="utf-8")
 
 
+# --- priority levels ----------------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_the_settings_screen_edits_names_colours_default_and_bot(
+    web: Harness,
+) -> None:
+    async with client(web) as http:
+        response = await http.post(
+            "/settings/priorities",
+            data={
+                "name_triage": "Inbox",
+                "color_triage": "#0969da",
+                "name_high": "High",
+                "color_high": "#cf222e",
+                "name_medium": "Medium",
+                "color_medium": "#bc4c00",
+                "name_low": "Robots",
+                "color_low": "#6e7781",
+                "default": "high",
+                "bot": "low",
+                "bot_logins": "dependabot, renovate",
+            },
+        )
+        assert response.status_code == 303
+
+    reloaded = Config.load(web.path)
+    assert reloaded.priority_scheme.label("triage") == "Inbox"
+    assert reloaded.default_priority_id == "high"
+    assert reloaded.bot_priority_id == "low"
+    assert reloaded.bot_logins == ("dependabot", "renovate")
+    # Identifiers are untouched, which is what makes the rename reach the log.
+    assert [level.id for level in reloaded.priority_levels] == [
+        "triage",
+        "high",
+        "medium",
+        "low",
+    ]
+    assert "# Kept by hand." in web.path.read_text(encoding="utf-8")
+
+
+@pytest.mark.anyio
+async def test_renaming_a_level_renames_it_everywhere_including_past_items(
+    web: Harness,
+) -> None:
+    """The event stores the identifier, so a rename needs nothing rewritten: the
+    row, the menu and the history line all read the new name at once."""
+    item = web.service.add_manual_item("something")
+    web.service.set_priority(item.item_id, "high")
+
+    async with client(web) as http:
+        await http.post(
+            "/settings/priorities",
+            data={
+                "name_triage": "Triage",
+                "name_high": "Urgent",
+                "name_medium": "Medium",
+                "name_low": "Low",
+                "default": "triage",
+                "bot": "",
+                "bot_logins": "",
+            },
+        )
+        rows = rendered_list((await http.get("/")).text)
+        history = await http.get("/items/history", params={"id": item.item_id})
+
+    assert "Urgent" in rows
+    assert ">High<" not in rows
+    assert "Priority set to Urgent" in history.text
+    # Nothing in the log moved; only the name it is read under.
+    stored = [
+        event.payload.get("priority")
+        for event in web.service.history(item.item_id)
+        if event.kind.value == "tool.priority_changed"
+    ]
+    assert stored == ["high"]
+
+
+@pytest.mark.anyio
+async def test_the_pill_is_mixed_from_one_colour_against_the_theme(
+    web: Harness,
+) -> None:
+    """The colour comes from the file, so it cannot be in the stylesheet without
+    a build step. It arrives mixed against the theme tokens, never as a stored
+    pair, so the pill follows light and dark on its own."""
+    web.config.set_priority_levels([PriorityLevel("triage", "Triage", "#123456")])
+    web.service.add_manual_item("colour me")
+    async with client(web) as http:
+        rows = rendered_list((await http.get("/")).text)
+
+    assert "color:color-mix(in srgb,#123456 65%,var(--fg))" in rows
+    assert "background:color-mix(in srgb,#123456 15%,var(--canvas))" in rows
+    # Nothing writes a fixed light-theme background any more.
+    assert "background:#" not in rows
+
+
+@pytest.mark.anyio
+async def test_a_hand_written_colour_survives_a_save_that_did_not_touch_it(
+    web: Harness,
+) -> None:
+    """A colour input only speaks `#rrggbb`, so it would post black back."""
+    web.config.set_priority_levels(
+        [
+            PriorityLevel("triage", "Triage", "var(--fgColor-accent)"),
+            PriorityLevel("high", "High", "#cf222e"),
+        ]
+    )
+    web.config.save()
+
+    async with client(web) as http:
+        page = (await http.get("/settings")).text
+        assert 'type="text" name="color_triage" value="var(--fgColor-accent)"' in page
+        assert 'type="color" name="color_high" value="#cf222e"' in page
+        # The form posts back what the page put in the field.
+        await http.post(
+            "/settings/priorities",
+            data={
+                "name_triage": "Triage",
+                "color_triage": "var(--fgColor-accent)",
+                "default": "triage",
+                "bot": "",
+                "bot_logins": "",
+            },
+        )
+
+    assert Config.load(web.path).priority_levels[0].color == "var(--fgColor-accent)"
+
+
+@pytest.mark.anyio
+async def test_a_colour_that_is_really_a_stylesheet_is_refused_on_save(
+    web: Harness,
+) -> None:
+    """This lands in a `style` attribute. `;` and `url(` stop it being a colour."""
+    async with client(web) as http:
+        await http.post(
+            "/settings/priorities",
+            data={
+                "name_triage": "Triage",
+                "color_triage": "red;position:fixed;inset:0;z-index:9999",
+                "name_high": "High",
+                "name_medium": "Medium",
+                "name_low": "Low",
+                "default": "triage",
+                "bot": "",
+                "bot_logins": "",
+            },
+        )
+
+    stored = Config.load(web.path).priority_levels[0]
+    assert stored.color == "#0969da"  # the value that was already there
+
+
+@pytest.mark.anyio
+async def test_a_stored_colour_that_is_not_one_falls_back_at_render(
+    web: Harness,
+) -> None:
+    """The file is hand-editable, so the render never trusts what it holds."""
+    web.config.set_priority_levels(
+        [PriorityLevel("triage", "Triage", "red;position:fixed;inset:0")]
+    )
+    web.service.add_manual_item("colour me")
+
+    async with client(web) as http:
+        rows = rendered_list((await http.get("/")).text)
+
+    assert "position:fixed" not in rows
+    assert "color:var(--muted);background:var(--subtle)" in rows
+
+
+@pytest.mark.anyio
+async def test_adding_moving_and_the_order_of_the_filter_menu(web: Harness) -> None:
+    async with client(web) as http:
+        await http.post(
+            "/settings/priorities/add",
+            data={"name": "Needs Release", "fg": "#111111", "bg": "#eeeeee"},
+        )
+        assert [lvl.id for lvl in Config.load(web.path).priority_levels] == [
+            "triage",
+            "high",
+            "medium",
+            "low",
+            "needs-release",
+        ]
+        await http.post(
+            "/settings/priorities/move",
+            data={"id": "needs-release", "direction": "up"},
+        )
+        assert [lvl.id for lvl in Config.load(web.path).priority_levels] == [
+            "triage",
+            "high",
+            "medium",
+            "needs-release",
+            "low",
+        ]
+        page = (await http.get("/")).text
+
+    # The filter menu offers the levels in the configured order, not the order
+    # they were added and not alphabetically.
+    assert re.findall(r"\?priority=([a-z-]+)\"", page) == [
+        "triage",
+        "high",
+        "medium",
+        "needs-release",
+        "low",
+    ]
+
+
+@pytest.mark.anyio
+async def test_removing_a_level_asks_first_and_names_what_points_at_it(
+    web: Harness,
+) -> None:
+    for text in ("one", "two"):
+        item = web.service.add_manual_item(text)
+        web.service.set_priority(item.item_id, "low")
+
+    async with client(web) as http:
+        confirm = await http.get(
+            "/settings/priorities/confirm-remove", params={"id": "low"}
+        )
+        assert confirm.status_code == 200
+        assert "Remove Low?" in confirm.text
+        assert "2 items are on this level" in confirm.text
+        assert "Triage" in confirm.text  # what they will read as
+        assert 'action="/settings/priorities/remove"' in confirm.text
+        # Asking is not doing.
+        assert any(lvl.id == "low" for lvl in Config.load(web.path).priority_levels)
+
+        missing = await http.get(
+            "/settings/priorities/confirm-remove", params={"id": "nope"}
+        )
+        assert missing.status_code == 404
+
+        removed = await http.post("/settings/priorities/remove", data={"id": "low"})
+        assert removed.status_code == 303
+
+    reloaded = Config.load(web.path)
+    assert [lvl.id for lvl in reloaded.priority_levels] == ["triage", "high", "medium"]
+    # Nothing was deleted: the items still name the level they were put on.
+    assert all(
+        projection.priority == "low"
+        for projection in web.service.projections()
+        if projection.text in ("one", "two")
+    )
+
+
+@pytest.mark.anyio
+async def test_removing_the_default_names_the_level_that_takes_over(
+    web: Harness,
+) -> None:
+    """The removed level is never where the items land, so it is never named."""
+    web.config.set_default_priority("triage")
+    item = web.service.add_manual_item("on the default")
+    web.service.set_priority(item.item_id, "triage")
+
+    async with client(web) as http:
+        confirm = await http.get(
+            "/settings/priorities/confirm-remove", params={"id": "triage"}
+        )
+
+    said = " ".join(confirm.text.split())
+    assert "<strong>Triage</strong> is the default" in said
+    assert "<strong>High</strong> becomes the default" in said
+    # Where the items go, which is never the level being deleted.
+    assert "show, sort and filter as <strong>High</strong>" in said
+
+
+@pytest.mark.anyio
+async def test_removing_the_bot_level_says_no_level_will_be_the_bot_level(
+    web: Harness,
+) -> None:
+    web.config.set_bot_priority("low")
+
+    async with client(web) as http:
+        confirm = await http.get(
+            "/settings/priorities/confirm-remove", params={"id": "low"}
+        )
+        other = await http.get(
+            "/settings/priorities/confirm-remove", params={"id": "medium"}
+        )
+
+    assert "This is the bot level; no level will be the bot level." in confirm.text
+    assert "bot level" not in other.text
+    assert "is the default" not in other.text
+
+
+@pytest.mark.anyio
+async def test_an_unconfigured_level_is_refused_on_the_row_action(
+    web: Harness,
+) -> None:
+    item = web.service.add_manual_item("x")
+    async with client(web) as http:
+        response = await http.post(
+            "/items/priority", data={"item_id": item.item_id, "priority": "invented"}
+        )
+    assert response.status_code == 400
+    assert web.service.projection(item.item_id).priority == "triage"
+
+
+# --- collapsible groups -------------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_group_headers_are_collapse_controls_carrying_a_stable_key(
+    web: Harness,
+) -> None:
+    web.service.add_manual_item("first")
+    async with client(web) as http:
+        page = (await http.get("/")).text
+        by_repo = (await http.get("/?group=repository")).text
+
+    rows = rendered_list(page)
+    assert 'data-group-axis="priority"' in rows
+    assert "<button class=\"group\" type=\"button\" data-group-toggle" in rows
+    assert 'data-collapse-key="priority:triage"' in rows
+    assert 'aria-expanded="true"' in rows
+    # The count is in the header, so it shows whether or not the section is open.
+    assert '<span class="count">1</span>' in rows
+
+    # The axis is part of the key, so the same name on two axes is two sections.
+    assert 'data-group-axis="repository"' in rendered_list(by_repo)
+    assert 'data-collapse-key="repository:todo"' in rendered_list(by_repo)
+
+
+@pytest.mark.anyio
+async def test_the_collapse_state_lives_in_the_browser_not_the_url(
+    web: Harness,
+) -> None:
+    """A bookmarked filter is only a filter, so nothing about collapsing is a
+    query parameter; the browser keeps it under a key built from the axis."""
+    js = _app_js()
+    assert "localStorage.getItem(COLLAPSED_KEY)" in js
+    assert "localStorage.setItem(COLLAPSED_KEY" in js
+    assert "dataset.groupAxis" in js
+    # A row arriving over SSE must land in a collapsed section without opening
+    # it, and the section it creates must start in the remembered state.
+    assert "applyCollapsed(section)" in js
+    css = _app_css()
+    # Qualified by `.list` so it outranks the narrow layout's `display` on
+    # `.row`; without that a collapsed section shows its rows on a narrow list.
+    assert ".list .grp.collapsed > .row { display:none; }" in css
+
+    from oss_dashboard.web.urlstate import PARAM_NAMES
+
+    assert not any("collapse" in name for name in PARAM_NAMES)
+
+
 # --- SSE ----------------------------------------------------------------------
 
 
@@ -1366,7 +2023,7 @@ async def test_sse_delivers_a_rendered_row_and_refresh_progress(web: Harness) ->
         async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}") as http:
             async with http.stream("GET", "/events") as response:
                 assert response.status_code == 200
-                web.service.set_priority(item.item_id, Priority.HIGH)
+                web.service.set_priority(item.item_id, "high")
                 web.service.bus.publish(
                     _refresh_message("source_done", "notifications", 12)
                 )
@@ -1430,6 +2087,34 @@ async def test_sse_closes_its_subscription_when_the_client_goes(web: Harness) ->
     finally:
         with pytest.raises(StopAsyncIteration):
             await anext(server)
+
+
+@pytest.mark.anyio
+async def test_nothing_subscribes_until_the_stream_is_read(web: Harness) -> None:
+    """A response nobody iterates — a client that aborts during the handshake —
+    must not leave a subscription filling a queue nobody drains."""
+    from starlette.datastructures import QueryParams
+
+    from oss_dashboard.web.sse import open_stream
+    from oss_dashboard.web.templating import build_templates
+    from oss_dashboard.web.urlstate import parse_view
+
+    item = web.service.add_manual_item("stream me")
+    view = parse_view(QueryParams(""))
+
+    dropped = open_stream(build_templates(), web.service, web.service.bus, view)
+    assert web.service.bus.subscriber_count == 0
+    await dropped.aclose()
+    assert web.service.bus.subscriber_count == 0
+
+    stream = open_stream(build_templates(), web.service, web.service.bus, view)
+    frame = asyncio.ensure_future(anext(stream))
+    await asyncio.sleep(0.05)
+    assert web.service.bus.subscriber_count == 1
+    web.service.mark_done(item.item_id)
+    assert (await frame)["event"] == "item"
+    await stream.aclose()
+    assert web.service.bus.subscriber_count == 0
 
 
 @pytest.mark.anyio
@@ -1544,7 +2229,24 @@ def test_the_refresh_button_locks_itself_while_a_refresh_runs() -> None:
     assert "refreshBtn.disabled = busy;" in js
     assert "if (refreshBtn.disabled) return;" in js
     assert "setRefreshBusy(true);" in js
-    assert "if (isDone || msg.type === 'refresh_error') setRefreshBusy(false);" in js
+    # Any frame but the last one means a run is in flight, so a tab that joined
+    # one already running locks its button too, and the last frame frees it.
+    assert "setRefreshBusy(!isEnd);" in js
+    assert "function liveJoin()" in js
+
+
+def test_a_reopened_stream_rereads_what_it_missed() -> None:
+    """A reconnect cannot be replayed — the bus keeps no history and the frames
+    carry no ids — so the page re-reads the fragments it was rendered with."""
+    js = _app_js()
+    assert "source.addEventListener('open'" in js
+    assert "if (!opened) { opened = true; return; }" in js
+    assert "fetch('/list'" in js
+    assert "relist();" in js
+    assert "liveEnd();" in js
+    assert "setInterval" not in js
+    # A run may have ended while the stream was down; the next frame re-locks.
+    assert "setRefreshBusy(false);" in js
 
 
 @pytest.mark.anyio
@@ -1570,3 +2272,351 @@ async def test_a_row_that_stops_matching_is_sent_as_a_removal(web: Harness) -> N
     assert gone["match"] is False
     assert "html" not in gone
     assert web.service.store.get_item(item.item_id) is not None
+
+
+# --- the log page -------------------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_every_page_carries_the_same_three_nav_links(web: Harness) -> None:
+    async with client(web) as http:
+        for path, current in (
+            ("/", "/"),
+            ("/log", "/log"),
+            ("/settings", "/settings"),
+        ):
+            page = (await http.get(path)).text
+            for link in ('href="/"', 'href="/log"', 'href="/settings"'):
+                assert link in page
+            assert f'<a href="{current}" aria-current="page">' in page
+
+
+@pytest.mark.anyio
+async def test_the_log_page_renders_with_nothing_recorded(web: Harness) -> None:
+    async with client(web) as http:
+        response = await http.get("/log")
+    assert response.status_code == 200
+    assert "Nothing here yet" in response.text
+
+
+@pytest.mark.anyio
+async def test_the_log_page_shows_a_run_and_the_actions_around_it(
+    web: Harness,
+) -> None:
+    from oss_dashboard.routing import route as route_input
+    from oss_dashboard.runs import RunKind, RunOutcome, begin_run, finish_run
+
+    added = route_input("wg#7412", web.config)
+    web.service.add_github_item(added)
+    start = begin_run(web.service.store, RunKind.REFRESH)
+    finish_run(
+        web.service.store,
+        start,
+        viewer="me",
+        outcome=RunOutcome(items_seen=44, items_recorded=44, rate_limit={"remaining": 4812}),
+    )
+
+    async with client(web) as http:
+        page = (await http.get("/log")).text
+
+    assert 'class="entry run"' in page
+    assert "nothing changed" in page
+    assert "44 items unchanged · rate limit 4,812 remaining" in page
+    assert ">You<" in page
+    assert "added 1" in page
+
+
+@pytest.mark.anyio
+async def test_a_failed_run_says_so_without_expanding(web: Harness) -> None:
+    from oss_dashboard.runs import RunKind, RunOutcome, begin_run, finish_run
+
+    start = begin_run(web.service.store, RunKind.REFRESH)
+    finish_run(web.service.store, start, outcome=RunOutcome(error="bad credentials"))
+
+    async with client(web) as http:
+        page = (await http.get("/log")).text
+
+    assert 'class="entry run failed"' in page
+    assert "failed — bad credentials" in page
+
+
+@pytest.mark.anyio
+async def test_a_failed_run_that_wrote_events_still_renders_its_diff(
+    web: Harness,
+) -> None:
+    """The refresh fell over half way; what it had already read is real."""
+    from oss_dashboard.events import EventKind, ItemIdentity, ItemType
+    from oss_dashboard.runs import RunKind, begin_run, finish_run
+
+    from conftest import ev
+
+    item = ItemIdentity.for_github("gfx-rs", "wgpu", 7412, ItemType.PR)
+    web.service.store.ensure_item(item)
+    start = begin_run(web.service.store, RunKind.REFRESH)
+    web.service.record_observed(
+        item,
+        [
+            ev(item, EventKind.ITEM_CREATED, utcnow(), actor="alice", title="Half read"),
+            ev(item, EventKind.REVIEW_REQUESTED, utcnow(), actor="alice"),
+        ],
+        collector=start.collector,
+    )
+    finish_run(
+        web.service.store, start, outcome=RunOutcome(error="the network went away")
+    )
+
+    async with client(web) as http:
+        page = (await http.get("/log")).text
+
+    assert 'class="entry run failed"' in page
+    assert "the network went away" in page
+    assert "Half read" in page
+    assert "Became active" in page
+    assert "Nothing was read and nothing changed." not in page
+
+
+@pytest.mark.anyio
+async def test_a_log_entry_links_the_item_into_the_list(web: Harness) -> None:
+    """The reference goes to the row; only the mark beside it leaves for GitHub."""
+    from oss_dashboard.events import EventKind, ItemIdentity, ItemType
+    from oss_dashboard.runs import RunKind, RunOutcome, begin_run, finish_run
+
+    from conftest import ev
+
+    item = ItemIdentity.for_github("gfx-rs", "wgpu", 7412, ItemType.PR)
+    web.service.store.ensure_item(item)
+    start = begin_run(web.service.store, RunKind.REFRESH)
+    web.service.record_observed(
+        item,
+        [
+            ev(item, EventKind.ITEM_CREATED, utcnow(), actor="alice", title="Queries"),
+            ev(item, EventKind.REVIEW_REQUESTED, utcnow(), actor="alice"),
+        ],
+        collector=start.collector,
+    )
+    finish_run(web.service.store, start, outcome=RunOutcome(items_seen=1))
+
+    async with client(web) as http:
+        page = (await http.get("/log")).text
+
+    assert 'href="/#item-gh%3Agfx-rs%2Fwgpu%237412"' in page
+    assert 'href="https://github.com/gfx-rs/wgpu/issues/7412"' in page
+    assert 'aria-label="Open on GitHub"' in page
+    # The reference itself must not be the way out to github.com any more.
+    assert '<a class="ref" href="https://github.com' not in page
+
+
+@pytest.mark.anyio
+async def test_a_log_entry_links_where_the_item_is_now(web: Harness) -> None:
+    """The run left it active; I have filed it since. The link follows it."""
+    from oss_dashboard.events import EventKind, ItemIdentity, ItemType
+    from oss_dashboard.runs import RunKind, RunOutcome, begin_run, finish_run
+
+    from conftest import ev
+
+    item = ItemIdentity.for_github("gfx-rs", "wgpu", 7412, ItemType.PR)
+    web.service.store.ensure_item(item)
+    start = begin_run(web.service.store, RunKind.REFRESH)
+    web.service.record_observed(
+        item,
+        [
+            ev(item, EventKind.ITEM_CREATED, utcnow(), actor="alice", title="Queries"),
+            ev(item, EventKind.REVIEW_REQUESTED, utcnow(), actor="alice"),
+        ],
+        collector=start.collector,
+    )
+    finish_run(web.service.store, start, outcome=RunOutcome(items_seen=1))
+    web.service.mark_done(item.item_id)
+
+    async with client(web) as http:
+        page = (await http.get("/log")).text
+        listing = (await http.get("/?state=done")).text
+
+    assert 'href="/?state=done#item-gh%3Agfx-rs%2Fwgpu%237412"' in page
+    assert 'href="/#item-gh%3Agfx-rs%2Fwgpu%237412"' not in page
+    assert 'id="item-gh:gfx-rs/wgpu#7412"' in listing
+
+
+@pytest.mark.anyio
+async def test_a_failed_run_that_wrote_nothing_says_exactly_that(
+    web: Harness,
+) -> None:
+    from oss_dashboard.runs import RunKind, begin_run, finish_run
+
+    start = begin_run(web.service.store, RunKind.REFRESH)
+    finish_run(web.service.store, start, outcome=RunOutcome(error="bad credentials"))
+
+    async with client(web) as http:
+        page = (await http.get("/log")).text
+
+    assert "Nothing was read and nothing changed." in page
+
+
+@pytest.mark.anyio
+async def test_a_run_entry_says_what_each_source_did(web: Harness) -> None:
+    """The document asks for it, and a source that failed must be visible."""
+    from oss_dashboard.runs import RunKind, SourceReport, begin_run, finish_run
+
+    start = begin_run(web.service.store, RunKind.REFRESH)
+    finish_run(
+        web.service.store,
+        start,
+        outcome=RunOutcome(
+            sources=(
+                SourceReport(name="notifications", count=3, detail="3 threads"),
+                SourceReport(
+                    name="exclusive_pulls",
+                    ok=False,
+                    error="HTTP 502",
+                ),
+                SourceReport(
+                    name="assigned", count=9, detail="9 items", incomplete=True
+                ),
+            ),
+            items_seen=12,
+            items_recorded=12,
+        ),
+    )
+
+    async with client(web) as http:
+        page = (await http.get("/log")).text
+
+    assert "notifications — 3 threads" in page
+    assert "exclusive_pulls — failed: HTTP 502" in page
+    assert 'class="src bad"' in page
+    assert "assigned — 9 items (incomplete" in page
+    assert 'class="src warn"' in page
+
+
+@pytest.mark.anyio
+async def test_the_feed_fragment_matches_the_page(web: Harness) -> None:
+    """The page swaps this in when a run ends, so the two must agree."""
+    async with client(web) as http:
+        page = (await http.get("/log")).text
+        fragment = (await http.get("/log/feed")).text
+    assert fragment.strip() in page
+    assert "<html" not in fragment
+
+
+@pytest.mark.anyio
+async def test_the_log_page_pages_with_an_older_link(web: Harness) -> None:
+    from oss_dashboard.runs import RunKind, RunOutcome, begin_run, finish_run
+
+    from oss_dashboard.web.routes import LOG_PAGE_SIZE
+
+    for _ in range(LOG_PAGE_SIZE + 1):
+        start = begin_run(web.service.store, RunKind.REFRESH)
+        finish_run(web.service.store, start, outcome=RunOutcome())
+
+    async with client(web) as http:
+        first = (await http.get("/log")).text
+        second = (await http.get(f"/log?offset={LOG_PAGE_SIZE}")).text
+
+    assert f'href="/log?offset={LOG_PAGE_SIZE}"' in first
+    assert first.count('class="entry run"') == LOG_PAGE_SIZE
+    assert second.count('class="entry run"') == 1
+    assert 'href="/log?offset=' not in second
+
+
+@pytest.mark.anyio
+async def test_a_refresh_is_recorded_as_a_run(tmp_path: Path) -> None:
+    config = Config.defaults(tmp_path / "config.toml")
+    service = Service(Store(tmp_path / "data.db"), config, Bus())
+
+    async def refresh_fn(collector=None) -> None:
+        return None
+
+    app = create_app(service, refresh_fn=refresh_fn)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://dash"
+    ) as http:
+        await http.post("/refresh")
+        await app.state.refresh_task
+
+    runs = service.store.runs()
+    assert len(runs) == 1
+    assert runs[0].kind.value == "refresh"
+    assert runs[0].ok
+
+
+@pytest.mark.anyio
+async def test_a_refresh_that_raised_is_recorded_with_its_error(tmp_path: Path) -> None:
+    config = Config.defaults(tmp_path / "config.toml")
+    service = Service(Store(tmp_path / "data.db"), config, Bus())
+
+    async def refresh_fn(collector=None) -> None:
+        raise RuntimeError("the network went away")
+
+    app = create_app(service, refresh_fn=refresh_fn)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://dash"
+    ) as http:
+        await http.post("/refresh")
+        await app.state.refresh_task
+
+    runs = service.store.runs()
+    assert len(runs) == 1
+    assert not runs[0].ok
+    assert "the network went away" in runs[0].outcome.error
+
+
+@pytest.mark.anyio
+async def test_the_fetch_behind_the_add_field_is_recorded_as_a_run(
+    tmp_path: Path,
+) -> None:
+    web, _ = with_fetch(tmp_path, FetchOutcome(ok=True))
+    async with client(web) as http:
+        await http.post("/add", data={"text": "wg#7412"}, headers=form_headers())
+
+    runs = web.service.store.runs()
+    assert len(runs) == 1
+    assert runs[0].kind.value == "item_fetch"
+    # The add is my action, so it is outside the span the fetch wrote.
+    assert runs[0].seq_from == 1
+    assert runs[0].seq_to == 1
+
+
+@pytest.mark.anyio
+async def test_a_fetch_that_raised_is_recorded_with_its_error(tmp_path: Path) -> None:
+    web, _ = with_fetch(tmp_path, RuntimeError("no token"))
+    async with client(web) as http:
+        await http.post("/add", data={"text": "wg#7412"}, headers=form_headers())
+
+    runs = web.service.store.runs()
+    assert len(runs) == 1
+    assert "no token" in runs[0].outcome.error
+
+
+@pytest.mark.anyio
+async def test_the_cluster_window_is_editable_from_the_settings_page(
+    web: Harness,
+) -> None:
+    async with client(web) as http:
+        assert 'name="cluster_window_minutes"' in (await http.get("/settings")).text
+        response = await http.post(
+            "/settings/log", data={"cluster_window_minutes": "25"}
+        )
+        assert response.status_code == 303
+        assert 'value="25"' in (await http.get("/settings")).text
+
+    written = web.path.read_text(encoding="utf-8")
+    assert "cluster_window_minutes = 25" in written
+    assert "# Kept by hand. This comment must survive every settings write." in written
+
+
+@pytest.mark.anyio
+async def test_a_bad_cluster_window_is_refused(web: Harness) -> None:
+    async with client(web) as http:
+        response = await http.post(
+            "/settings/log", data={"cluster_window_minutes": "-4"}
+        )
+    assert response.status_code == 303
+    assert "error=" in response.headers["location"]
+
+
+def test_the_log_page_replaces_its_feed_when_a_run_ends() -> None:
+    """No polling and no second SSE topic: one fetch of the fragment."""
+    js = _app_js()
+    assert "fetch('/log/feed'" in js
+    assert "liveEnd();" in js
+    assert "setInterval" not in js

@@ -29,19 +29,16 @@ from typing import Any, Self
 __all__ = [
     "ARCHIVE_SORT_KINDS",
     "DISMISSAL_KINDS",
-    "GITHUB_ACTION_KINDS",
     "IN_TOOL_ACTION_KINDS",
-    "PRIORITY_ORDER",
     "REMINDER_ENDING_KINDS",
     "SNOOZE_ENDING_KINDS",
-    "TRIGGERING_KINDS",
     "AttentionReason",
     "Event",
     "EventKind",
     "ItemIdentity",
     "ItemState",
     "ItemType",
-    "Priority",
+    "PriorityId",
     "RepoKind",
     "github_event",
     "github_natural_key",
@@ -77,20 +74,12 @@ class RepoKind(StrEnum):
     TODO = "todo"
 
 
-class Priority(StrEnum):
-    TRIAGE = "triage"
-    HIGH = "high"
-    MEDIUM = "medium"
-    LOW = "low"
-
-
-#: Sort order for priority; Triage sorts highest.
-PRIORITY_ORDER: dict[Priority, int] = {
-    Priority.TRIAGE: 0,
-    Priority.HIGH: 1,
-    Priority.MEDIUM: 2,
-    Priority.LOW: 3,
-}
+#: A priority is the identifier of a configured level, carried as a plain string.
+#: The log stores identifiers and nothing else, so renaming a level renames it
+#: everywhere and an identifier no level claims any more is still readable. Names,
+#: colours and sort order are resolved against the configuration at the point the
+#: projection is consumed, never here.
+PriorityId = str
 
 
 class ItemState(StrEnum):
@@ -105,6 +94,7 @@ class AttentionReason(StrEnum):
     ASSIGNED = "assigned"
     MENTIONED = "mentioned"
     THREAD_REPLY = "thread_reply"
+    WATCHED_ACTIVITY = "watched_activity"
     MANUALLY_ADDED = "manually_added"
     REMINDER = "reminder"
     EXCLUSIVE_SWEEP = "exclusive_sweep"
@@ -147,18 +137,6 @@ class EventKind(StrEnum):
     def is_tool(self) -> bool:
         return self.value.startswith("tool.")
 
-
-#: Events which, when performed by me, answer every outstanding attention reason
-#: except the exclusive sweep.
-GITHUB_ACTION_KINDS: frozenset[EventKind] = frozenset(
-    {
-        EventKind.COMMENT,
-        EventKind.REVIEW,
-        EventKind.PUSHED,
-        EventKind.CLOSED,
-        EventKind.MERGED,
-    }
-)
 
 #: Actions I took in this tool. ``tool.synthetic_done`` is deliberately absent:
 #: the tool wrote it, I did not.
@@ -226,23 +204,6 @@ REMINDER_ENDING_KINDS: frozenset[EventKind] = frozenset(
         EventKind.REMINDER_CANCELLED,
     }
 )
-
-#: Event kinds that can contribute an attention reason. The exclusive sweep is
-#: not here: it is a standing condition, not an event.
-TRIGGERING_KINDS: frozenset[EventKind] = frozenset(
-    {
-        EventKind.COMMENT,
-        EventKind.REVIEW,
-        EventKind.REVIEW_REQUESTED,
-        EventKind.ASSIGNED,
-        EventKind.MENTIONED,
-        EventKind.PUSHED,
-        EventKind.ITEM_ADDED,
-        EventKind.MADE_ACTIVE,
-        EventKind.REMINDER_FIRED,
-    }
-)
-
 
 def github_natural_key(kind: EventKind, node_id: str) -> str:
     """Natural key for observed GitHub activity: kind plus the GraphQL node id.
@@ -349,10 +310,6 @@ class Event:
 
     def with_seq(self, seq: int, recorded_at: datetime) -> Event:
         return replace(self, seq=seq, recorded_at=recorded_at)
-
-    @property
-    def sort_key(self) -> tuple[datetime, int]:
-        return (self.occurred_at, self.seq if self.seq is not None else 0)
 
 
 def github_event(

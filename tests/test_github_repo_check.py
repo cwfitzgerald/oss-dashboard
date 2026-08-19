@@ -19,11 +19,7 @@ WGPU = ("gfx-rs", "wgpu")
 @pytest.fixture
 def transport() -> fake.FakeTransport:
     built = fake.FakeTransport()
-    built.repositories[WGPU] = {
-        "id": "R_wgpu",
-        "nameWithOwner": "gfx-rs/wgpu",
-        "isArchived": False,
-    }
+    built.repositories[WGPU] = {"id": "R_wgpu", "nameWithOwner": "gfx-rs/wgpu"}
     return built
 
 
@@ -39,20 +35,7 @@ def test_a_repository_that_is_there_comes_back_as_github_spells_it(
     assert result.outcome is RepoCheck.EXISTS
     assert result.exists
     assert result.name_with_owner == "gfx-rs/wgpu"
-    assert result.is_archived is False
     assert result.error is None
-
-
-def test_an_archived_repository_still_exists(transport: fake.FakeTransport) -> None:
-    transport.repositories[WGPU] = {
-        "id": "R_wgpu",
-        "nameWithOwner": "gfx-rs/wgpu",
-        "isArchived": True,
-    }
-    result = check(transport, *WGPU)
-
-    assert result.exists
-    assert result.is_archived is True
 
 
 def test_a_repository_github_has_never_heard_of_is_not_found(
