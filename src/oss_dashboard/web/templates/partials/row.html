@@ -14,7 +14,7 @@
   {% endif %}
   <span class="type">{{ icon(ic.name, ic.css) }}</span>
   <div class="main">
-    <a class="title" data-open-item href="{{ href or '#' }}"{% if href %} target="_blank" rel="noopener"{% endif %}>{{ item_title(item) }}</a>
+    <a class="title" data-open-item href="{{ href or '#' }}"{% if href %} target="_blank" rel="noopener"{% endif %}>{{ item_title(item) }}</a>{% if href %}<button class="copybtn" type="button" data-copy="{{ href }}" title="Copy URL" aria-label="Copy URL">{{ icon("copy", "sm glyph") }}{{ icon("done", "sm check") }}</button>{% endif %}
     <div class="meta">
       {# One unbroken token: only the repository half is a link. #}
       <span>{% if repo_filter %}<a class="ref" href="?{{ toggle_query(view, 'repo', repo_filter) }}" title="Filter by {{ 'external one-offs' if repo_filter == EXTERNAL_REPOSITORY_BUCKET else item.identity.full_name }}">{{ item.identity.full_name }}</a>#{{ item.identity.number }}{% else %}{{ item_reference(item) }}{% endif %}</span>

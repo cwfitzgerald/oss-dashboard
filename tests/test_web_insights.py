@@ -974,8 +974,10 @@ async def test_seeded_rows_render_their_court_clock_note_and_badge(
     assert '<span class="wclock warn">12d</span>' in body
     # An author wait is never coloured: the project does not owe that one.
     assert '<span class="wclock ">5d</span>' in body
-    # The title links to the pull request on GitHub, and nowhere else.
+    # The title links to the pull request on GitHub, and nowhere else; the
+    # copy button beside it carries the same URL.
     assert 'href="https://github.com/gfx-rs/wgpu/pull/1"' in body
+    assert 'data-copy="https://github.com/gfx-rs/wgpu/pull/1"' in body
 
 
 @pytest.mark.anyio
@@ -2502,6 +2504,8 @@ async def test_a_snapshot_row_wears_the_week_it_names(web: Harness) -> None:
     assert '<span class="court author">author</span>' in rows["23"]
     assert '<span class="court reviewer">reviewer</span>' in rows["20"]
     assert '<span class="wclock bad">21d</span>' in rows["20"]
+    # History or not, the title keeps its copy button.
+    assert 'data-copy="https://github.com/gfx-rs/wgpu/pull/20"' in rows["20"]
     # A wait that ended inside the week says when; one still running says where
     # it was read.
     assert f"wait ended {format_stamp(ago(days=28))}" in rows["20"]

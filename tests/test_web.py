@@ -479,6 +479,32 @@ async def test_a_draft_row_wears_the_muted_draft_octicon(web: Harness) -> None:
     assert ".type .draft { fill:var(--muted); }" in _app_css()
 
 
+@pytest.mark.anyio
+async def test_a_github_title_carries_a_copy_button_and_a_todo_does_not(
+    web: Harness,
+) -> None:
+    """The button sits to the right of the title and holds the item's URL;
+    a TODO has no URL, so it has no button."""
+    _observed_pull_request(web, 7331, "alice")
+    web.service.add_manual_item("write the audit scope")
+
+    async with client(web) as http:
+        rows = rendered_list((await http.get("/")).text)
+
+    row = _one_row(rows, "pr 7331")
+    # The same URL the title links: the /issues form until a refresh records
+    # the real one, which GitHub redirects either way.
+    assert 'data-copy="https://github.com/gfx-rs/wgpu/issues/7331"' in row
+    assert row.index('class="title"') < row.index("data-copy=")
+    assert rows.count('class="copybtn"') == 1
+
+    # The page writes the clipboard itself and swaps to the check for a moment.
+    assert "navigator.clipboard.writeText" in _app_js()
+    css = _app_css()
+    assert ".copybtn .check { display:none; }" in css
+    assert ".copybtn.copied .check { display:block; fill:var(--success); }" in css
+
+
 # --- unread -------------------------------------------------------------------
 
 
@@ -2659,6 +2685,8 @@ async def test_the_log_page_shows_a_run_and_the_actions_around_it(
     assert "44 items unchanged · rate limit 4,812 remaining" in page
     assert ">You<" in page
     assert "added 1" in page
+    # The item line carries the same copy button as the main list.
+    assert 'data-copy="https://github.com/gfx-rs/wgpu/issues/7412"' in page
 
 
 @pytest.mark.anyio

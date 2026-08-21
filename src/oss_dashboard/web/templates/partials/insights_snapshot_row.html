@@ -12,7 +12,7 @@
     {% endif %}
   </span>
   <div class="main">
-    <a class="title" href="https://github.com/{{ repo.full_name }}/pull/{{ pr.number }}" target="_blank" rel="noopener">{{ pr.title }}</a>
+    <a class="title" href="https://github.com/{{ repo.full_name }}/pull/{{ pr.number }}" target="_blank" rel="noopener">{{ pr.title }}</a><button class="copybtn" type="button" data-copy="https://github.com/{{ repo.full_name }}/pull/{{ pr.number }}" title="Copy URL" aria-label="Copy URL">{{ icon("copy", "sm glyph") }}{{ icon("done", "sm check") }}</button>
     <div class="meta">
       <span>#{{ pr.number }} opened {{ format_days(now - pr.created_at) }} ago by</span>
       <span class="byline">

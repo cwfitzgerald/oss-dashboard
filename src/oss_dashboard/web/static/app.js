@@ -308,6 +308,19 @@
     openModal('/items/modal?id=' + encodeURIComponent(itemId));
   });
 
+  // The copy button: the URL onto the clipboard, the check for a moment after.
+  document.addEventListener('click', async (event) => {
+    const button = event.target.closest('[data-copy]');
+    if (!button) return;
+    try {
+      await navigator.clipboard.writeText(button.dataset.copy);
+    } catch {
+      return;
+    }
+    button.classList.add('copied');
+    setTimeout(() => button.classList.remove('copied'), 1500);
+  });
+
   // ---------- modal ---------------------------------------------------------
   const scrim = $('#scrim');
   const modal = $('#modal');

@@ -48,7 +48,7 @@ The chart is interactive: a tooltip follows the pointer showing the week, every 
 
 ## The list
 
-Default view: ready PRs, sorted by longest current wait; a sort axis offers newest and oldest instead. Each row is the two-line shape the dashboard uses. Line one is the title. Line two reads the way GitHub's PR list does — `#N opened 24d ago by author`, with the author's avatar beside the name — plus a short note of why it waits where it does. On the right: the approved badge when it applies, the assignee as avatar plus name (`unassigned` in the danger color when there is none — a PR nobody shepherds should pop), a one-word waiting-for pill (`reviewer` / `author`), and the wait clock.
+Default view: ready PRs, sorted by longest current wait; a sort axis offers newest and oldest instead. Each row is the two-line shape the dashboard uses. Line one is the title. A small copy button follows the title and puts the PR's github.com URL on the clipboard. Line two reads the way GitHub's PR list does — `#N opened 24d ago by author`, with the author's avatar beside the name — plus a short note of why it waits where it does. On the right: the approved badge when it applies, the assignee as avatar plus name (`unassigned` in the danger color when there is none — a PR nobody shepherds should pop), a one-word waiting-for pill (`reviewer` / `author`), and the wait clock.
 
 Author and assignee names are colored by write access: green with write access, yellow without, muted when unknown. Avatars come from GitHub's CDN at render time and are not stored.
 

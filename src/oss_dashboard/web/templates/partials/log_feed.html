@@ -11,6 +11,7 @@
 {% if gh %}<a class="gh" href="{{ gh }}" target="_blank" rel="noopener" title="Open on GitHub" aria-label="Open on GitHub">{{ icon("mark-github", "sm") }}</a>{% endif %}
 </span>
 {% endmacro %}
+{% macro copy_button(url) %}{% if url %}<button class="copybtn" type="button" data-copy="{{ url }}" title="Copy URL" aria-label="Copy URL">{{ icon("copy", "sm glyph") }}{{ icon("done", "sm check") }}</button>{% endif %}{% endmacro %}
 {% set ns = namespace(day=None) %}
 {% for entry in page.entries %}
 {% set day = day_label(entry.at) %}
@@ -57,7 +58,7 @@
       <div class="item">
         <span class="type">{{ icon(glyph.name, "sm " ~ glyph.css) }}</span>
         {{ item_ident(target, item_reference(change.item)) }}
-        <span class="name">{{ item_title(change.item) }}</span>
+        <span class="name">{{ item_title(change.item) }}</span>{{ copy_button(item_href(target)) }}
         <span class="did {{ change_detail_class(change) }}">— {{ change_detail(change) }}</span>
       </div>
       {% endfor %}
@@ -100,7 +101,7 @@
       <span class="verb">{{ cluster_verb(line.event, priorities) }}</span><span class="dash">—</span>
       {% if line.item %}
       {{ item_ident(line.item, item_reference(line.item)) }}
-      <span class="name">{{ item_title(line.item) }}</span>
+      <span class="name">{{ item_title(line.item) }}</span>{{ copy_button(item_href(line.item)) }}
       {% else %}
       <span class="ref">{{ line.item_id }}</span>
       {% endif %}
