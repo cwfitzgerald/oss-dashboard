@@ -4,18 +4,21 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from conftest import at
+from conftest import at, ev, pr
 
+from oss_dashboard.events import EventKind as LogEventKind
 from oss_dashboard.insights.models import (
     FORCE_PUSH_KEY_PREFIX,
     REPAIRED_STATE_KINDS,
     EventKind,
+    FetchBound,
     PrSnapshot,
     PrState,
     RepoFetchState,
     TimelineEvent,
 )
 from oss_dashboard.insights.store import InsightsStore
+from oss_dashboard.storage import storage_report
 from oss_dashboard.store import MIGRATIONS, SCHEMA, Store
 
 REPO = "gfx-rs/wgpu"
@@ -319,6 +322,40 @@ def test_repo_state_roundtrip(store: Store) -> None:
     )
     insights.set_repo_state("GFX-RS/wgpu", full)
     assert insights.repo_state(REPO) == full
+
+
+def test_the_fetch_bound_and_the_depth_it_reached_round_trip(store: Store) -> None:
+    """Both are read on the next press, so both have to survive a restart."""
+    insights = InsightsStore(store)
+    bounded = RepoFetchState(
+        backfill_done=True,
+        bound=FetchBound.FIVE_YEARS,
+        backfill_cutoff=at(days=1800),
+    )
+    insights.set_repo_state(REPO, bounded)
+    assert insights.repo_state(REPO) == bounded
+
+    # All time is the absence of a bound, and no cutoff stopped that walk.
+    unbounded = RepoFetchState(backfill_done=True)
+    insights.set_repo_state(REPO, unbounded)
+    stored = insights.repo_state(REPO)
+    assert stored == unbounded
+    assert stored is not None and stored.bound is None
+
+
+def test_a_stored_bound_this_build_cannot_read_is_all_time(store: Store) -> None:
+    """A row a later build wrote must not make the whole state unreadable."""
+    insights = InsightsStore(store)
+    insights.set_repo_state(REPO, RepoFetchState(backfill_done=True))
+    store.connection.execute(
+        "UPDATE insights_repo_state SET bound = ? WHERE repo = ?", ("42y", REPO)
+    )
+
+    stored = insights.repo_state(REPO)
+
+    assert stored is not None
+    assert stored.bound is None
+    assert stored.backfill_done is True
 
 
 def test_permissions_are_replaced_wholesale(store: Store) -> None:
@@ -884,3 +921,47 @@ def test_the_dashboard_log_is_untouched(store: Store) -> None:
     assert store.event_count() == 0
     assert store.item_count() == 0
     assert store.run_count() == 0
+
+
+# --- what the file holds ------------------------------------------------------
+
+
+def test_the_insights_share_grows_with_the_rows(store: Store) -> None:
+    insights = InsightsStore(store)
+    before = storage_report(store).insights
+    insights.upsert_pr(REPO, snap(1, title="t" * 400))
+    after = storage_report(store).insights
+
+    assert after > before
+    assert after > 400  # the title it just stored, at least
+
+
+def test_the_insights_share_is_broken_down_by_repository(store: Store) -> None:
+    """Every insights table carries its own `repo`, so the breakdown reaches all
+    of the share and no remainder is left over."""
+    insights = InsightsStore(store)
+    insights.upsert_pr(REPO, snap(1))
+    insights.replace_events(REPO, 1, [tev("k1")])
+    insights.set_repo_state(REPO, RepoFetchState(last_refreshed_at=at()))
+    insights.set_permissions(REPO, {"alice": "write"}, at())
+    insights.upsert_pr("other/repo", snap(2))
+
+    report = storage_report(store)
+    shares = {share.repo: share for share in report.repos}
+    assert set(shares) == {REPO, "other/repo"}
+    assert shares[REPO].insights > shares["other/repo"].insights
+    assert sum(share.insights for share in report.repos) == report.insights
+    assert report.dashboard == 0
+
+
+def test_a_repository_on_both_sides_is_one_row(store: Store) -> None:
+    """The dashboard and the insights store both name `owner/name`, lowercased,
+    so one repository must not read as two."""
+    store.append(ev(store.ensure_item(pr(1)), LogEventKind.COMMENT, at(hours=1)))
+    InsightsStore(store).upsert_pr(REPO, snap(1))
+
+    report = storage_report(store)
+    assert len(report.repos) == 1
+    assert report.repos[0].repo == REPO
+    assert report.repos[0].dashboard > 0
+    assert report.repos[0].insights > 0

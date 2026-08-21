@@ -630,6 +630,7 @@ def test_a_cluster_counts_its_kinds_and_lists_a_line_per_item(
     store.ensure_item(second)
     service.mark_done(first.item_id, at(minutes=0))
     service.mark_done(second.item_id, at(minutes=1))
+    # Reprioritizing a done item reactivates it, so this is two acts.
     service.set_priority(first.item_id, "high", at(minutes=2))
 
     projections = {p.item_id: p for p in service.projections()}
@@ -637,11 +638,13 @@ def test_a_cluster_counts_its_kinds_and_lists_a_line_per_item(
 
     assert dict(entry.counts) == {
         EventKind.MARKED_DONE: 2,
+        EventKind.MADE_ACTIVE: 1,
         EventKind.PRIORITY_CHANGED: 1,
     }
     assert [line.item_id for line in entry.lines] == [
         first.item_id,
         second.item_id,
+        first.item_id,
         first.item_id,
     ]
     assert all(line.item is not None for line in entry.lines)

@@ -17,6 +17,7 @@ from ..events import (
     ItemState,
     ItemType,
     RepoKind,
+    ReviewDecision,
 )
 from ..evaluate import REASON_ORDER, Projection
 from ..insights.engine import PERCENTILES, Side
@@ -31,6 +32,7 @@ from ..service import (
     SnoozeFilter,
     SortKey,
 )
+from ..storage import NO_REPOSITORY_LABEL, format_size
 from . import display, insights_urlstate, urlstate
 from .insights_urlstate import InsightsView
 from .urlstate import View
@@ -101,6 +103,7 @@ def build_templates() -> Jinja2Templates:
     env.globals.update(
         # formatting
         icon=_icon,
+        format_size=format_size,
         format_waiting=display.format_waiting,
         waiting_tier=display.waiting_tier,
         format_when=display.format_when,
@@ -114,6 +117,7 @@ def build_templates() -> Jinja2Templates:
         collapse_key=display.collapse_key,
         icon_for=display.icon_for,
         item_reference=display.item_reference,
+        item_repository_filter=display.item_repository_filter,
         item_title=display.item_title,
         item_href=display.item_href,
         item_anchor=display.item_anchor,
@@ -158,6 +162,7 @@ def build_templates() -> Jinja2Templates:
         ItemState=ItemState,
         ItemType=ItemType,
         RepoKind=RepoKind,
+        ReviewDecision=ReviewDecision,
         ReminderFilter=ReminderFilter,
         SnoozeFilter=SnoozeFilter,
         SortKey=SortKey,
@@ -179,6 +184,7 @@ def build_templates() -> Jinja2Templates:
         WAITING_THRESHOLDS=WAITING_THRESHOLDS,
         EXTERNAL_REPOSITORY_BUCKET=EXTERNAL_REPOSITORY_BUCKET,
         TODO_REPOSITORY_BUCKET=TODO_REPOSITORY_BUCKET,
+        NO_REPOSITORY_LABEL=NO_REPOSITORY_LABEL,
     )
     return templates
 

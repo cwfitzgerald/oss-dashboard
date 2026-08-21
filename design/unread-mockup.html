@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Unread + item modal</title>
+<style>
+:root {
+  color-scheme: light;
+  --canvas:#fff; --subtle:#f6f8fa; --border:#d1d9e0; --border-muted:#d8dee4;
+  --fg:#1f2328; --muted:#59636e; --accent:#0969da; --success:#1a7f37;
+  --done:#8250df; --attention:#9a6700; --danger:#cf222e; --unread:#bc4c00;
+  --btn-bg:#f6f8fa; --btn-hover:#eef1f4; --row-hover:#f6f8fa; --overlay:rgba(31,35,40,.4);
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --canvas:#0d1117; --subtle:#151b23; --border:#3d444d; --border-muted:#2f353d;
+    --fg:#f0f6fc; --muted:#9198a1; --accent:#4493f8; --success:#3fb950;
+    --done:#ab7df8; --attention:#d29922; --danger:#f85149; --unread:#f0883e;
+    --btn-bg:#212830; --btn-hover:#262c36; --row-hover:#151b23; --overlay:rgba(1,4,9,.6);
+  }
+}
+* { box-sizing:border-box; }
+body { margin:0; background:var(--canvas); color:var(--fg);
+  font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans",Helvetica,Arial,sans-serif; }
+a { color:var(--accent); text-decoration:none; }
+.wrap { max-width:1012px; margin:0 auto; padding:0 16px 64px; }
+h2 { font-size:14px; margin:28px 0 8px; }
+h2 .tag { font-weight:400; color:var(--muted); margin-left:8px; font-size:12px; }
+.note { font-size:12px; color:var(--muted); margin:6px 0 0; max-width:70ch; }
+.icon { width:16px; height:16px; flex:none; fill:currentColor; }
+.icon.sm { width:14px; height:14px; }
+
+/* buttons and filter bar */
+.btn { display:inline-flex; align-items:center; gap:6px; font:inherit; font-size:12px;
+  font-weight:500; color:var(--fg); background:var(--btn-bg); border:1px solid var(--border);
+  border-radius:6px; padding:3px 8px; cursor:pointer; white-space:nowrap; }
+.caret { border-top:4px solid currentColor; border-left:4px solid transparent;
+  border-right:4px solid transparent; opacity:.7; }
+.filters { display:flex; flex-wrap:wrap; gap:8px; align-items:center; padding:12px 0 8px; }
+.count { background:var(--accent); color:#fff; border-radius:2em; padding:0 5px;
+  font-size:11px; line-height:16px; }
+/* The unread door: its own colour, so it cannot be missed. */
+.btn.unread { color:var(--unread); border-color:var(--unread); }
+.btn.unread .count { background:var(--unread); }
+.btn.unread[aria-pressed=true] { color:#fff; background:var(--unread); border-color:var(--unread); }
+.btn.unread[aria-pressed=true] .count { background:rgba(255,255,255,.25); }
+
+/* list rows */
+.list { border:1px solid var(--border); border-radius:6px; }
+.row { display:flex; align-items:center; gap:10px; padding:8px 12px 8px 8px;
+  border-top:1px solid var(--border-muted); }
+.row:first-child { border-top:0; }
+.row:hover { background:var(--row-hover); }
+/* The token column: fixed width so read rows keep the same geometry; the
+   whole cell is the click target on an unread row. */
+.readcell { width:16px; align-self:stretch; display:flex; align-items:center;
+  justify-content:center; flex:none; cursor:default; }
+.row.is-unread .readcell { cursor:pointer; }
+.readcell .dot { width:8px; height:8px; border-radius:50%; background:transparent; }
+.row.is-unread .readcell .dot { background:var(--unread); }
+.row.is-unread .readcell:hover .dot { box-shadow:0 0 0 3px color-mix(in srgb, var(--unread) 25%, transparent); }
+.main { flex:1; min-width:0; }
+.title { font-weight:600; color:var(--fg); }
+.row.is-unread .title { font-weight:700; }
+.meta { display:flex; flex-wrap:wrap; align-items:center; gap:6px; font-size:12px;
+  color:var(--muted); }
+.meta .sep { opacity:.5; }
+.reason { border:1px solid var(--border); border-radius:2em; padding:0 7px; font-size:12px; }
+.wait { font-weight:600; font-variant-numeric:tabular-nums; }
+.open { color:var(--success); }
+
+/* modal */
+.shell { position:relative; border:1px solid var(--border); border-radius:8px;
+  background:var(--overlay); padding:32px 16px 40px; }
+.modal { position:relative; margin:0 auto; width:min(440px, 100%); background:var(--canvas);
+  border:1px solid var(--border); border-radius:12px; padding:12px 16px 16px;
+  box-shadow:0 12px 32px var(--overlay); }
+.modal-head { display:flex; align-items:flex-start; gap:8px; }
+.modal-head h3 { font-size:15px; margin:0 0 2px; flex:1; }
+.modal-head .x { border:0; background:transparent; color:var(--muted); font-size:16px; cursor:pointer; }
+.modal .sub { font-size:12px; color:var(--muted); margin:0 0 10px; }
+.modal .act { display:flex; align-items:center; justify-content:center; gap:8px; width:100%;
+  font:inherit; font-size:14px; font-weight:500; padding:10px; margin-bottom:8px;
+  border-radius:6px; border:1px solid var(--border); background:var(--btn-bg);
+  color:var(--fg); cursor:pointer; list-style:none; }
+.modal .act.primary { background:var(--success); color:#fff; border-color:rgba(31,35,40,.15); }
+.modal .act.quiet { background:transparent; border-color:transparent; color:var(--muted); }
+.modal .act.unread { color:var(--unread); border-color:var(--unread); background:transparent; }
+.modal .rowline { display:flex; gap:6px; }
+.modal .rowline > * { flex:1; }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<h2>Unread filter<span class="tag">its own door, its own colour; turns on by itself after a refresh</span></h2>
+<div class="filters">
+  <button class="btn unread" aria-pressed="true">Unread <span class="count">3</span></button>
+  <button class="btn">State: active <span class="caret"></span></button>
+  <button class="btn">Priority <span class="caret"></span></button>
+  <button class="btn">Repository <span class="caret"></span></button>
+  <button class="btn">Reason <span class="caret"></span></button>
+</div>
+<div class="filters" style="padding-top:0">
+  <button class="btn unread">Unread <span class="count">3</span></button>
+  <span class="note">off: outline only, count still visible</span>
+</div>
+
+<h2>The token<span class="tag">orange dot on the left edge; the whole cell marks it read</span></h2>
+<div class="list">
+  <div class="row is-unread">
+    <span class="readcell" title="Mark read"><span class="dot"></span></span>
+    <svg class="icon open" viewBox="0 0 16 16"><path d="M1.5 3.25a2.25 2.25 0 1 1 3 2.122v5.256a2.251 2.251 0 1 1-1.5 0V5.372A2.25 2.25 0 0 1 1.5 3.25Zm5.677-.177L9.573.677A.25.25 0 0 1 10 .854V2.5h1A2.5 2.5 0 0 1 13.5 5v5.628a2.251 2.251 0 1 1-1.5 0V5a1 1 0 0 0-1-1h-1v1.646a.25.25 0 0 1-.427.177L7.177 3.427a.25.25 0 0 1 0-.354ZM3.75 2.5a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5Zm0 9.5a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5Zm8.25.75a.75.75 0 1 0 1.5 0 .75.75 0 0 0-1.5 0Z"/></svg>
+    <div class="main">
+      <a class="title" href="#">Implement occlusion query support in the Vulkan backend</a>
+      <div class="meta"><span>gfx-rs/wgpu#7331</span><span class="sep">·</span><span class="reason">review requested</span><span class="sep">·</span><span>2 new comments since read</span></div>
+    </div>
+    <span class="wait">4d</span>
+  </div>
+  <div class="row">
+    <span class="readcell"><span class="dot"></span></span>
+    <svg class="icon open" viewBox="0 0 16 16"><path d="M8 9.5a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3Z"/><path d="M8 0a8 8 0 1 1 0 16A8 8 0 0 1 8 0ZM1.5 8a6.5 6.5 0 1 0 13 0 6.5 6.5 0 0 0-13 0Z"/></svg>
+    <div class="main">
+      <a class="title" style="font-weight:600" href="#">Surface loss on Wayland compositor restart is unrecoverable</a>
+      <div class="meta"><span>gfx-rs/wgpu#7290</span><span class="sep">·</span><span class="reason">assigned</span></div>
+    </div>
+    <span class="wait">3w</span>
+  </div>
+</div>
+<p class="note">Read rows keep the empty cell, so titles never shift. The unread title is a shade bolder, the way GitHub notifications read.</p>
+
+<h2>Item modal<span class="tag">Keep unread closes it and puts the token back</span></h2>
+<div class="shell">
+  <div class="modal">
+    <div class="modal-head">
+      <h3><a href="#">gfx-rs/wgpu#7331</a></h3>
+      <button class="x" aria-label="Dismiss">&times;</button>
+    </div>
+    <p class="sub">Implement occlusion query support in the Vulkan backend</p>
+    <p class="sub">Opened in GitHub · review requested · waiting 4d</p>
+    <button class="act primary">Done</button>
+    <div class="rowline">
+      <button class="act">Snooze…</button>
+      <button class="act">Remind me…</button>
+      <button class="act">Priority: High</button>
+    </div>
+    <button class="act unread">Keep unread</button>
+    <button class="act quiet">Dismiss</button>
+  </div>
+</div>
+<p class="note">Opening the modal is the read. Keep unread undoes it on the way out; both close the modal.</p>
+
+<h2>Done item<span class="tag">the priority dropdown stays, and choosing a level reactivates at it</span></h2>
+<div class="shell">
+  <div class="modal">
+    <div class="modal-head">
+      <h3><a href="#">gfx-rs/wgpu#7104</a></h3>
+      <button class="x" aria-label="Dismiss">&times;</button>
+    </div>
+    <p class="sub">Fix validation error on empty bind group layouts</p>
+    <p class="sub">Opened in GitHub · no attention reasons · merged</p>
+    <button class="act primary">Reactivate</button>
+    <div class="rowline">
+      <button class="act">Snooze…</button>
+      <button class="act">Remind me…</button>
+      <button class="act">Priority: Triage <span class="caret"></span></button>
+    </div>
+    <button class="act quiet">Dismiss</button>
+  </div>
+</div>
+<p class="note">Today the dropdown is hidden on a done item. It stays now: picking a level is a triage act, so it makes the item active again at that level — same rules as Reactivate.</p>
+
+</div>
+</body>
+</html>

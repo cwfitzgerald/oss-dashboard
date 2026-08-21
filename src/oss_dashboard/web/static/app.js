@@ -120,6 +120,36 @@
     return holder ? holder.dataset.itemId : null;
   }
 
+  // The door sits outside the list fragment, so its count is kept by hand:
+  // re-counted from the unread view whenever a read is written or taken back.
+  function setDoorCount(count) {
+    const door = $('#unread-door');
+    if (!door) return;
+    let badge = door.querySelector('.count');
+    if (count > 0 && !badge) {
+      badge = document.createElement('span');
+      badge.className = 'count';
+      door.append(' ', badge);
+    }
+    if (!badge) return;
+    if (count > 0) badge.textContent = count;
+    else badge.remove();
+  }
+
+  async function syncDoor() {
+    if (!$('#unread-door')) return;
+    const params = new URLSearchParams(window.location.search);
+    params.delete('unread');
+    params.append('unread', '1');
+    const res = await fetch('/list?' + params, {
+      headers: { accept: 'text/html' },
+      cache: 'no-store',
+    });
+    if (!res.ok) return;
+    const html = await res.text();
+    setDoorCount(html.split('class="row is-unread"').length - 1);
+  }
+
   document.addEventListener('click', async (event) => {
     const trigger = event.target.closest('[data-action]');
     if (!trigger) return;
@@ -140,10 +170,20 @@
       case 'done':
         await post('/items/done', { item_id: itemId });
         closeModal();
+        syncDoor();
         break;
       case 'reactivate':
         await post('/items/reactivate', { item_id: itemId });
         closeModal();
+        break;
+      case 'read':
+        await post('/items/read', { item_id: itemId });
+        syncDoor();
+        break;
+      case 'keep-unread':
+        await post('/items/unread', { item_id: itemId });
+        closeModal();
+        syncDoor();
         break;
       case 'priority':
         closeMenus();
@@ -263,6 +303,8 @@
     const itemId = itemIdOf(title);
     if (!itemId) return;
     if (title.getAttribute('href') === '#') event.preventDefault();
+    // Opening the item is the read; Keep unread in the modal takes it back.
+    post('/items/read', { item_id: itemId }).then(syncDoor);
     openModal('/items/modal?id=' + encodeURIComponent(itemId));
   });
 
@@ -570,6 +612,67 @@
       event.preventDefault();
       goInPlace(new URL(move.href, window.location.href).searchParams);
     });
+    // The date inputs write the same window a drag does. Without a script the
+    // form submits `rf`/`rt` and the server reads them; with one, the window
+    // changes in place like every other range move.
+    insightsPage.addEventListener('submit', (event) => {
+      const form = event.target.closest('#rangeform');
+      if (!form) return;
+      event.preventDefault();
+      const from = form.querySelector('[name=rf]').value;
+      const to = form.querySelector('[name=rt]').value;
+      if (from && to && from <= to) goInPlace(withRange(from + '..' + to));
+    });
+    // The caret's menu writes the bound and nothing else; without a script the
+    // form posts and the server lands back on the repository. With one, the
+    // choice stays in place and the view keeps its filters.
+    insightsPage.addEventListener('submit', async (event) => {
+      const form = event.target.closest('#boundform');
+      if (!form) return;
+      event.preventDefault();
+      const choice = event.submitter ? event.submitter.value : '';
+      form.closest('details.dd').open = false;
+      await post('/insights/bound', { repo: form.elements.repo.value, bound: choice });
+      insightsRelist(true);
+    });
+    // The repository box: typing filters the server-rendered suggestions, and
+    // the list overlays the page. The links and the form need none of this.
+    function repoMenu(open) {
+      const combo = $('#insights-repo-combo');
+      if (!combo) return;
+      const needle = combo.querySelector('input').value.trim().toLowerCase();
+      let any = false;
+      for (const item of combo.querySelectorAll('.menu a')) {
+        const hit = !needle || item.dataset.repo.includes(needle);
+        item.hidden = !hit;
+        any = any || hit;
+      }
+      combo.classList.toggle('open', Boolean(open && any));
+    }
+    insightsPage.addEventListener('focusin', (event) => {
+      if (event.target.id === 'insights-repo-input') repoMenu(true);
+    });
+    insightsPage.addEventListener('input', (event) => {
+      if (event.target.id === 'insights-repo-input') repoMenu(true);
+    });
+    insightsPage.addEventListener('focusout', (event) => {
+      const combo = event.target.closest('#insights-repo-combo');
+      if (!combo) return;
+      if (event.relatedTarget && combo.contains(event.relatedTarget)) return;
+      combo.classList.remove('open');
+    });
+    insightsPage.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape' && event.target.id === 'insights-repo-input') {
+        repoMenu(false);
+      }
+    });
+    // Import is one gesture: picking the file is the press.
+    insightsPage.addEventListener('change', (event) => {
+      const form = event.target.closest('#insights-import');
+      if (form && event.target.type === 'file' && event.target.files.length) {
+        form.submit();
+      }
+    });
     window.addEventListener('popstate', () => insightsRelist(true));
   }
 
@@ -777,10 +880,10 @@
       // No dashed line to name when the baseline falls outside the drawn
       // window: the deltas still compare against it, and drawMarks skips it.
       const drawn = WEEKS.indexOf(cmpWeek) >= 0;
-      foot.innerHTML = 'Deltas compare now with ' +
-        (drawn ? 'the dashed line — ' : 'a week outside this window — ') +
-        '<span class="pin">week of ' + cmpWeek.label + ' · ' +
-        agoLabel(cmpWeek) + '</span>. Hover to preview, click to move it.';
+      foot.innerHTML = 'Comparing with <span class="pin">week of ' +
+        cmpWeek.label + ' · ' + agoLabel(cmpWeek) + '</span>' +
+        (drawn ? '' : ' — outside this window') +
+        '. Hover to preview, click to move it.';
     }
 
     function showAt(i, left) {
@@ -810,7 +913,7 @@
       replaceParams((params) => {
         params.delete('pct');
         const on = visible().map((entry) => entry.q);
-        const isDefault = on.length === 3 && on[0] === 25 && on[1] === 50 && on[2] === 95;
+        const isDefault = on.length === series.length;
         if (!isDefault) for (const q of on) params.append('pct', q);
       });
       plot.setSeries(series.indexOf(s) + 1, { show: s.on });
@@ -1101,6 +1204,10 @@
     refreshBtn.classList.toggle('busy', busy);
   }
 
+  // Only the tab that pressed the button turns the Unread door on when the run
+  // finishes; a tab merely watching the same stream leaves its view alone.
+  let pressedRefreshHere = false;
+
   if (refreshBtn) {
     refreshBtn.addEventListener('click', async () => {
       if (refreshBtn.dataset.unavailable) {
@@ -1112,12 +1219,37 @@
       const res = await post('/refresh', {});
       const data = await res.json().catch(() => ({}));
       if (data.status === 'started') {
+        pressedRefreshHere = true;
         logLine('Refresh started.');
       } else {
         logLine(data.detail || 'Refresh could not start.', 'err');
         setRefreshBusy(false);
       }
     });
+  }
+
+  // After the refresh I pressed: anything left unread turns the door on in
+  // place. A quiet refresh, or a view already behind the door, changes nothing.
+  async function autoUnread() {
+    if (!listWrap) return;
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('unread')) { syncDoor(); return; }
+    params.append('unread', '1');
+    const res = await fetch('/list?' + params, {
+      headers: { accept: 'text/html' },
+      cache: 'no-store',
+    });
+    if (!res.ok) return;
+    const html = await res.text();
+    if (!html.includes('is-unread')) return;
+    history.pushState(null, '', window.location.pathname + '?' + params);
+    listWrap.innerHTML = html;
+    list = $('#list');
+    restoreCollapsed();
+    measure();
+    const door = $('#unread-door');
+    if (door) door.setAttribute('aria-pressed', 'true');
+    setDoorCount(html.split('class="row is-unread"').length - 1);
   }
 
   function onRefreshMessage(msg) {
@@ -1149,6 +1281,10 @@
 
     if (insights) setInsightsBusy(!isEnd);
     else setRefreshBusy(!isEnd);
+    if (!insights && isDone && pressedRefreshHere) {
+      pressedRefreshHere = false;
+      autoUnread();
+    }
     if (insights && insightsRepo && msg.repo === insightsRepo &&
         (msg.type === 'source_done' || isDone)) insightsRelist(isDone);
     if (isEnd && liveScopes.size === 0) {

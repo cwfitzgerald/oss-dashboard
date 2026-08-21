@@ -4,7 +4,7 @@ import sqlite3
 from pathlib import Path
 
 import pytest
-from conftest import at, ev, pr
+from conftest import at, ev, issue, pr
 
 from oss_dashboard.events import (
     Event,
@@ -14,6 +14,7 @@ from oss_dashboard.events import (
     github_natural_key,
 )
 from oss_dashboard.runs import RunKind, RunRecord
+from oss_dashboard.storage import NO_REPOSITORY_LABEL, format_size, storage_report
 from oss_dashboard.store import MIGRATIONS, Store
 
 
@@ -214,3 +215,106 @@ def test_a_run_row_this_build_cannot_read_is_skipped(store: Store) -> None:
     assert [record.run_id for record in store.runs()] == ["good"]
     assert store.get_run("future") is None
     assert store.run_count() == 2  # the row is still there
+
+
+# --- what the file holds ------------------------------------------------------
+
+
+def test_an_empty_store_holds_a_file_and_no_rows(store: Store) -> None:
+    """The file exists the moment it is migrated, so the total is never zero
+    while both shares are."""
+    report = storage_report(store)
+    assert report.total > 0
+    assert (report.dashboard, report.insights) == (0, 0)
+    assert report.repos == ()
+
+
+def test_the_dashboard_share_grows_with_the_rows(store: Store) -> None:
+    before = storage_report(store).dashboard
+    item = store.ensure_item(pr(1))
+    store.append(ev(item, EventKind.COMMENT, at(hours=1), body="x" * 400))
+    after = storage_report(store).dashboard
+
+    assert after > before
+    assert after > 400  # the payload it just stored, at least
+
+
+def test_the_breakdown_names_the_repositories_the_rows_are_for(store: Store) -> None:
+    store.append(ev(store.ensure_item(pr(1)), EventKind.COMMENT, at(hours=1)))
+    store.append(ev(store.ensure_item(issue(2)), EventKind.COMMENT, at(hours=2)))
+
+    report = storage_report(store)
+    sizes = [share.dashboard for share in report.repos]
+    assert {share.repo for share in report.repos} == {"gfx-rs/wgpu", "connorf/solo"}
+    assert all(size > 0 for size in sizes)
+    assert sizes == sorted(sizes, reverse=True)  # largest first
+    assert all(share.insights == 0 for share in report.repos)
+
+
+def test_rows_belonging_to_no_repository_land_in_one_row(store: Store) -> None:
+    """A plain TODO, the run records and the fetch cache name no repository, and
+    the breakdown must still meet the share it came from."""
+    todo = store.ensure_item(ItemIdentity.for_todo())
+    store.append(ev(todo, EventKind.ITEM_CREATED, at(hours=1), text="buy milk"))
+    store.set_fetch_state("cursor:notifications", "2026-03-01T12:00:00+00:00")
+    store.record_run(
+        RunRecord(
+            run_id="r1",
+            kind=RunKind.REFRESH,
+            started_at=at(hours=1),
+            finished_at=at(hours=1, minutes=1),
+            seq_from=0,
+            seq_to=1,
+            event_seqs=(1,),
+        )
+    )
+
+    report = storage_report(store)
+    assert [share.repo for share in report.repos] == [NO_REPOSITORY_LABEL]
+    assert sum(share.dashboard for share in report.repos) == report.dashboard
+
+
+def test_the_breakdown_puts_the_repositoryless_row_last(store: Store) -> None:
+    """It is not a repository, so it sorts outside the largest-first order."""
+    store.append(ev(store.ensure_item(pr(1)), EventKind.COMMENT, at(hours=1)))
+    store.append(
+        ev(
+            store.ensure_item(ItemIdentity.for_todo()),
+            EventKind.ITEM_CREATED,
+            at(hours=2),
+            text="t" * 800,
+        )
+    )
+
+    repos = [share.repo for share in storage_report(store).repos]
+    assert repos[-1] == NO_REPOSITORY_LABEL
+    assert "gfx-rs/wgpu" in repos
+
+
+def test_the_shares_never_claim_more_than_the_file(store: Store) -> None:
+    """Rows are measured column by column and the file by its pages: the two
+    cannot be compared, and the section says so rather than pretending."""
+    for number in range(1, 20):
+        store.append(
+            ev(store.ensure_item(pr(number)), EventKind.COMMENT, at(hours=number))
+        )
+
+    report = storage_report(store)
+    assert report.dashboard + report.insights < report.total
+
+
+def test_measuring_the_file_writes_nothing_to_it() -> None:
+    """The settings page measures as it loads, so this must stay a read."""
+    source = Path(__file__).parents[1] / "src" / "oss_dashboard" / "storage.py"
+    text = source.read_text(encoding="utf-8").upper()
+    for statement in ("INSERT ", "UPDATE ", "DELETE ", "DROP ", "CREATE "):
+        assert statement not in text
+
+
+def test_sizes_read_as_bytes_then_one_decimal() -> None:
+    assert format_size(0) == "0 B"
+    assert format_size(1023) == "1023 B"
+    assert format_size(1024) == "1.0 KB"
+    assert format_size(1536) == "1.5 KB"
+    assert format_size(1024**2) == "1.0 MB"
+    assert format_size(1024**3) == "1.0 GB"

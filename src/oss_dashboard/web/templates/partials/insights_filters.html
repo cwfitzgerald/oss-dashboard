@@ -18,13 +18,15 @@
     </div>
   </details>
 
+  {# Exactly one choice, so the summary names it the way State's does and every
+     entry replaces the axis rather than ticking it. #}
   <details id="f-for" class="dd">
-    <summary class="btn">Waiting for{% if view.waiting_for %} <span class="badge">{{ view.waiting_for|length }}</span>{% endif %} <span class="caret"></span></summary>
+    <summary class="btn">Waiting for: {{ view.waiting_for|first or 'any' }} <span class="caret"></span></summary>
     <div class="menu">
       {% for value in Side %}
-      <a class="mi{% if value in view.waiting_for %} on{% endif %}" href="?{{ insights_toggle_query(view, 'for', value.value) }}">{{ value.value }}</a>
+      <a class="mi{% if value in view.waiting_for %} on{% endif %}" href="?{{ insights_set_query(view, 'for', value.value) }}">{{ value.value }}</a>
       {% endfor %}
-      <a class="mi quiet" href="?{{ insights_set_query(view, 'for', none) }}">Any</a>
+      <a class="mi quiet{% if not view.waiting_for %} on{% endif %}" href="?{{ insights_set_query(view, 'for', 'any') }}">any</a>
     </div>
   </details>
 
@@ -65,7 +67,7 @@
 
   <form method="get" class="search">
     {{ insights_hidden_inputs(view, ('q',)) }}
-    <input type="search" name="q" value="{{ view.title_contains or '' }}" placeholder="Title contains…" aria-label="Title contains">
+    <input type="search" name="q" value="{{ view.title_contains or '' }}" placeholder="Search title, author, assignee, #…" aria-label="Search">
   </form>
 
   <details id="f-sort" class="dd keep">

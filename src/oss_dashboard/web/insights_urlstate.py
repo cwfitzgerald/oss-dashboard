@@ -72,7 +72,7 @@ class InsightsSort(StrEnum):
 
 
 class ChartScale(StrEnum):
-    """The chart's y-axis: asinh, which is the default, or plain linear."""
+    """The chart's y-axis: plain linear, which is the default, or asinh."""
 
     ASINH = "asinh"
     LINEAR = "linear"
@@ -89,6 +89,19 @@ INSIGHTS_STATES: tuple[StateFilter, ...] = (
 _DEFAULT_STATES: frozenset[StateFilter] = frozenset({StateFilter.READY})
 _ALL_STATES: frozenset[StateFilter] = frozenset(INSIGHTS_STATES)
 
+#: What a bare URL filters the waiting-for axis to. `any` spells no constraint.
+_DEFAULT_WAITING_FOR: frozenset[Side] = frozenset({Side.REVIEWER})
+_ANY_WAITING_FOR = "any"
+
+
+def _default_waiting_for(states: frozenset[StateFilter]) -> frozenset[Side]:
+    """What an absent `for` parameter means, which turns with the State axis.
+
+    Reviewer while State sits on ready alone; any other State choice defaults
+    to no constraint, because closed and merged PRs wait on nobody.
+    """
+    return _DEFAULT_WAITING_FOR if states == _DEFAULT_STATES else frozenset()
+
 #: The "waiting longer than" axis offers exactly these. `1m` is 30 days.
 INSIGHTS_WAITING_THRESHOLDS: dict[str, timedelta] = {
     "1d": timedelta(days=1),
@@ -101,8 +114,8 @@ INSIGHTS_WAITING_THRESHOLDS: dict[str, timedelta] = {
 #: hold a `*`, so this can never be read as one.
 UNASSIGNED = "*none"
 
-#: Percentile chips on by default.
-DEFAULT_PERCENTILES: tuple[int, ...] = (25, 50, 95)
+#: Percentile chips on by default: every one.
+DEFAULT_PERCENTILES: tuple[int, ...] = PERCENTILES
 
 #: The windows the chart's range selector offers as chips, each with its label.
 #: The `Nm` keys count months back from the last week with data; `ytd` starts at
@@ -134,6 +147,8 @@ INSIGHTS_PARAM_NAMES: tuple[str, ...] = (
     "cmp",
     "week",
     "range",
+    "rf",
+    "rt",
     "pct",
     "scale",
 )
@@ -150,7 +165,10 @@ class InsightsView:
     repo: str | None = None
     #: Values within an axis OR. Every state, which the URL spells `all`.
     states: frozenset[StateFilter] = _DEFAULT_STATES
-    waiting_for: frozenset[Side] = frozenset()
+    #: Exactly one side, or empty for unconstrained, which the URL spells
+    #: `any`. The field default matches a bare URL; an absent parameter turns
+    #: with the State axis, which parsing resolves.
+    waiting_for: frozenset[Side] = _DEFAULT_WAITING_FOR
     waiting_longer_than: timedelta | None = None
     author_access: frozenset[WriteFilter] = frozenset()
     #: Logins, and `UNASSIGNED` for the ones nobody shepherds.
@@ -167,7 +185,7 @@ class InsightsView:
     chart_range: str | None = None
     percentiles: tuple[int, ...] = DEFAULT_PERCENTILES
     #: How the chart draws its y-axis.
-    chart_scale: ChartScale = ChartScale.ASINH
+    chart_scale: ChartScale = ChartScale.LINEAR
 
     def for_repo(self, repo: str) -> InsightsView:
         return replace(self, repo=repo)
@@ -229,6 +247,24 @@ def _parse_states(values: list[str]) -> frozenset[StateFilter]:
     if StateFilter.ALL in written:
         return _ALL_STATES
     return _enum_set(written, StateFilter) or _DEFAULT_STATES
+
+
+def _parse_waiting_for(
+    values: list[str], default: frozenset[Side]
+) -> frozenset[Side]:
+    """Exactly one choice: a side, or `any` for no constraint.
+
+    Junk alone leaves the default standing, and the default turns with the
+    State axis, so it is handed in rather than named here.
+    """
+    for raw in (value.strip() for value in values):
+        if raw == _ANY_WAITING_FOR:
+            return frozenset()
+        try:
+            return frozenset({Side(raw)})
+        except ValueError:
+            continue
+    return default
 
 
 def _parse_week(raw: str | None) -> datetime | None:
@@ -296,10 +332,20 @@ def parse_insights_view(params) -> InsightsView:
     repo = _first(get("repo"))
     title = _first(get("q"))
 
+    # The date inputs submit their two ends as `rf` and `rt`, so the form works
+    # without a script; the canonical spelling is always `range=START..END`.
+    wanted_range = _parse_range(_first(get("range")))
+    if wanted_range is None:
+        start, end = _first(get("rf")), _first(get("rt"))
+        if start is not None and end is not None:
+            wanted_range = _parse_range(f"{start}{RANGE_SEPARATOR}{end}")
+
+    states = _parse_states(get("state"))
+
     return InsightsView(
         repo=repo.lower() if repo else None,
-        states=_parse_states(get("state")),
-        waiting_for=_enum_set(get("for"), Side),
+        states=states,
+        waiting_for=_parse_waiting_for(get("for"), _default_waiting_for(states)),
         waiting_longer_than=threshold,
         author_access=_enum_set(get("author"), WriteFilter),
         # Logins, kept as written but matched without case, the way the
@@ -311,9 +357,9 @@ def parse_insights_view(params) -> InsightsView:
         sort=_enum(_first(get("sort")), InsightsSort, InsightsSort.WAITING),
         comparison_week=_parse_week(_first(get("cmp"))),
         snapshot_week=_parse_week(_first(get("week"))),
-        chart_range=_parse_range(_first(get("range"))),
+        chart_range=wanted_range,
         percentiles=_parse_percentiles(get("pct")),
-        chart_scale=_enum(_first(get("scale")), ChartScale, ChartScale.ASINH),
+        chart_scale=_enum(_first(get("scale")), ChartScale, ChartScale.LINEAR),
     )
 
 
@@ -374,10 +420,13 @@ def insights_to_params(view: InsightsView) -> list[tuple[str, str]]:
             out.append(("state", StateFilter.ALL.value))
         else:
             out.extend(("state", s.value) for s in INSIGHTS_STATES if s in view.states)
-    # Waiting for and Author hold two values each. Picking both still
-    # excludes PRs with no waiting side or unknown write access, unlike an
-    # absent axis, so both picks are written out rather than collapsed.
-    out.extend(("for", s.value) for s in Side if s in view.waiting_for)
+    # Waiting for holds exactly one choice, and its default turns with the
+    # State axis, so what is omitted here is what parsing puts back.
+    if view.waiting_for != _default_waiting_for(view.states):
+        if not view.waiting_for:
+            out.append(("for", _ANY_WAITING_FOR))
+        else:
+            out.extend(("for", s.value) for s in Side if s in view.waiting_for)
     if view.waiting_longer_than is not None:
         label = _threshold_label(view.waiting_longer_than)
         if label is not None:
@@ -400,7 +449,7 @@ def insights_to_params(view: InsightsView) -> list[tuple[str, str]]:
         out.append(("range", view.chart_range))
     if tuple(view.percentiles) != DEFAULT_PERCENTILES:
         out.extend(("pct", str(q)) for q in view.percentiles)
-    if view.chart_scale is not ChartScale.ASINH:
+    if view.chart_scale is not ChartScale.LINEAR:
         out.append(("scale", view.chart_scale.value))
     return out
 
@@ -431,11 +480,15 @@ def insights_toggle_query(view: InsightsView, name: str, value: str) -> str:
     match name:
         case "state":
             wanted = _enum_set([value], StateFilter) - {StateFilter.ALL}
-            view = replace(view, states=(view.states ^ wanted) or _DEFAULT_STATES)
-        case "for":
-            view = replace(
-                view, waiting_for=view.waiting_for ^ _enum_set([value], Side)
+            states = (view.states ^ wanted) or _DEFAULT_STATES
+            # A waiting-for sitting on its default follows the default to the
+            # new State choice; an explicit choice stands.
+            waiting = (
+                _default_waiting_for(states)
+                if view.waiting_for == _default_waiting_for(view.states)
+                else view.waiting_for
             )
+            view = replace(view, states=states, waiting_for=waiting)
         case "author":
             view = replace(
                 view, author_access=view.author_access ^ _enum_set([value], WriteFilter)

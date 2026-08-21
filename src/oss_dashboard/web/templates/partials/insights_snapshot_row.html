@@ -6,7 +6,7 @@
 <div class="row" data-number="{{ pr.number }}">
   <span class="type">
     {% if entry.state == PrState.MERGED %}{{ icon("merged", "merged") }}
-    {% elif entry.state == PrState.CLOSED %}{{ icon("pr", "closed") }}
+    {% elif entry.state == PrState.CLOSED %}{{ icon("pr-closed", "closed") }}
     {% elif entry.draft %}{{ icon("draft", "draft") }}
     {% else %}{{ icon("pr", "open") }}
     {% endif %}

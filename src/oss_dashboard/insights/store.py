@@ -22,6 +22,7 @@ from .models import (
     FORCE_PUSH_KEY_PREFIX,
     REPAIRED_STATE_KINDS,
     EventKind,
+    FetchBound,
     PrSnapshot,
     PrState,
     RepoFetchState,
@@ -120,6 +121,14 @@ def _row_to_event(row: sqlite3.Row) -> TimelineEvent | None:
         return None
 
 
+def _parse_bound(raw: object) -> FetchBound | None:
+    """A stored fetch bound. A value this build cannot read means all time."""
+    try:
+        return None if raw is None else FetchBound(str(raw))
+    except ValueError:
+        return None
+
+
 def _row_to_repo_state(row: sqlite3.Row) -> RepoFetchState | None:
     """One repository's fetch bookkeeping, or None when it cannot be read."""
     try:
@@ -131,6 +140,8 @@ def _row_to_repo_state(row: sqlite3.Row) -> RepoFetchState | None:
             pending_watermark=_parse_opt(row["pending_watermark"]),
             backfill_done=bool(row["backfill_done"]),
             has_push_access=None if push is None else bool(push),
+            bound=_parse_bound(row["bound"]),
+            backfill_cutoff=_parse_opt(row["backfill_cutoff"]),
         )
     except (TypeError, ValueError):
         return None
@@ -479,6 +490,18 @@ class InsightsStore:
         ).fetchall()
         return [event for row in rows if (event := _row_to_event(row)) is not None]
 
+    def known_repos(self) -> tuple[str, ...]:
+        """Every repository the store holds anything for, for the suggestions.
+
+        Fetch state or rows, either counts: an import lands both, a press lands
+        state first.
+        """
+        rows = self._store.connection.execute(
+            "SELECT repo FROM insights_repo_state"
+            " UNION SELECT repo FROM insights_prs ORDER BY repo"
+        ).fetchall()
+        return tuple(row["repo"] for row in rows)
+
     # -- fetch state ----------------------------------------------------------
 
     def repo_state(self, repo: str) -> RepoFetchState | None:
@@ -493,15 +516,18 @@ class InsightsStore:
             """
             INSERT INTO insights_repo_state
                 (repo, last_refreshed_at, watermark, resume_cursor,
-                 pending_watermark, backfill_done, has_push_access)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+                 pending_watermark, backfill_done, has_push_access, bound,
+                 backfill_cutoff)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT (repo) DO UPDATE SET
                 last_refreshed_at = excluded.last_refreshed_at,
                 watermark         = excluded.watermark,
                 resume_cursor     = excluded.resume_cursor,
                 pending_watermark = excluded.pending_watermark,
                 backfill_done     = excluded.backfill_done,
-                has_push_access   = excluded.has_push_access
+                has_push_access   = excluded.has_push_access,
+                bound             = excluded.bound,
+                backfill_cutoff   = excluded.backfill_cutoff
             """,
             (
                 _repo_key(repo),
@@ -511,6 +537,8 @@ class InsightsStore:
                 _format_opt(state.pending_watermark),
                 1 if state.backfill_done else 0,
                 None if state.has_push_access is None else int(state.has_push_access),
+                None if state.bound is None else FetchBound(state.bound).value,
+                _format_opt(state.backfill_cutoff),
             ),
         )
 

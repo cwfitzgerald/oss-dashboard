@@ -1,6 +1,9 @@
 {% set f = view.filters %}
 <div class="filters">
 
+  {# The unread door leads the bar, in its own colour, so it cannot be missed. #}
+  <a class="btn unread" id="unread-door" aria-pressed="{{ 'true' if f.unread else 'false' }}" href="?{{ set_query(view, 'unread', none if f.unread else '1') }}">Unread{% if unread_count %} <span class="count">{{ unread_count }}</span>{% endif %}</a>
+
   {% set state_all = f.states|length > 1 %}
   {% set state_done = not state_all and ItemState.DONE in f.states %}
   {% set state_active = not state_all and not state_done %}
@@ -100,7 +103,7 @@
 
   <form method="get" class="search">
     {{ hidden_inputs(view, ('q',)) }}
-    <input type="search" name="q" value="{{ f.title_contains or '' }}" placeholder="Title contains…" aria-label="Title contains">
+    <input type="search" name="q" value="{{ f.title_contains or '' }}" placeholder="Search title, repo, author, #…" aria-label="Search">
   </form>
 
   <details class="dd keep">

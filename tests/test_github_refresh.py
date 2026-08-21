@@ -17,6 +17,7 @@ from oss_dashboard.events import (
     ItemState,
     ItemType,
     RepoKind,
+    ReviewDecision,
 )
 from oss_dashboard.github.client import GitHubClient
 from oss_dashboard.github.fetch_state import (
@@ -35,6 +36,9 @@ from oss_dashboard.github.queries import (
     FORCE_PUSH_PAGE_SIZE,
     PULL_REQUEST_BATCH_ITEM_TYPES,
     PULL_REQUEST_TIMELINE_ITEM_TYPES,
+    REPO_PULL_REQUESTS,
+    RESOLVE_ITEM,
+    SEARCH_ISSUES,
     TIMELINE_PAGE_SIZE,
     TIMELINE_PULL_REQUESTS,
 )
@@ -160,6 +164,98 @@ def test_a_second_identical_refresh_changes_nothing(harness: Harness) -> None:
 
     assert second.ok, second.error
     assert harness.store.event_count() == after_first
+
+
+def test_every_document_that_carries_a_pull_request_asks_what_it_draws() -> None:
+    """The badge and the draft icon are GitHub's own `reviewDecision` and
+    `isDraft`. A pull request that arrives without them draws as neither, so
+    every document that can carry one has to ask — the single-item resolve
+    behind the add field included."""
+    for document in (
+        REPO_PULL_REQUESTS,
+        SEARCH_ISSUES,
+        RESOLVE_ITEM,
+        TIMELINE_PULL_REQUESTS,
+    ):
+        assert "reviewDecision" in document
+        assert "isDraft" in document
+
+
+def test_a_refresh_records_the_review_decision_and_repeating_writes_nothing(
+    harness: Harness,
+) -> None:
+    """It rides on the metadata observation the refresh already writes, so the
+    second press of an unchanged pull request appends no row."""
+    with_one_pull_request(harness, review_decision="APPROVED")
+    harness.refresh()
+    after_first = harness.store.event_count()
+
+    assert (
+        harness.service.projection("gh:connorf/solo#1").review_decision
+        is ReviewDecision.APPROVED
+    )
+
+    harness.refresh()
+    assert harness.store.event_count() == after_first
+    assert (
+        harness.service.projection("gh:connorf/solo#1").review_decision
+        is ReviewDecision.APPROVED
+    )
+
+
+def test_a_decision_that_changed_is_one_new_event_and_the_projection_follows(
+    harness: Harness,
+) -> None:
+    """Deciding again moves the item's `updatedAt`, which keys one new metadata
+    observation. The latest one wins, and nothing earlier is rewritten."""
+    with_one_pull_request(harness, review_decision="APPROVED")
+    harness.refresh()
+    after_first = harness.store.event_count()
+
+    with_one_pull_request(
+        harness,
+        review_decision="CHANGES_REQUESTED",
+        updated_at="2026-03-09T12:00:00Z",
+    )
+    harness.refresh()
+
+    assert harness.store.event_count() == after_first + 1
+    assert (
+        harness.service.projection("gh:connorf/solo#1").review_decision
+        is ReviewDecision.CHANGES_REQUESTED
+    )
+
+
+def test_a_refresh_records_a_draft_and_repeating_writes_nothing(
+    harness: Harness,
+) -> None:
+    """Draft rides on the metadata observation the refresh already writes, so a
+    second press of an unchanged draft appends no row."""
+    with_one_pull_request(harness, is_draft=True)
+    harness.refresh()
+    after_first = harness.store.event_count()
+
+    assert harness.service.projection("gh:connorf/solo#1").is_draft is True
+
+    harness.refresh()
+    assert harness.store.event_count() == after_first
+    assert harness.service.projection("gh:connorf/solo#1").is_draft is True
+
+
+def test_a_draft_marked_ready_is_one_new_event_and_the_projection_follows(
+    harness: Harness,
+) -> None:
+    """Marking a draft ready moves its `updatedAt`, which keys one new metadata
+    observation. The latest one wins."""
+    with_one_pull_request(harness, is_draft=True)
+    harness.refresh()
+    after_first = harness.store.event_count()
+
+    with_one_pull_request(harness, is_draft=False, updated_at="2026-03-09T12:00:00Z")
+    harness.refresh()
+
+    assert harness.store.event_count() == after_first + 1
+    assert harness.service.projection("gh:connorf/solo#1").is_draft is False
 
 
 def test_nothing_is_ever_sent_but_a_get(harness: Harness) -> None:

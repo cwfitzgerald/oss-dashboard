@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 
 import fake_github as fake
 
-from oss_dashboard.events import EventKind, ItemType
+from oss_dashboard.events import EventKind, ItemType, ReviewDecision
 from oss_dashboard.github.translate import (
     TeamMention,
     dedupe,
@@ -182,6 +182,108 @@ def test_a_withheld_close_leaves_the_rest_of_the_snapshot_alone() -> None:
         kind for kind in kinds(events_from_snapshot(state, VIEWER))
         if kind is not EventKind.MERGED
     ]
+
+
+def test_the_review_decision_is_read_off_the_pull_request() -> None:
+    """Two decisions get a value; everything else is no decision at all, so a
+    review still owed reads the same as a field GitHub was never asked for."""
+    decision = lambda raw: snapshot(review_decision=raw).review_decision  # noqa: E731
+    assert decision("APPROVED") is ReviewDecision.APPROVED
+    assert decision("CHANGES_REQUESTED") is ReviewDecision.CHANGES_REQUESTED
+    assert decision("REVIEW_REQUIRED") is None
+    assert decision(None) is None
+
+    node = fake.pull_request()
+    del node["reviewDecision"]
+    parsed = parse_item_node(node)
+    assert parsed is not None
+    assert parsed.review_decision is None
+
+
+def test_an_issue_has_no_review_decision() -> None:
+    """The field is a pull request's alone, so the issue query never asks for it
+    and the metadata event records the absence rather than guessing."""
+    parsed = parse_item_node(fake.issue(1))
+    assert parsed is not None
+    assert parsed.review_decision is None
+
+    metadata = next(
+        e
+        for e in events_from_snapshot(parsed, VIEWER)
+        if e.kind is EventKind.ITEM_METADATA
+    )
+    assert metadata.payload["review_decision"] is None
+
+
+def test_the_review_decision_rides_on_the_metadata_event() -> None:
+    """It changes under the item like the title does, so it is recorded the same
+    way: as the current value on the observation the refresh already writes."""
+    metadata = next(
+        e
+        for e in events_from_snapshot(snapshot(review_decision="APPROVED"), VIEWER)
+        if e.kind is EventKind.ITEM_METADATA
+    )
+    assert metadata.payload["review_decision"] == "approved"
+
+
+def test_a_changed_review_decision_keys_a_new_metadata_event() -> None:
+    """Deciding on a pull request moves its `updatedAt`, which is what the
+    metadata key is built from: read again unchanged it keys the same and
+    records nothing, and the decision that moved keys once and anew."""
+    approved = snapshot(review_decision="APPROVED")
+    changed = snapshot(
+        review_decision="CHANGES_REQUESTED", updated_at="2026-03-04T12:00:00Z"
+    )
+    key = lambda state: [  # noqa: E731
+        e.natural_key
+        for e in events_from_snapshot(state, VIEWER)
+        if e.kind is EventKind.ITEM_METADATA
+    ]
+    assert key(approved) == key(snapshot(review_decision="APPROVED"))
+    assert len(key(changed)) == 1
+    assert key(changed) != key(approved)
+
+
+def test_a_draft_says_so_on_its_metadata_event() -> None:
+    """Draft is a state GitHub changes under the item, so it rides on the same
+    observation the review decision does."""
+    metadata = lambda state: next(  # noqa: E731
+        e
+        for e in events_from_snapshot(state, VIEWER)
+        if e.kind is EventKind.ITEM_METADATA
+    )
+    assert snapshot(is_draft=True).is_draft is True
+    assert metadata(snapshot(is_draft=True)).payload["is_draft"] is True
+    assert metadata(snapshot(is_draft=False)).payload["is_draft"] is False
+
+
+def test_an_item_with_no_draft_field_is_not_a_draft() -> None:
+    """An issue has no such field, and neither has a response from before it was
+    asked for. Both read as not a draft rather than as unknown."""
+    an_issue = parse_item_node(fake.issue(1))
+    assert an_issue is not None
+    assert an_issue.is_draft is False
+
+    node = fake.pull_request()
+    del node["isDraft"]
+    parsed = parse_item_node(node)
+    assert parsed is not None
+    assert parsed.is_draft is False
+
+
+def test_a_pull_request_leaving_draft_keys_a_new_metadata_event() -> None:
+    """Marking a draft ready moves its `updatedAt`, so the same key that makes a
+    re-read free makes the change one new row."""
+    draft = snapshot(is_draft=True)
+    ready = snapshot(is_draft=False, updated_at="2026-03-04T12:00:00Z")
+    key = lambda state: [  # noqa: E731
+        e.natural_key
+        for e in events_from_snapshot(state, VIEWER)
+        if e.kind is EventKind.ITEM_METADATA
+    ]
+    assert key(draft) == key(snapshot(is_draft=True))
+    assert len(key(ready)) == 1
+    assert key(ready) != key(draft)
 
 
 def test_metadata_key_moves_only_when_the_item_does() -> None:

@@ -16,6 +16,7 @@ from oss_dashboard.events import (
     ItemState,
     ItemType,
     RepoKind,
+    ReviewDecision,
 )
 from oss_dashboard.routing import GitHubRef
 from oss_dashboard.service import (
@@ -74,6 +75,37 @@ def test_priority_change_and_reactivation(service: Service) -> None:
         EventKind.PRIORITY_CHANGED,
         EventKind.MARKED_DONE,
         EventKind.MADE_ACTIVE,
+    ]
+
+
+def test_a_priority_change_on_a_done_item_makes_it_active_at_that_level(
+    service: Service,
+) -> None:
+    """A priority change is a triage act, and triage belongs on the list, so it
+    rescinds the done first — the same rescind Reactivate writes."""
+    item = service.add_manual_item("do the thing", now=at(hours=1))
+    service.mark_done(item.item_id, now=at(hours=2))
+
+    moved = service.set_priority(item.item_id, "high", now=at(hours=3))
+    assert moved.state is ItemState.ACTIVE
+    assert moved.priority == "high"
+    assert moved.dismissal_watermark is None
+    assert [e.kind for e in service.history(item.item_id)] == [
+        EventKind.ITEM_ADDED,
+        EventKind.MARKED_DONE,
+        EventKind.MADE_ACTIVE,
+        EventKind.PRIORITY_CHANGED,
+    ]
+
+
+def test_a_priority_change_on_an_active_item_writes_only_itself(
+    service: Service,
+) -> None:
+    item = service.add_manual_item("do the thing", now=at(hours=1))
+    service.set_priority(item.item_id, "high", now=at(hours=2))
+    assert [e.kind for e in service.history(item.item_id)] == [
+        EventKind.ITEM_ADDED,
+        EventKind.PRIORITY_CHANGED,
     ]
 
 
@@ -592,7 +624,7 @@ def test_repository_and_kind_axes(service: Service) -> None:
     assert [p.item_id for p in plain_todos] == [ids["todo"]]
 
 
-def test_item_type_reason_and_title_axes(service: Service) -> None:
+def test_item_type_reason_and_search_axes(service: Service) -> None:
     ids = _populate(service)
     now = at(days=3)
     projections = service.projections(now)
@@ -611,6 +643,43 @@ def test_item_type_reason_and_title_axes(service: Service) -> None:
 
     matched = service.filter_items(projections, Filters(title_contains="PLAIN"), now)
     assert [p.item_id for p in matched] == [ids["todo"]]
+
+
+def test_the_search_reads_more_than_the_title(service: Service) -> None:
+    """A repository, a number and an author are how I remember an item as often
+    as its words, so each of them answers the box."""
+    ids = _populate(service)
+    now = at(days=3)
+    projections = service.projections(now)
+
+    def found(needle: str) -> list[str]:
+        return [
+            p.item_id
+            for p in service.filter_items(
+                projections, Filters(title_contains=needle), now
+            )
+        ]
+
+    assert found("WGPU") == [ids["review"]]
+    assert found("some-org/thing") == [ids["external"]]
+    assert found("301") == [ids["sweep"]]
+    assert found("#301") == [ids["sweep"]]
+    assert found("carol") == [ids["external"]]
+    # A TODO has no title, no repository and no number; its text is what it has.
+    assert found("plain todo") == [ids["todo"]]
+    assert found("no item says this") == []
+
+
+def test_no_search_match_crosses_two_fields(service: Service) -> None:
+    """The fields are joined for one substring pass, so a needle spanning the
+    join must not match: an author is not a continuation of a repository."""
+    _populate(service)
+    now = at(days=3)
+    projections = service.projections(now)
+    for needle in ("solobob", "bob301", "solo bob"):
+        assert (
+            service.filter_items(projections, Filters(title_contains=needle), now) == []
+        )
 
 
 def test_waiting_longer_than(service: Service) -> None:
@@ -649,6 +718,46 @@ def test_a_bot_pull_request_reaches_the_bot_level_through_the_github_layer(
 
     assert from_bot.priority == "low"
     assert from_human.priority == "triage"
+
+
+def test_a_review_decision_survives_the_round_trip_through_the_log(
+    service: Service,
+) -> None:
+    """The same seam as the bot level: `translate` writes the decision onto the
+    metadata observation and the fold reads it back off the stored row, where a
+    payload is JSON and the enum has become a plain string again."""
+    import fake_github as fake
+    from oss_dashboard.github.translate import events_from_snapshot, parse_item_node
+
+    approved = parse_item_node(
+        fake.pull_request(number=11, review_decision="APPROVED")
+    )
+    owed = parse_item_node(
+        fake.pull_request(number=12, review_decision="REVIEW_REQUIRED")
+    )
+    assert approved is not None and owed is not None
+
+    for state in (approved, owed):
+        service.record_observed(
+            state.identity, events_from_snapshot(state, "me"), now=at(days=3)
+        )
+
+    assert (
+        service.projection(approved.identity.item_id).review_decision
+        is ReviewDecision.APPROVED
+    )
+    assert service.projection(owed.identity.item_id).review_decision is None
+
+    # A second recording of the same observations is a no-op, decision included.
+    before = service.store.event_count()
+    service.record_observed(
+        approved.identity, events_from_snapshot(approved, "me"), now=at(days=3)
+    )
+    assert service.store.event_count() == before
+    assert (
+        service.projection(approved.identity.item_id).review_decision
+        is ReviewDecision.APPROVED
+    )
 
 
 def test_the_configured_order_is_the_sort_and_group_order(service: Service) -> None:
@@ -1227,3 +1336,52 @@ def test_activity_discovered_after_a_synthetic_watermark_still_counts(
     )
     assert again.state is ItemState.ACTIVE
     assert again.reasons == (AttentionReason.ASSIGNED,)
+
+
+# --- unread ------------------------------------------------------------------
+
+
+def test_reading_and_keeping_unread_round_trip(service: Service) -> None:
+    item = service.add_manual_item("read me", now=at(hours=0))
+    assert item.unread is True
+
+    read = service.mark_read(item.item_id, now=at(hours=1))
+    assert read.unread is False
+    # A read is an event like any other; it answers nothing.
+    assert read.state is ItemState.ACTIVE
+    assert read.dismissal_watermark is None
+
+    kept = service.keep_unread(item.item_id, now=at(hours=2))
+    assert kept.unread is True
+
+    kinds = [e.kind for e in service.store.events_for(item.item_id)]
+    assert kinds == [
+        EventKind.ITEM_ADDED,
+        EventKind.MARKED_READ,
+        EventKind.KEPT_UNREAD,
+    ]
+
+
+def test_marking_done_reads_but_a_snooze_does_not(service: Service) -> None:
+    done_item = service.add_manual_item("done reads", now=at(hours=0))
+    service.mark_done(done_item.item_id, now=at(hours=1))
+    assert service.projection(done_item.item_id).unread is False
+
+    slept = service.add_manual_item("asleep, still unread", now=at(hours=0))
+    service.snooze(slept.item_id, wake_at=at(days=2), now=at(hours=1))
+    assert service.projection(slept.item_id).unread is True
+
+
+def test_the_unread_filter_keeps_only_the_unread(service: Service) -> None:
+    unread = service.add_manual_item("not yet seen", now=at(hours=0))
+    seen = service.add_manual_item("already seen", now=at(hours=0))
+    service.mark_read(seen.item_id, now=at(hours=1))
+
+    projections = service.projections(now=at(hours=2))
+    matched = service.filter_items(
+        projections, Filters(unread=True), now=at(hours=2)
+    )
+    assert [p.item_id for p in matched] == [unread.item_id]
+    # Off by default: the bare filter keeps both.
+    both = service.filter_items(projections, Filters(), now=at(hours=2))
+    assert {p.item_id for p in both} == {unread.item_id, seen.item_id}

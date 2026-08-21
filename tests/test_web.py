@@ -38,6 +38,7 @@ from oss_dashboard.service import Service
 from oss_dashboard.snooze import local_timezone
 from oss_dashboard.store import Store
 from oss_dashboard.web import create_app
+from oss_dashboard.web.display import ICONS
 
 CONFIG_WITH_COMMENTS = """\
 # Kept by hand. This comment must survive every settings write.
@@ -281,6 +282,284 @@ async def test_title_search_and_priority_filter(web: Harness) -> None:
         high = (await http.get("/?priority=high")).text
         assert "wayland surface loss" in high
         assert "occlusion query support" not in high
+
+
+@pytest.mark.anyio
+async def test_the_search_reads_the_repository_number_and_author(web: Harness) -> None:
+    """The whole row is searchable, not only its words: the reference and the
+    author are on screen beside the title and read the same way."""
+    from conftest import ev
+
+    item = ItemIdentity.for_github("gfx-rs", "naga", 7331, ItemType.PR)
+    author = "jmartin-dev"
+    web.service.record_observed(
+        item,
+        [
+            ev(item, EventKind.ITEM_CREATED, utcnow(), actor=author, title="hlsl"),
+            ev(item, EventKind.REVIEW_REQUESTED, utcnow(), actor=author),
+        ],
+    )
+    web.service.add_manual_item("write the changelog")
+
+    async with client(web) as http:
+        for needle in ("naga", "gfx-rs%2Fnaga", "7331", "%237331", "JMARTIN-DEV"):
+            rows = rendered_list((await http.get(f"/?q={needle}")).text)
+            assert "gfx-rs/naga" in rows, needle
+            assert "write the changelog" not in rows, needle
+        # The TODO has no repository, number or author; its text is what it has.
+        todo = rendered_list((await http.get("/?q=changelog")).text)
+        assert "write the changelog" in todo
+        assert "gfx-rs/naga" not in todo
+        empty = rendered_list((await http.get("/?q=no+row+says+this")).text)
+        assert "write the changelog" not in empty
+        assert "gfx-rs/naga" not in empty
+
+
+@pytest.mark.anyio
+async def test_the_repository_half_of_a_reference_toggles_the_repository_filter(
+    web: Harness,
+) -> None:
+    """One unbroken token: the repository is the link, `#N` is plain beside it."""
+    web.service.add_github_item(GitHubRef("gfx-rs", "wgpu", 7331))
+
+    async with client(web) as http:
+        rows = rendered_list((await http.get("/")).text)
+        filtered = rendered_list((await http.get("/?repo=gfx-rs%2Fwgpu")).text)
+
+    assert (
+        '<span><a class="ref" href="?repo=gfx-rs%2Fwgpu"'
+        ' title="Filter by gfx-rs/wgpu">gfx-rs/wgpu</a>#7331</span>'
+    ) in rows
+    # Pressing the same link again clears the axis instead of repeating it.
+    assert '<a class="ref" href="?" title="Filter by gfx-rs/wgpu">' in filtered
+
+
+@pytest.mark.anyio
+async def test_an_external_one_off_links_to_the_external_bucket(
+    web: Harness,
+) -> None:
+    """The Repository axis matches an unconfigured repository only by bucket, so
+    the link toggles the bucket: its own name would select nothing."""
+    web.service.add_github_item(GitHubRef("bevyengine", "bevy", 19204))
+
+    async with client(web) as http:
+        rows = rendered_list((await http.get("/")).text)
+        by_name = rendered_list((await http.get("/?repo=bevyengine%2Fbevy")).text)
+        by_bucket = rendered_list((await http.get("/?repo=external")).text)
+
+    assert (
+        '<a class="ref" href="?repo=external" title="Filter by external one-offs">'
+        "bevyengine/bevy</a>#19204"
+    ) in rows
+    assert "bevyengine/bevy</a>#19204" not in by_name
+    assert "bevyengine/bevy</a>#19204" in by_bucket
+
+
+@pytest.mark.anyio
+async def test_a_todo_row_has_no_repository_link(web: Harness) -> None:
+    """A plain TODO is in no repository at all, so there is nothing to toggle."""
+    web.service.add_manual_item("write the audit scope")
+
+    async with client(web) as http:
+        rows = rendered_list((await http.get("/")).text)
+
+    assert "write the audit scope" in rows
+    assert 'class="ref"' not in rows
+    assert "<span>—</span>" in rows
+
+
+def _one_row(rows: str, needle: str) -> str:
+    """The one row that mentions `needle`, so ordering within it can be read."""
+    start = rows.rindex('<div class="row', 0, rows.index(needle))
+    end = rows.find('<div class="row', start + 1)
+    return rows[start:] if end < 0 else rows[start:end]
+
+
+def _observed_pull_request(
+    web: Harness,
+    number: int,
+    author: str,
+    *,
+    decision: str | None = None,
+    draft: bool = False,
+    merged: bool = False,
+) -> None:
+    """One pull request on the list, seeded the way a refresh would record it."""
+    from conftest import ev
+
+    item = ItemIdentity.for_github("gfx-rs", "wgpu", number, ItemType.PR)
+    events = [
+        ev(
+            item,
+            EventKind.ITEM_CREATED,
+            utcnow(),
+            actor=author,
+            title=f"pr {number}",
+        ),
+        ev(
+            item,
+            EventKind.ITEM_METADATA,
+            utcnow(),
+            title=f"pr {number}",
+            review_decision=decision,
+            is_draft=draft,
+        ),
+        ev(item, EventKind.REVIEW_REQUESTED, utcnow(), actor=author),
+    ]
+    if merged:
+        events.append(ev(item, EventKind.MERGED, utcnow()))
+    web.service.record_observed(item, events)
+
+
+@pytest.mark.anyio
+async def test_a_github_row_names_its_author_and_a_todo_names_none(
+    web: Harness,
+) -> None:
+    """Line two says who wrote the item — avatar and login, as the Insights rows
+    draw them. A TODO has no author, so it gets no byline at all."""
+    _observed_pull_request(web, 7331, "inner-daemons")
+    web.service.add_manual_item("write the audit scope")
+
+    async with client(web) as http:
+        rows = rendered_list((await http.get("/")).text)
+
+    assert (
+        '<span class="byline">'
+        '<img class="avatar" src="https://github.com/inner-daemons.png?size=40" alt="">'
+        "inner-daemons</span>"
+    ) in rows
+    # One byline on the page, and the TODO's row is the one without it.
+    assert rows.count('class="byline"') == 1
+    # It follows the reference on the same line, not the title above it.
+    row = _one_row(rows, 'class="byline"')
+    assert row.index("#7331</span>") < row.index('class="byline"')
+
+
+@pytest.mark.anyio
+async def test_a_decided_pull_request_wears_the_matching_badge(web: Harness) -> None:
+    """Only the two decisions get a badge. A pull request nobody has decided on
+    wears none rather than an empty one."""
+    _observed_pull_request(web, 7331, "alice", decision="approved")
+    _observed_pull_request(web, 7290, "bob", decision="changes-requested")
+    _observed_pull_request(web, 7205, "carol")
+
+    async with client(web) as http:
+        rows = rendered_list((await http.get("/")).text)
+
+    assert '<span class="approved">approved</span>' in rows
+    assert '<span class="changes">changes requested</span>' in rows
+    assert rows.count('class="approved"') == 1
+    assert rows.count('class="changes"') == 1
+    # The badge sits at the end of the line, after the reasons.
+    row = _one_row(rows, 'class="approved"')
+    assert row.index(">review requested</span>") < row.index('class="approved"')
+
+
+@pytest.mark.anyio
+async def test_a_draft_row_wears_the_muted_draft_octicon(web: Harness) -> None:
+    """The way GitHub draws them: the draft glyph in the muted colour while the
+    pull request is open, and the glyph for how it settled once it is not."""
+    _observed_pull_request(web, 7331, "alice", draft=True)
+    _observed_pull_request(web, 7290, "bob")
+    _observed_pull_request(web, 7205, "carol", draft=True, merged=True)
+
+    async with client(web) as http:
+        rows = rendered_list((await http.get("/?state=all")).text)
+
+    draft_glyph = (
+        '<svg class="icon draft" viewBox="0 0 16 16" aria-hidden="true">'
+        f'{ICONS["draft"]}</svg>'
+    )
+    assert _one_row(rows, "pr 7331").count(draft_glyph) == 1
+    # Only the draft. An open pull request that is not one stays green.
+    assert rows.count('class="icon draft"') == 1
+    assert 'class="icon open"' in _one_row(rows, "pr 7290")
+    assert 'class="icon merged"' in _one_row(rows, "pr 7205")
+    # The class is what makes it muted, so the rule behind it has to be there.
+    assert ".type .draft { fill:var(--muted); }" in _app_css()
+
+
+# --- unread -------------------------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_the_unread_door_leads_the_bar_and_counts_what_it_hides(
+    web: Harness,
+) -> None:
+    unread = web.service.add_manual_item("not yet seen")
+    seen = web.service.add_manual_item("already seen")
+    web.service.mark_read(seen.item_id)
+
+    async with client(web) as http:
+        page = (await http.get("/")).text
+        assert 'id="unread-door"' in page
+        assert page.index('id="unread-door"') < page.index("State:")
+        assert 'aria-pressed="false"' in page
+        assert '<span class="count">1</span>' in page
+
+        behind = (await http.get("/?unread=1")).text
+        rows = rendered_list(behind)
+        assert "not yet seen" in rows
+        assert "already seen" not in rows
+        assert 'id="unread-door" aria-pressed="true"' in behind
+
+        # The door's own colour has to exist in both palettes.
+        css = _app_css()
+        assert css.count("--unread:") >= 2
+
+    assert unread.unread is True
+
+
+@pytest.mark.anyio
+async def test_the_token_marks_read_and_the_modal_takes_it_back(
+    web: Harness,
+) -> None:
+    item = web.service.add_manual_item("look at me")
+
+    async with client(web) as http:
+        rows = rendered_list((await http.get("/")).text)
+        row = _one_row(rows, "look at me")
+        assert 'class="row is-unread"' in row
+        assert '<button class="readcell" type="button" data-action="read"' in row
+
+        assert (
+            await http.post("/items/read", data={"item_id": item.item_id})
+        ).status_code == 204
+        rows = rendered_list((await http.get("/")).text)
+        row = _one_row(rows, "look at me")
+        assert "is-unread" not in row
+        # A read row keeps the empty cell so nothing shifts.
+        assert '<span class="readcell"><span class="dot"></span></span>' in row
+
+        assert (
+            await http.post("/items/unread", data={"item_id": item.item_id})
+        ).status_code == 204
+        assert web.service.projection(item.item_id).unread is True
+
+        missing = await http.post("/items/read", data={"item_id": "no-such-item"})
+        assert missing.status_code == 404
+
+
+@pytest.mark.anyio
+async def test_the_modal_offers_keep_unread_and_the_page_wires_the_reads(
+    web: Harness,
+) -> None:
+    item = web.service.add_manual_item("keep me unread")
+
+    async with client(web) as http:
+        modal = await http.get("/items/modal", params={"id": item.item_id})
+        assert 'data-action="keep-unread"' in modal.text
+        assert ">Keep unread<" in modal.text
+
+    js = _app_js()
+    # Opening an item is the read; the unread view re-applies itself only
+    # after a refresh this page pressed.
+    assert "'/items/read'" in js
+    assert "'/items/unread'" in js
+    assert "pressedRefreshHere" in js
+    assert "function autoUnread" in js
+    # The door sits outside the list fragment, so the page keeps its count.
+    assert "function syncDoor" in js
 
 
 # --- the add field ------------------------------------------------------------
@@ -1102,6 +1381,9 @@ async def test_history_and_item_modal_fragments(web: Harness) -> None:
         assert modal.status_code == 200
         assert 'data-action="dismiss"' in modal.text
         assert 'data-action="reactivate"' in modal.text
+        # The priority dropdown stays on a done item: choosing a level
+        # reactivates at it.
+        assert 'data-action="priority"' in modal.text
 
 
 @pytest.mark.anyio
@@ -2852,7 +3134,7 @@ async def test_erasing_the_insights_data_leaves_the_log_and_the_settings(
     assert web.path.read_text(encoding="utf-8") == settings_before
     # The page reads as a repository with nothing stored.
     assert "mipmap generation" not in page
-    assert "0 PRs tracked \u00b7 last refreshed never" in page
+    assert "0 PRs tracked \u00b7 refreshed never" in page
 
 
 @pytest.mark.anyio
@@ -2955,3 +3237,62 @@ async def test_an_insights_erase_retires_the_derivations_held_in_this_process(
         page = (await http.get("/insights")).text
 
     assert "mipmap generation" not in page
+
+
+# --- what the file holds ------------------------------------------------------
+
+
+def storage_section(page: str) -> str:
+    """Just the storage section, so the erase notes above it cannot answer."""
+    return page[page.index("What the file holds") :]
+
+
+@pytest.mark.anyio
+async def test_the_settings_page_says_what_the_file_holds(web: Harness) -> None:
+    """Below the erase buttons: the size on disk, both shares, and the
+    repositories the rows are for."""
+    from oss_dashboard.storage import format_size, storage_report
+
+    _seed_insights(web)
+    store = web.service.store
+    identity = ItemIdentity.for_github("gfx-rs", "wgpu", 11, ItemType.PR)
+    store.append(
+        Event(
+            item_id=store.ensure_item(identity).item_id,
+            kind=EventKind.COMMENT,
+            occurred_at=utcnow(),
+            natural_key="storage:1",
+            actor="quartzvale",
+            payload={"body": "x" * 300},
+        )
+    )
+
+    async with client(web) as http:
+        response = await http.get("/settings")
+    assert response.status_code == 200
+    section = storage_section(response.text)
+
+    report = storage_report(store)
+    assert report.dashboard > 0
+    assert report.insights > 0
+    assert format_size(report.total) in section
+    assert f"{format_size(report.dashboard)} of dashboard data" in section
+    assert f"{format_size(report.insights)} of insights data" in section
+    assert "gfx-rs/wgpu" in section
+
+
+@pytest.mark.anyio
+async def test_the_storage_section_reads_as_zero_before_anything_is_stored(
+    web: Harness,
+) -> None:
+    """The file has a size from the first migration, so the total stands while
+    a share is nothing at all."""
+    from oss_dashboard.storage import storage_report
+
+    async with client(web) as http:
+        section = storage_section((await http.get("/settings")).text)
+
+    report = storage_report(web.service.store)
+    assert report.total > 0
+    assert report.insights == 0
+    assert "0 B of insights data" in section

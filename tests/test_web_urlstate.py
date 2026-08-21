@@ -62,6 +62,8 @@ def test_defaults_encode_to_an_empty_query() -> None:
         "reason=reminder",
         "reason=watched_activity",
         "waiting=3d",
+        "unread=1",
+        "unread=1&state=all",
         "q=occlusion+query",
         "group=repository",
         "sort=waiting",
@@ -165,6 +167,16 @@ def test_unknown_values_are_dropped_not_raised() -> None:
     assert view.filters.repo_kinds == frozenset()
     assert view.sort is SortKey.PRIORITY
     assert view.filters.states == frozenset({ItemState.ACTIVE})
+
+
+def test_the_unread_axis_is_a_flag_that_encodes_first() -> None:
+    assert parse("").filters.unread is False
+    assert parse("unread=1").filters.unread is True
+    assert parse("unread=true").filters.unread is True
+    assert parse("unread=0").filters.unread is False
+
+    # It leads the query, the way its button leads the bar.
+    assert view_query(parse("unread=yes&state=all")) == "unread=1&state=all"
 
 
 def test_a_priority_token_is_kept_whatever_the_levels_are() -> None:

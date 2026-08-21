@@ -43,6 +43,7 @@ from .events import (
     DISMISSAL_KINDS,
     REMINDER_ENDING_KINDS,
     SNOOZE_ENDING_KINDS,
+    UNREAD_RAISING_KINDS,
     AttentionReason,
     Event,
     EventKind,
@@ -50,6 +51,7 @@ from .events import (
     ItemState,
     ItemType,
     RepoKind,
+    ReviewDecision,
 )
 
 __all__ = [
@@ -172,6 +174,17 @@ class Projection:
     #: A reminder still waiting to fire. Independent of `snooze`; an item can
     #: hold both, which is what the remind-me "also snooze" switch writes.
     reminder: ReminderInfo | None = None
+    #: Where the review stands, as the last metadata observation described it.
+    #: None for an issue, for a TODO, and for a pull request nobody has decided
+    #: on yet.
+    review_decision: ReviewDecision | None = None
+    #: A pull request nobody has been asked to look at yet. False for an issue
+    #: and for a TODO. Read only while the item is open: closing or merging a
+    #: draft settles it like any other item.
+    is_draft: bool = False
+    #: Someone else's observed activity outran my last read of the item, or no
+    #: read was ever written: a newly tracked item is unread until its first.
+    unread: bool = True
 
     @property
     def item_type(self) -> ItemType | None:
@@ -265,6 +278,12 @@ class _State:
     title: str | None = None
     url: str | None = None
     text: str | None = None
+    review_decision: ReviewDecision | None = None
+    is_draft: bool = False
+    #: My last read of the item, and the last observed act by someone else.
+    #: `unread` is the second outrunning the first; no read at all is unread.
+    last_read_at: datetime | None = None
+    last_observed_at: datetime | None = None
     last_tool_action_at: datetime | None = None
     identity_item_type: ItemType | None = None
     observed_item_type: ItemType | None = None
@@ -363,6 +382,13 @@ def evaluate(
         added_item_type=state.added_item_type,
         is_merged=state.is_merged,
         reminder=state.reminder,
+        review_decision=state.review_decision,
+        is_draft=state.is_draft,
+        unread=state.last_read_at is None
+        or (
+            state.last_observed_at is not None
+            and state.last_observed_at > state.last_read_at
+        ),
     )
 
 
@@ -554,6 +580,11 @@ def _apply(state: _State, event: Event, rescinded: frozenset[str] = frozenset())
     if kind in ARCHIVE_SORT_KINDS and not taken_back:
         state.last_tool_action_at = at
 
+    # Someone else's act on GitHub stands the item unread; mine does not, and a
+    # metadata move says nothing about who acted.
+    if kind in UNREAD_RAISING_KINDS and not event.by_me:
+        state.last_observed_at = at
+
     match kind:
         case EventKind.ITEM_CREATED:
             state.created_at = at
@@ -577,6 +608,14 @@ def _apply(state: _State, event: Event, rescinded: frozenset[str] = frozenset())
                 state.title = event.payload["title"]
             if "url" in event.payload:
                 state.url = event.payload["url"]
+            # An event that makes no claim leaves the standing one alone; one
+            # that claims nothing withdraws it. The latest observation wins.
+            if "review_decision" in event.payload:
+                state.review_decision = _payload_review_decision(
+                    event.payload["review_decision"]
+                )
+            if "is_draft" in event.payload:
+                state.is_draft = event.payload["is_draft"] is True
             state.observed_item_type = _payload_item_type(
                 event.payload.get("item_type"), state.observed_item_type
             )
@@ -666,8 +705,17 @@ def _apply(state: _State, event: Event, rescinded: frozenset[str] = frozenset())
             state.priority_changed_at = priority_changed_at
 
         case EventKind.MARKED_DONE:
+            # Marking done reads the item too; a later rescind restores the
+            # item, not the fact I looked at it.
+            state.last_read_at = at
             if dismisses:
                 _mark_done(state, event)
+
+        case EventKind.MARKED_READ:
+            state.last_read_at = at
+
+        case EventKind.KEPT_UNREAD:
+            state.last_read_at = None
 
         case EventKind.SYNTHETIC_DONE:
             # The tool wrote this, so it settles only what the tool had already
@@ -1053,6 +1101,18 @@ def _payload_item_type(raw: object, fallback: ItemType | None) -> ItemType | Non
         except ValueError:
             return fallback
     return fallback
+
+
+def _payload_review_decision(raw: object) -> ReviewDecision | None:
+    """A value the log does not recognise reads as no decision, not as an error."""
+    if isinstance(raw, ReviewDecision):
+        return raw
+    if isinstance(raw, str):
+        try:
+            return ReviewDecision(raw)
+        except ValueError:
+            return None
+    return None
 
 
 def _payload_repo_kind(raw: object) -> RepoKind | None:

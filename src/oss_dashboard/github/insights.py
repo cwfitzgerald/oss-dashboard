@@ -18,6 +18,7 @@ from ..bus import Bus, Message
 from ..insights.models import (
     FORCE_PUSH_KEY_PREFIX,
     EventKind,
+    FetchBound,
     PrSnapshot,
     PrState,
     RepoFetchState,
@@ -248,11 +249,18 @@ async def _press(
 ) -> InsightsRefreshResult:
     floor = _Floor(client, rate_limit_floor)
     state = writer.repo_state(repo) or RepoFetchState()
-    backfilling = not state.backfill_done
+    cutoff = None if state.bound is None else state.bound.cutoff(now())
+    # A bound wider than the depth the last backfill reached opens the backfill
+    # again, from the front: this press has history to read that no press read.
+    reopened = state.backfill_done and _reopens(cutoff, state.backfill_cutoff)
+    backfilling = not state.backfill_done or reopened
     watermark = None if backfilling else state.watermark
-    cursor = state.resume_cursor
+    cursor = None if reopened else state.resume_cursor
     resumed = cursor is not None
     mark = state.pending_watermark if resumed else None
+    #: Where the walk stops. A backfill has no watermark, so the bound alone
+    #: holds it; a delta walk stops at whichever of the two is later.
+    stop_floor = _later(watermark, cutoff)
 
     walk = _Walk()
     progress = _Progress(
@@ -262,6 +270,7 @@ async def _press(
         backfilling=backfilling,
         resumed=resumed,
         watermark=watermark,
+        bound=state.bound,
         stored=writer.pr_count(repo),
     )
     reporter.publish("source_started", source=SOURCE_PULLS, detail=progress.pulls())
@@ -269,6 +278,9 @@ async def _press(
     pipeline: list[_PageWork] = []
     page_task: asyncio.Task[dict[str, Any] | None] | None = None
     finished = False
+    #: True once a pull request older than the stop floor ended the walk. Set at
+    #: most once: such a node is the last one the walk reads.
+    stop = False
     #: True once the floor left a page's timelines unread, or a page failed.
     broken = False
 
@@ -357,7 +369,6 @@ async def _press(
                     )
                     progress.total = _total_count(connection)
 
-                stop = False
                 fresh: list[PrSnapshot] = []
                 for node in connection.get("nodes") or []:
                     snapshot = _parse_pull_request(node)
@@ -365,7 +376,7 @@ async def _press(
                         continue
                     if mark is None:
                         mark = snapshot.updated_at - _WATERMARK_MARGIN
-                    if watermark is not None and snapshot.updated_at < watermark:
+                    if stop_floor is not None and snapshot.updated_at < stop_floor:
                         stop = True
                         break
                     # A pull request GitHub has not touched since the press that
@@ -469,12 +480,19 @@ async def _press(
                 mark is not None and (passed is None or mark > passed)
             ):
                 passed = mark
+            # How deep this backfill got: the bound stopped it, or it ran out of
+            # pages and reached the true beginning. A delta walk keeps whatever
+            # depth an earlier backfill recorded — narrowing discards nothing.
+            reached = state.backfill_cutoff
+            if backfilling:
+                reached = cutoff if stop else None
             state = replace(
                 state,
                 watermark=passed,
                 resume_cursor=None,
                 pending_watermark=None,
                 backfill_done=True,
+                backfill_cutoff=reached,
             )
         state = await _resolve_permissions(
             writer,
@@ -1673,17 +1691,45 @@ def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _later(first: datetime | None, second: datetime | None) -> datetime | None:
+    """The later of two instants, either of which may be no instant at all."""
+    if first is None:
+        return second
+    if second is None:
+        return first
+    return max(first, second)
+
+
+def _reopens(requested: datetime | None, reached: datetime | None) -> bool:
+    """Whether a backfill to `requested` asks for history `reached` never read.
+
+    `reached` of None is the true beginning, which nothing is deeper than, so
+    nothing reopens it. A requested cutoff shallower than the recorded depth is
+    a narrowing, which reads nothing new.
+    """
+    return reached is not None and (requested is None or requested < reached)
+
+
 # --- progress ----------------------------------------------------------------
 
 
 def _walk_detail(
-    backfilling: bool, resumed: bool, watermark: datetime | None
+    backfilling: bool,
+    resumed: bool,
+    watermark: datetime | None,
+    bound: FetchBound | None = None,
 ) -> str:
     if backfilling:
-        return "resuming backfill" if resumed else "all time backfill"
+        if bound is None:
+            return "resuming backfill" if resumed else "all time backfill"
+        kind = "resuming backfill" if resumed else "backfill"
+        return f"{kind} · last {bound.value}"
     if watermark is None:
         return "everything"
-    return f"updated since {watermark:%b} {watermark.day}"
+    day = f"{watermark:%b} {watermark.day}"
+    if watermark.year != datetime.now(watermark.tzinfo or timezone.utc).year:
+        day = f"{day}, {watermark.year}"
+    return f"updated since {day}"
 
 
 def _total_count(connection: Mapping[str, Any]) -> int | None:
@@ -1702,13 +1748,17 @@ class _Progress:
     backfilling: bool
     resumed: bool
     watermark: datetime | None
+    #: The remembered fetch bound, None for all time.
+    bound: FetchBound | None
     #: Pull requests the store already held.
     stored: int
     #: The repository's every-pull-request total, from the first list page.
     total: int | None = None
 
     def pulls(self) -> str:
-        detail = _walk_detail(self.backfilling, self.resumed, self.watermark)
+        detail = _walk_detail(
+            self.backfilling, self.resumed, self.watermark, self.bound
+        )
         if not self.walk.pages:
             return detail
         page = f"page {self.walk.pages}"

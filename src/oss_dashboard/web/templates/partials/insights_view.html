@@ -3,20 +3,45 @@
    the way back out of a snapshot — rewrites all of them at once and none is
    left answering for the URL the page was loaded with. #}
 <div class="repohead">
-  <details class="dd" id="insights-repos">
-    <summary class="select">{{ repo.full_name }} <span class="caret"></span></summary>
-    <div class="menu">
-      {% for candidate in repositories %}
-      <a class="mi{% if candidate.full_name == repo.full_name %} on{% endif %}" href="?{{ insights_set_query(view, 'repo', candidate.full_name|lower) }}">{{ candidate.full_name }}</a>
+  {# Free text reaches any owner/name; the list is one flat set of suggestions —
+     configured repositories, then whatever the store already holds. Selecting
+     fetches nothing, and Enter submits the form, so the box works without a
+     script. A week is one repository's instant, so the form drops it. #}
+  <form method="get" class="combo" id="insights-repo-combo">
+    {{ insights_hidden_inputs(view, ('repo', 'cmp', 'week')) }}
+    <input type="text" name="repo" id="insights-repo-input" value="{{ repo.full_name }}"
+           autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="Repository">
+    <span class="caret"></span>
+    <div class="menu" id="insights-repos">
+      {% for candidate in repo_suggestions %}
+      <a class="mi{% if candidate|lower == repo.full_name|lower %} on{% endif %}" data-repo="{{ candidate|lower }}" href="?{{ insights_set_query(view, 'repo', candidate|lower) }}">{{ candidate }}</a>
       {% endfor %}
     </div>
-  </details>
-  <button class="btn primary" type="button" id="insights-refresh" data-repo="{{ repo.full_name }}"{% if not insights_refresh_available %} data-unavailable="1"{% endif %}>Refresh repository</button>
-  <span class="fetched">{{ pr_count }} PR{{ "" if pr_count == 1 else "s" }} tracked · last refreshed {{ format_stamp(last_refreshed) if last_refreshed else "never" }}</span>
+  </form>
+  <span class="fetched">{{ pr_count }} PR{{ "" if pr_count == 1 else "s" }} tracked · refreshed {{ format_stamp(last_refreshed) if last_refreshed else "never" }}</span>
+  {# The face names the stored bound; the caret's menu rewrites it and fetches
+     nothing — the next press reads it from the store. The menu is a form, so
+     it works without a script; the script keeps the choice in place. #}
+  <span class="split">
+    <button class="btn primary" type="button" id="insights-refresh" data-repo="{{ repo.full_name }}"{% if not insights_refresh_available %} data-unavailable="1"{% endif %}>Refresh repository · {{ fetch_bound or 'all' }}</button>
+    <details class="dd" id="bounddd">
+      <summary class="btn primary" aria-label="Refresh bound"><span class="caret"></span></summary>
+      <form method="post" action="/insights/bound" class="menu" id="boundform">
+        <input type="hidden" name="repo" value="{{ repo.full_name|lower }}">
+        <div class="mhead">Fetch PRs updated in the last</div>
+        <button class="mi{% if fetch_bound == '3m' %} on{% endif %}" name="bound" value="3m">3 months</button>
+        <button class="mi{% if fetch_bound == '1y' %} on{% endif %}" name="bound" value="1y">1 year</button>
+        <button class="mi{% if fetch_bound == '5y' %} on{% endif %}" name="bound" value="5y">5 years</button>
+        <button class="mi{% if not fetch_bound %} on{% endif %}" name="bound" value="">All time</button>
+      </form>
+    </details>
+  </span>
 </div>
 
 {# Three frames on the same stored timeline. Switching recomputes and fetches
-   nothing, which is why these are plain links. #}
+   nothing, which is why these are plain links. Import and Export sit on this
+   line's right, directly below Refresh: the same act — filling the store — by
+   another road. Neither contacts GitHub. #}
 <div class="rulebar">
   <span>Response rule:</span>
   <span class="seg" id="insights-rule">
@@ -24,8 +49,17 @@
     <a href="?{{ insights_set_query(view, 'rule', Rule.WRITE.value) }}" aria-pressed="{{ 'true' if view.rule == Rule.WRITE else 'false' }}">Write access</a>
     <a href="?{{ insights_set_query(view, 'rule', Rule.REVIEWS.value) }}" aria-pressed="{{ 'true' if view.rule == Rule.REVIEWS else 'false' }}">Reviews only</a>
   </span>
-  <span>recomputed locally — no fetch</span>
+  <span class="spacer"></span>
+  <form method="post" action="/insights/import" enctype="multipart/form-data" id="insights-import">
+    <input type="hidden" name="repo" value="{{ repo.full_name|lower }}">
+    <label class="btn">Import…<input type="file" name="file" accept=".insights" hidden></label>
+  </form>
+  <a class="btn" id="insights-export" href="/insights/export?repo={{ repo.full_name|lower|urlencode }}">Export</a>
 </div>
+
+{% if notice %}
+<div class="notice quiet" id="insights-notice">{{ notice }}</div>
+{% endif %}
 
 {% if no_push_access %}
 <div class="notice warn" id="insights-no-push">
@@ -76,15 +110,29 @@
       <a data-range="{{ key }}" href="?{{ insights_set_query(view, 'range', key) }}" aria-pressed="{{ 'true' if view.chart_range == key else 'false' }}">{{ label }}</a>
       {% endfor %}
       <a data-range="" href="?{{ insights_set_query(view, 'range', none) }}" aria-pressed="{{ 'true' if chart_range_all else 'false' }}">All</a>
-      {% if chart_range_custom %}
-      <a class="custom" id="rangecustom" data-range="" title="{{ view.chart_range }}" href="?{{ insights_set_query(view, 'range', none) }}" aria-pressed="true">custom<span class="x">&times;</span></a>
-      {% endif %}
     </span>
+    {# The other hand on the same window a drag writes: two dates, exact to the
+       day. The menu opens beside the chip and overlays what sits to its right,
+       so the chart never grows. #}
+    <details class="dd" id="rangecustomdd">
+      <summary class="btn" aria-pressed="{{ 'true' if chart_range_custom else 'false' }}"{% if chart_range_custom %} title="{{ view.chart_range }}"{% endif %}>Custom…</summary>
+      <div class="menu rangepick">
+        <form method="get" id="rangeform">
+          {{ insights_hidden_inputs(view, ('range',)) }}
+          <label>From <input type="date" name="rf" value="{{ custom_range_start }}"></label>
+          <label>to <input type="date" name="rt" value="{{ custom_range_end }}"></label>
+          <button class="btn" type="submit">Apply</button>
+        </form>
+        {% if chart_range_custom %}
+        <a class="mi quiet" data-range="" href="?{{ insights_set_query(view, 'range', none) }}">Clear</a>
+        {% endif %}
+      </div>
+    </details>
     {# The y-axis, the same kind of control as the window beside it: a link the
        server presses, so the chart is mounted on the scale the URL names. #}
     <span class="seg" id="scaleseg">
-      <a data-scale="" href="?{{ insights_set_query(view, 'scale', none) }}" aria-pressed="{{ 'true' if view.chart_scale == ChartScale.ASINH else 'false' }}">Asinh</a>
-      <a data-scale="{{ ChartScale.LINEAR.value }}" href="?{{ insights_set_query(view, 'scale', ChartScale.LINEAR.value) }}" aria-pressed="{{ 'true' if view.chart_scale == ChartScale.LINEAR else 'false' }}">Linear</a>
+      <a data-scale="{{ ChartScale.ASINH.value }}" href="?{{ insights_set_query(view, 'scale', ChartScale.ASINH.value) }}" aria-pressed="{{ 'true' if view.chart_scale == ChartScale.ASINH else 'false' }}">Asinh</a>
+      <a data-scale="" href="?{{ insights_set_query(view, 'scale', none) }}" aria-pressed="{{ 'true' if view.chart_scale == ChartScale.LINEAR else 'false' }}">Linear</a>
     </span>
     <a class="btn weekbtn" id="insights-weekbtn" href="?{{ insights_set_query(view, 'week', none) }}"{% if not view.snapshot_week %} hidden{% endif %}>Back to now</a>
   </div>
@@ -93,6 +141,9 @@
     <div class="tooltip" id="insights-tooltip"></div>
   </div>
   <div class="chartfoot" id="chartfoot"></div>
+  {% if bound_note %}
+  <div class="chartfoot" id="insights-bound-note">{{ bound_note }}</div>
+  {% endif %}
   {# The same data as the chart, and the same weeks: server-rendered, so it is
      there when the library is not. #}
   <details class="astable"><summary>As table</summary>

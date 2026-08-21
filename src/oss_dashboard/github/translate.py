@@ -33,6 +33,7 @@ from ..events import (
     EventKind,
     ItemIdentity,
     ItemType,
+    ReviewDecision,
     github_event,
     github_natural_key,
 )
@@ -98,6 +99,24 @@ def _login(raw: object) -> str | None:
 def _commit_user(raw: object) -> str | None:
     """The login behind a commit's `author` or `committer`, if GitHub linked one."""
     return _login(raw.get("user")) if isinstance(raw, Mapping) else None
+
+
+#: What GitHub's `reviewDecision` values mean here. `REVIEW_REQUIRED` is absent
+#: on purpose: it says a review is still owed, which is not a decision and gets
+#: no badge. So is every value GitHub may add later.
+_REVIEW_DECISIONS: Mapping[str, ReviewDecision] = {
+    "APPROVED": ReviewDecision.APPROVED,
+    "CHANGES_REQUESTED": ReviewDecision.CHANGES_REQUESTED,
+}
+
+
+def _review_decision(raw: object) -> ReviewDecision | None:
+    """A pull request's current review decision, or None when there is none.
+
+    An issue has no such field, and neither has a response from before it was
+    asked for; both read as no decision.
+    """
+    return _REVIEW_DECISIONS.get(raw) if isinstance(raw, str) else None
 
 
 def _is_app_account(raw: object) -> bool:
@@ -267,6 +286,12 @@ class ItemSnapshot:
     assignees: tuple[str, ...] = ()
     requested_users: tuple[str, ...] = ()
     requested_teams: tuple[str, ...] = ()
+    #: GitHub's own summary of where the review stands. Always None for an
+    #: issue, which has no such field.
+    review_decision: ReviewDecision | None = None
+    #: A pull request its author has not asked anyone to look at yet. Always
+    #: False for an issue, which has no such field.
+    is_draft: bool = False
 
     @property
     def identity(self) -> ItemIdentity:
@@ -326,6 +351,10 @@ def parse_item_node(node: Mapping[str, object] | None) -> ItemSnapshot | None:
         assignees=_connection_logins(node.get("assignees")),
         requested_users=_requested(node.get("reviewRequests"), "User"),
         requested_teams=_requested(node.get("reviewRequests"), "Team"),
+        review_decision=_review_decision(node.get("reviewDecision")),
+        # An issue has no such field, and neither has a response from before it
+        # was asked for. Both read as not a draft.
+        is_draft=node.get("isDraft") is True,
     )
 
 
@@ -372,8 +401,10 @@ def events_from_snapshot(
 ) -> list[Event]:
     """State-derived events: creation, current metadata, and close or merge.
 
-    The metadata event keys off the item's `updatedAt`, so an unchanged item
-    contributes nothing on the next refresh and a retitled one contributes one
+    The metadata event carries everything about the item that GitHub can change
+    under it — title, url, type, open or not, draft or not, and the review
+    decision. It keys off the item's `updatedAt`, so an unchanged item
+    contributes nothing on the next refresh and one that moved contributes one
     new row.
 
     The close and merge here name no actor — the item's own fields do not say
@@ -420,6 +451,12 @@ def events_from_snapshot(
                     "url": snapshot.url,
                     "item_type": snapshot.item_type.value,
                     "is_open": snapshot.is_open,
+                    "review_decision": (
+                        snapshot.review_decision.value
+                        if snapshot.review_decision is not None
+                        else None
+                    ),
+                    "is_draft": snapshot.is_draft,
                 },
             )
         )

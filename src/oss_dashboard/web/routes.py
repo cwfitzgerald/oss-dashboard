@@ -12,8 +12,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import TypeVar
@@ -59,8 +60,15 @@ from ..insights.engine import (
     waiting_now,
     weekly_samples,
 )
-from ..insights.models import PrSnapshot, PrState, RepoFetchState, TimelineEvent
+from ..insights.models import (
+    FetchBound,
+    PrSnapshot,
+    PrState,
+    RepoFetchState,
+    TimelineEvent,
+)
 from ..insights.store import InsightsStore
+from ..insights.transfer import TransferError, export_repo, import_repo
 from ..logbook import build_feed
 from ..routing import GitHubRef, RoutingError, RoutingErrorCode, TodoText, route
 from ..runs import (
@@ -84,8 +92,10 @@ from ..snooze import (
     parse_time_of_day,
     resolve_explicit,
 )
+from ..storage import storage_report
 from . import display
 from .insights_urlstate import (
+    RANGE_SEPARATOR,
     UNASSIGNED,
     InsightsSort,
     InsightsView,
@@ -204,11 +214,22 @@ def _list_context(request: Request, view: View) -> dict[str, object]:
     service = _service(request)
     config = service.config
     now = service.now()
-    matched = service.filter_items(service.projections(now), view.filters, now)
+    projections = service.projections(now)
+    matched = service.filter_items(projections, view.filters, now)
     ordered = service.sort_items(matched, view.sort, descending=view.descending)
+    # What the Unread door would show: the same view with only that axis on,
+    # so the count is honest about what the click selects.
+    behind_door = (
+        matched
+        if view.filters.unread
+        else service.filter_items(
+            projections, replace(view.filters, unread=True), now
+        )
+    )
     return {
         "view": view,
         "groups": service.group_items(ordered, view.group),
+        "unread_count": sum(1 for p in behind_door if p.unread),
         "now": now,
         "presets": service.snooze_presets,
         "priorities": _priorities(config),
@@ -274,6 +295,9 @@ async def settings_page(request: Request) -> Response:
             "item_count": store.item_count(),
             "run_count": store.run_count(),
             "insights_totals": InsightsStore(store).stored_totals(),
+            # Measured from the stored rows as the page loads: local SELECTs
+            # over the file this tool already has open.
+            "storage": storage_report(store),
             "erase_phrases": ERASE_PHRASES,
             "refresh_available": request.app.state.refresh_fn is not None,
             "theme": theme,
@@ -486,19 +510,60 @@ def _configured_repository(config: Config, raw: str) -> RepositoryConfig | None:
     return None
 
 
-def _insights_repository(config: Config, view: InsightsView) -> RepositoryConfig | None:
+@dataclass(frozen=True, slots=True)
+class NamedRepository:
+    """A repository reached by plain `owner/name`, configured nowhere.
+
+    Insights measures whatever the store holds for it; the kind axis and the
+    dashboard's configuration have no say here.
+    """
+
+    owner: str
+    name: str
+
+    @property
+    def full_name(self) -> str:
+        return f"{self.owner}/{self.name}"
+
+
+_REPO_NAME = re.compile(r"^([^/\s]+)/([^/\s]+)$")
+
+
+def _named_repository(raw: str) -> NamedRepository | None:
+    match = _REPO_NAME.match(raw.strip())
+    return NamedRepository(*match.groups()) if match else None
+
+
+def _repo_suggestions(config: Config, insights: InsightsStore) -> tuple[str, ...]:
+    """One flat list: the configured repositories, then whatever else the
+    insights store already holds — from a refresh of an unconfigured repo or
+    from an import."""
+    configured = [repo.full_name for repo in _repositories(config)]
+    seen = {name.lower() for name in configured}
+    return tuple(configured) + tuple(
+        name for name in insights.known_repos() if name not in seen
+    )
+
+
+def _insights_repository(
+    config: Config, view: InsightsView
+) -> RepositoryConfig | NamedRepository | None:
     """Which repository the page shows: the one asked for, else the default.
 
-    A name that is not in the configuration reads as no name at all, so a
-    stale bookmark lands on the default rather than an error page.
+    Any `owner/name` stands as itself, configured or not — an unconfigured one
+    shows whatever the store holds, which may be nothing until a refresh or an
+    import. A name that is not one at all reads as no name, so a stale bookmark
+    lands on the default rather than an error page.
     """
+    if view.repo:
+        found = _configured_repository(config, view.repo) or _named_repository(
+            view.repo
+        )
+        if found is not None:
+            return found
     repositories = _repositories(config)
     if not repositories:
         return None
-    if view.repo:
-        found = _configured_repository(config, view.repo)
-        if found is not None:
-            return found
     try:
         default = config.default_repository
     except ConfigError:
@@ -602,6 +667,24 @@ def _assignee_matches(row: Row, wanted: frozenset[str]) -> bool:
     return any(login.lower() in wanted for login, _ in row.assignees)
 
 
+def _search_haystack(row: Row) -> str:
+    """What the search reads on one row: title, author, assignees, number.
+
+    The number appears bare and with a hash, so a typed "#73" matches. The
+    fields join on a newline, which nothing typed into the box can cross, so no
+    match can straddle two of them. The repository is not here: the page is one
+    repository.
+    """
+    parts = (
+        row.pr.title,
+        row.pr.author,
+        *(login for login, _ in row.assignees),
+        str(row.pr.number),
+        f"#{row.pr.number}",
+    )
+    return "\n".join(part for part in parts if part).lower()
+
+
 def _filtered(rows: Sequence[RowT], view: InsightsView) -> list[RowT]:
     """Values within an axis OR, axes AND. One bar, both list shapes."""
     out: list[RowT] = []
@@ -620,7 +703,7 @@ def _filtered(rows: Sequence[RowT], view: InsightsView) -> list[RowT]:
             continue
         if not _assignee_matches(row, view.assignees):
             continue
-        if needle and needle not in row.pr.title.lower():
+        if needle and needle not in _search_haystack(row):
             continue
         out.append(row)
     return out
@@ -821,15 +904,21 @@ def _pct_stats(
     }
 
 
-def _chart_range_state(view: InsightsView) -> dict[str, bool]:
+def _chart_range_state(view: InsightsView) -> dict[str, object]:
     """Which chip reads pressed: a preset, the custom one, or All.
 
     A range the URL cannot read is dropped in parsing, so All says what is
-    drawn. Nothing else decides it: the chips are rendered on every answer.
+    drawn. Nothing else decides it: the chips are rendered on every answer. A
+    custom window also hands the date inputs its two ends, so the form opens
+    on the window it would rewrite.
     """
+    start, _, end = (view.chart_range or "").partition(RANGE_SEPARATOR)
+    custom = view.range_is_custom
     return {
         "chart_range_all": view.range_is_all,
-        "chart_range_custom": view.range_is_custom,
+        "chart_range_custom": custom,
+        "custom_range_start": start if custom else "",
+        "custom_range_end": end if custom else "",
     }
 
 
@@ -943,6 +1032,15 @@ def _derive_insights(
             and state.has_push_access is True
             and not read.permissions
         ),
+        "fetch_bound": None if state is None else state.bound,
+        # The quiet line under the chart: where stored history begins when a
+        # bound cut it short. An exhausted walk records no depth and says nothing.
+        "bound_note": (
+            None
+            if state is None or state.backfill_cutoff is None
+            else "stored history begins "
+            f"{display.week_label(state.backfill_cutoff)} — the bound cut it short"
+        ),
         "counts": _insights_counts(rows),
         "assignee_logins": _assignee_logins(read.prs),
         "rows": _ordered(_filtered(rows, view), view),
@@ -977,10 +1075,12 @@ async def _insights_context(request: Request) -> dict[str, object]:
     view = parse_insights_view(request.query_params)
     repo = _insights_repository(config, view)
     now = service.now()
+    insights_store = InsightsStore(service.store)
     empty = _chart_window((), view)
     context: dict[str, object] = {
         "view": view,
         "repositories": _repositories(config),
+        "repo_suggestions": _repo_suggestions(config, insights_store),
         "repo": repo,
         "now": now,
         "rows": [],
@@ -989,6 +1089,8 @@ async def _insights_context(request: Request) -> dict[str, object]:
         "pr_count": 0,
         "insights_unreadable": 0,
         "last_refreshed": None,
+        "fetch_bound": None,
+        "bound_note": None,
         "no_push_access": False,
         "no_permissions": False,
         "pct_stats": None,
@@ -1001,15 +1103,16 @@ async def _insights_context(request: Request) -> dict[str, object]:
         "insights_refresh_available": (
             request.app.state.insights_refresh_fn is not None
         ),
+        # Transient, the way Settings does it: carried once by the redirect
+        # that lands here, dropped by every link the page builds.
+        "notice": request.query_params.get("notice"),
         **_chart_range_state(view),
     }
     if repo is None:
         return context
 
     derivations = _derivations(request)
-    read = _read_insights(
-        InsightsStore(service.store), derivations, repo.full_name, view
-    )
+    read = _read_insights(insights_store, derivations, repo.full_name, view)
     derived, traces = await run_in_threadpool(_derive_insights, read, view, now)
     if read.traces is None:
         derivations.put(read.key, traces)
@@ -1062,12 +1165,15 @@ async def start_insights_refresh(request: Request) -> Response:
         )
     form = await request.form()
     named = str(form.get("repo") or request.query_params.get("repo", ""))
-    repo = _configured_repository(_config(request), named)
+    # Any owner/name presses: an unconfigured repository is how insights are
+    # gathered on repos the dashboard does not follow. The fetch reports a
+    # repository GitHub does not know the way it reports any other failure.
+    repo = _configured_repository(_config(request), named) or _named_repository(named)
     if repo is None:
         return JSONResponse(
             {
                 "status": "unknown_repository",
-                "detail": f"{named or 'nothing'} is not a configured repository",
+                "detail": f"{named or 'nothing'} is not an owner/name repository",
             },
             status_code=400,
         )
@@ -1085,6 +1191,82 @@ async def start_insights_refresh(request: Request) -> Response:
         name="insights-refresh",
     )
     return JSONResponse({"status": "started", "repo": repo.full_name})
+
+
+async def insights_export(request: Request) -> Response:
+    """One repository's insights slice as a file. Contacts nothing."""
+    repo = _named_repository(request.query_params.get("repo", ""))
+    if repo is None:
+        return JSONResponse(
+            {"status": "unknown_repository", "detail": "no owner/name to export"},
+            status_code=400,
+        )
+    blob = export_repo(_service(request).store, repo.full_name)
+    filename = f"{repo.owner}-{repo.name}.insights"
+    return Response(
+        blob,
+        media_type="application/octet-stream",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+def _insights_notice(repo: str | None, notice: str) -> RedirectResponse:
+    pairs = ([] if not repo else [("repo", repo)]) + [("notice", notice)]
+    return RedirectResponse(f"/insights?{urlencode(pairs)}", status_code=303)
+
+
+async def insights_import(request: Request) -> Response:
+    """Replace one repository's slice with an uploaded file's. Contacts nothing.
+
+    The file names the repository, so the page lands on what it filled; a file
+    this build must not read bounces back to the repository it was pressed on.
+    """
+    form = await request.form()
+    pressed_on = str(form.get("repo") or "") or None
+    upload = form.get("file")
+    if upload is None or isinstance(upload, str):
+        return _insights_notice(pressed_on, "nothing imported: no file arrived")
+    blob = await upload.read()
+    try:
+        imported = import_repo(_service(request).store, blob)
+    except TransferError as error:
+        return _insights_notice(pressed_on, f"nothing imported: {error}")
+    return _insights_notice(imported, f"{imported} imported, replaced wholesale")
+
+
+async def set_insights_bound(request: Request) -> Response:
+    """Remember how far back this repository's next press walks. Contacts
+    nothing: the bound is read by the walk, not enforced here.
+    """
+    form = await request.form()
+    named = str(form.get("repo") or "")
+    repo = _configured_repository(_config(request), named) or _named_repository(named)
+    if repo is None:
+        return JSONResponse(
+            {
+                "status": "unknown_repository",
+                "detail": f"{named or 'nothing'} is not an owner/name repository",
+            },
+            status_code=400,
+        )
+    raw = str(form.get("bound") or "")
+    try:
+        bound = FetchBound(raw) if raw else None
+    except ValueError:
+        return JSONResponse(
+            {"status": "unknown_bound", "detail": f"{raw} is not a fetch bound"},
+            status_code=400,
+        )
+    store = InsightsStore(_service(request).store)
+    state = store.repo_state(repo.full_name) or RepoFetchState()
+    store.set_repo_state(repo.full_name, replace(state, bound=bound))
+    if "application/json" in request.headers.get("accept", ""):
+        return JSONResponse(
+            {"status": "set", "repo": repo.full_name, "bound": raw or None}
+        )
+    return RedirectResponse(
+        f"/insights?{urlencode([('repo', repo.full_name)])}", status_code=303
+    )
 
 
 async def _run_insights_refresh(insights_refresh_fn, owner: str, name: str) -> None:
@@ -1293,6 +1475,24 @@ async def item_reactivate(request: Request) -> Response:
     form = await request.form()
     try:
         _service(request).make_active(_item_id(request, form))
+    except KeyError:
+        return Response(status_code=404)
+    return Response(status_code=204)
+
+
+async def item_read(request: Request) -> Response:
+    form = await request.form()
+    try:
+        _service(request).mark_read(_item_id(request, form))
+    except KeyError:
+        return Response(status_code=404)
+    return Response(status_code=204)
+
+
+async def item_keep_unread(request: Request) -> Response:
+    form = await request.form()
+    try:
+        _service(request).keep_unread(_item_id(request, form))
     except KeyError:
         return Response(status_code=404)
     return Response(status_code=204)
@@ -1980,6 +2180,9 @@ def build_routes() -> list:
         Route("/insights", insights_page),
         Route("/insights/list", insights_view),
         Route("/insights/refresh", start_insights_refresh, methods=["POST"]),
+        Route("/insights/bound", set_insights_bound, methods=["POST"]),
+        Route("/insights/export", insights_export),
+        Route("/insights/import", insights_import, methods=["POST"]),
         Route("/settings", settings_page),
         Route("/events", events_endpoint),
         Route("/api/resolve", api_resolve),
@@ -1988,6 +2191,8 @@ def build_routes() -> list:
         Route("/items/modal", item_modal),
         Route("/items/done", item_done, methods=["POST"]),
         Route("/items/reactivate", item_reactivate, methods=["POST"]),
+        Route("/items/read", item_read, methods=["POST"]),
+        Route("/items/unread", item_keep_unread, methods=["POST"]),
         Route("/items/priority", item_priority, methods=["POST"]),
         Route("/items/snooze", item_snooze, methods=["POST"]),
         Route("/items/remind", item_remind, methods=["POST"]),

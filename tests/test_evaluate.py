@@ -14,6 +14,7 @@ from oss_dashboard.events import (
     ItemState,
     ItemType,
     RepoKind,
+    ReviewDecision,
 )
 
 
@@ -1235,6 +1236,132 @@ def test_what_github_says_outranks_the_hand_added_guess(config: Config) -> None:
     assert project(item, events, config).item_type is ItemType.PR
 
 
+# --- review decision ---------------------------------------------------------
+
+
+def test_the_latest_review_decision_observation_wins(config: Config) -> None:
+    """Each metadata observation carries the decision as it stood then, so the
+    projection reads the last one and not the first."""
+    item = pr(90)
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(item, EventKind.ITEM_METADATA, at(hours=1), review_decision="approved"),
+        ev(
+            item,
+            EventKind.ITEM_METADATA,
+            at(hours=2),
+            review_decision="changes-requested",
+        ),
+    ]
+    assert (
+        project(item, events, config).review_decision
+        is ReviewDecision.CHANGES_REQUESTED
+    )
+
+
+def test_a_decision_that_went_away_takes_the_badge_with_it(config: Config) -> None:
+    """A reopened or re-requested pull request has no decision again, and the
+    observation that says so is believed like any other."""
+    item = pr(91)
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(item, EventKind.ITEM_METADATA, at(hours=1), review_decision="approved"),
+        ev(item, EventKind.ITEM_METADATA, at(hours=2), review_decision=None),
+    ]
+    assert project(item, events, config).review_decision is None
+
+
+def test_a_decision_the_log_does_not_know_is_no_decision(config: Config) -> None:
+    """`REVIEW_REQUIRED` says a review is still owed, which is not a decision.
+    Anything else GitHub may add later reads the same way rather than raising."""
+    item = pr(92)
+    for value in ("REVIEW_REQUIRED", "review-required", "", 7):
+        events = [
+            ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+            ev(item, EventKind.ITEM_METADATA, at(hours=1), review_decision=value),
+        ]
+        assert project(item, events, config).review_decision is None, value
+
+
+def test_a_metadata_event_that_says_nothing_leaves_the_decision_alone(
+    config: Config,
+) -> None:
+    """A payload without the key makes no claim about the review, so a standing
+    decision holds across an observation that only carried a new title."""
+    item = pr(93)
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(item, EventKind.ITEM_METADATA, at(hours=1), review_decision="approved"),
+        ev(item, EventKind.ITEM_METADATA, at(hours=2), title="renamed"),
+    ]
+    result = project(item, events, config)
+    assert result.review_decision is ReviewDecision.APPROVED
+    assert result.title == "renamed"
+
+
+def test_an_issue_and_a_todo_have_no_review_decision(config: Config) -> None:
+    """Neither can be reviewed. The issue's own observations say so, and a TODO
+    has no observation at all."""
+    an_issue = issue(94)
+    issue_events = [
+        ev(an_issue, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(an_issue, EventKind.ITEM_METADATA, at(hours=1), review_decision=None),
+    ]
+    assert project(an_issue, issue_events, config).review_decision is None
+
+    a_todo = ItemIdentity.for_todo("no-decision")
+    todo_events = [ev(a_todo, EventKind.ITEM_ADDED, at(hours=0), text="write it up")]
+    assert project(a_todo, todo_events, config).review_decision is None
+
+
+# --- draft -------------------------------------------------------------------
+
+
+def test_the_latest_draft_observation_wins(config: Config) -> None:
+    """A draft marked ready says so on a later observation, and that is the one
+    the projection reads."""
+    item = pr(95)
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(item, EventKind.ITEM_METADATA, at(hours=1), is_draft=True),
+    ]
+    assert project(item, events, config).is_draft is True
+
+    events.append(ev(item, EventKind.ITEM_METADATA, at(hours=2), is_draft=False))
+    assert project(item, events, config).is_draft is False
+
+
+def test_a_metadata_event_that_says_nothing_leaves_the_draft_alone(
+    config: Config,
+) -> None:
+    """A payload without the key makes no claim, so a standing draft holds across
+    an observation that only carried a new title."""
+    item = pr(96)
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(item, EventKind.ITEM_METADATA, at(hours=1), is_draft=True),
+        ev(item, EventKind.ITEM_METADATA, at(hours=2), title="renamed"),
+    ]
+    result = project(item, events, config)
+    assert result.is_draft is True
+    assert result.title == "renamed"
+
+
+def test_an_issue_and_a_todo_are_never_drafts(config: Config) -> None:
+    """Neither can be one. The issue's own observations say so, and a TODO has
+    no observation at all."""
+    an_issue = issue(97)
+    issue_events = [
+        ev(an_issue, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(an_issue, EventKind.ITEM_METADATA, at(hours=1), is_draft=False),
+    ]
+    assert project(an_issue, issue_events, config).is_draft is False
+
+    a_todo = ItemIdentity.for_todo("no-draft")
+    todo_events = [ev(a_todo, EventKind.ITEM_ADDED, at(hours=0), text="write it up")]
+    assert project(a_todo, todo_events, config).is_draft is False
+
+
 # --- archive sort ------------------------------------------------------------
 
 
@@ -1867,3 +1994,90 @@ def test_watched_activity_is_answered_by_my_activity(config: Config) -> None:
     assert settled.reasons == ()
     # Answering never takes the item off the list.
     assert settled.state is ItemState.ACTIVE
+
+
+# --- unread ------------------------------------------------------------------
+
+
+def test_a_new_item_is_unread_until_its_first_read(config: Config) -> None:
+    item = pr(700)
+    events = [ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice")]
+    assert project(item, events, config).unread is True
+
+    events.append(ev(item, EventKind.MARKED_READ, at(hours=1)))
+    assert project(item, events, config).unread is False
+
+
+def test_someone_elses_activity_stands_a_read_item_unread_again(
+    config: Config,
+) -> None:
+    item = pr(701)
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(item, EventKind.MARKED_READ, at(hours=1)),
+        ev(item, EventKind.COMMENT, at(hours=2), actor="bob"),
+    ]
+    assert project(item, events, config).unread is True
+
+
+def test_my_own_activity_stands_nothing_unread(config: Config) -> None:
+    item = pr(702)
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(item, EventKind.MARKED_READ, at(hours=1)),
+        ev(item, EventKind.COMMENT, at(hours=2), by_me=True, actor="me"),
+        ev(item, EventKind.PUSHED, at(hours=3), by_me=True, actor="me"),
+    ]
+    assert project(item, events, config).unread is False
+
+
+def test_a_metadata_move_says_nothing_about_unread(config: Config) -> None:
+    """A metadata event carries no actor: a decision or a draft flag changing
+    is observed state, not someone acting on the item."""
+    item = pr(703)
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(item, EventKind.MARKED_READ, at(hours=1)),
+        ev(item, EventKind.ITEM_METADATA, at(hours=2), review_decision="approved"),
+    ]
+    assert project(item, events, config).unread is False
+
+
+def test_marking_done_reads_the_item_and_a_rescind_keeps_the_read(
+    config: Config,
+) -> None:
+    item = pr(704)
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(item, EventKind.MARKED_DONE, at(hours=1)),
+    ]
+    assert project(item, events, config).unread is False
+
+    # Reactivating restores the item, not the fact I looked at it.
+    events.append(ev(item, EventKind.MADE_ACTIVE, at(hours=2)))
+    returned = project(item, events, config)
+    assert returned.state is ItemState.ACTIVE
+    assert returned.unread is False
+
+
+def test_keeping_unread_takes_back_the_read(config: Config) -> None:
+    item = pr(705)
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(item, EventKind.MARKED_READ, at(hours=1)),
+        ev(item, EventKind.KEPT_UNREAD, at(hours=2)),
+    ]
+    assert project(item, events, config).unread is True
+
+    # A later read stands as usual; keeping unread is not a permanent state.
+    events.append(ev(item, EventKind.MARKED_READ, at(hours=3)))
+    assert project(item, events, config).unread is False
+
+
+def test_a_priority_change_reads_nothing(config: Config) -> None:
+    item = pr(706)
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), actor="alice"),
+        ev(item, EventKind.PRIORITY_CHANGED, at(hours=1), priority="high"),
+    ]
+    assert project(item, events, config).unread is True

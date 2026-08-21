@@ -151,6 +151,7 @@ class Filters:
     reasons: frozenset[AttentionReason] = frozenset()
     waiting_longer_than: timedelta | None = None
     title_contains: str | None = None
+    unread: bool = False
 
     @property
     def snooze_axis_active(self) -> bool:
@@ -461,9 +462,15 @@ class Service:
 
         The identifier is what the log stores, so a level renamed later is
         renamed on this event too, and one removed later still reads back.
+
+        On a done item this makes it active again first: a priority change is
+        a triage act, and triage belongs on the list.
         """
         moment = now or self.now()
         identity = self._require(item_id)
+        current = self.projection(item_id, moment)
+        if current is not None and current.state is not ItemState.ACTIVE:
+            self._store.append(tool_event(identity, EventKind.MADE_ACTIVE, moment))
         self._store.append(
             tool_event(
                 identity,
@@ -472,6 +479,20 @@ class Service:
                 payload={"priority": str(priority)},
             )
         )
+        return self._publish(item_id, moment)
+
+    def mark_read(self, item_id: str, now: datetime | None = None) -> Projection:
+        """Record that I read the item. Answers nothing and moves no watermark."""
+        moment = now or self.now()
+        identity = self._require(item_id)
+        self._store.append(tool_event(identity, EventKind.MARKED_READ, moment))
+        return self._publish(item_id, moment)
+
+    def keep_unread(self, item_id: str, now: datetime | None = None) -> Projection:
+        """Stand the item unread again, taking back the read before it."""
+        moment = now or self.now()
+        identity = self._require(item_id)
+        self._store.append(tool_event(identity, EventKind.KEPT_UNREAD, moment))
         return self._publish(item_id, moment)
 
     def make_active(self, item_id: str, now: datetime | None = None) -> Projection:
@@ -973,6 +994,27 @@ def _archive_key(projection: Projection) -> datetime:
     return projection.archive_sort_at or _FAR_PAST
 
 
+def _search_haystack(projection: Projection) -> str:
+    """What the search reads on one item: title or TODO text, repository, number,
+    author.
+
+    The number appears bare and with a hash, so a typed "#73" matches. The
+    fields join on a newline, which nothing typed into the box can cross, so no
+    match can straddle two of them. An item with no author derived yet simply
+    has no author to match.
+    """
+    identity = projection.identity
+    parts = [
+        projection.title,
+        projection.text,
+        identity.full_name,
+        projection.author,
+    ]
+    if identity.number is not None:
+        parts += [str(identity.number), f"#{identity.number}"]
+    return "\n".join(part for part in parts if part).lower()
+
+
 def _matches(
     projection: Projection,
     filters: Filters,
@@ -1040,14 +1082,16 @@ def _matches(
     if filters.reasons and not (set(projection.reasons) & filters.reasons):
         return False
 
+    if filters.unread and not projection.unread:
+        return False
+
     if filters.waiting_longer_than is not None:
         waited = projection.waiting_for(now)
         if waited is None or waited < filters.waiting_longer_than:
             return False
 
     if filters.title_contains:
-        haystack = (projection.title or projection.text or "").lower()
-        if filters.title_contains.lower() not in haystack:
+        if filters.title_contains.lower() not in _search_haystack(projection):
             return False
 
     return True

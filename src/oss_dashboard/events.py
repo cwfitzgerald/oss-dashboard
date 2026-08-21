@@ -40,6 +40,7 @@ __all__ = [
     "ItemType",
     "PriorityId",
     "RepoKind",
+    "ReviewDecision",
     "github_event",
     "github_natural_key",
     "repo_kind_change_natural_key",
@@ -87,6 +88,18 @@ class ItemState(StrEnum):
     DONE = "done"
 
 
+class ReviewDecision(StrEnum):
+    """Where GitHub says a pull request's review stands.
+
+    Only the two decisions a row shows a badge for. `REVIEW_REQUIRED`, a null
+    and a field GitHub was never asked for all mean no decision, and none of
+    them has a value here: the absence is None.
+    """
+
+    APPROVED = "approved"
+    CHANGES_REQUESTED = "changes-requested"
+
+
 class AttentionReason(StrEnum):
     """Closed set. Adding a condition means adding a value here first."""
 
@@ -129,6 +142,8 @@ class EventKind(StrEnum):
     PRIORITY_CHANGED = "tool.priority_changed"
     MADE_ACTIVE = "tool.made_active"
     REPO_KIND_CHANGED = "tool.repo_kind_changed"
+    MARKED_READ = "tool.marked_read"
+    KEPT_UNREAD = "tool.kept_unread"
 
     @property
     def is_github(self) -> bool:
@@ -150,6 +165,28 @@ IN_TOOL_ACTION_KINDS: frozenset[EventKind] = frozenset(
         EventKind.REMINDER_CANCELLED,
         EventKind.PRIORITY_CHANGED,
         EventKind.MADE_ACTIVE,
+        EventKind.MARKED_READ,
+        EventKind.KEPT_UNREAD,
+    }
+)
+
+#: Observed activity that stands an item unread: what someone did on GitHub,
+#: not what the item looked like. `github.item_metadata` names no actor, so a
+#: metadata move alone — my own included — marks nothing unread.
+UNREAD_RAISING_KINDS: frozenset[EventKind] = frozenset(
+    {
+        EventKind.ITEM_CREATED,
+        EventKind.COMMENT,
+        EventKind.REVIEW,
+        EventKind.REVIEW_REQUESTED,
+        EventKind.REVIEW_REQUEST_REMOVED,
+        EventKind.ASSIGNED,
+        EventKind.UNASSIGNED,
+        EventKind.MENTIONED,
+        EventKind.PUSHED,
+        EventKind.CLOSED,
+        EventKind.MERGED,
+        EventKind.REOPENED,
     }
 )
 

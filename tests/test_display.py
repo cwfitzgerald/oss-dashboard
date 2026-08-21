@@ -56,7 +56,9 @@ def test_a_merged_pull_request_is_the_purple_merge_glyph(config: Config) -> None
     assert (icon.name, icon.css) == ("merged", "merged")
 
 
-def test_a_pull_request_closed_without_merging_stays_muted(config: Config) -> None:
+def test_a_pull_request_closed_without_merging_wears_the_closed_glyph(
+    config: Config,
+) -> None:
     item = pr(3)
     icon = icon_for(
         project(
@@ -68,7 +70,53 @@ def test_a_pull_request_closed_without_merging_stays_muted(config: Config) -> No
             config,
         )
     )
-    assert (icon.name, icon.css) == ("pr", "closed")
+    assert (icon.name, icon.css) == ("pr-closed", "closed")
+
+
+def test_an_open_draft_is_the_muted_draft_glyph(config: Config) -> None:
+    item = pr(7)
+    icon = icon_for(
+        project(
+            item,
+            [
+                ev(item, EventKind.ITEM_CREATED, at()),
+                ev(item, EventKind.ITEM_METADATA, at(hours=1), is_draft=True),
+            ],
+            config,
+        )
+    )
+    assert (icon.name, icon.css) == ("draft", "draft")
+
+
+def test_a_draft_that_settles_wears_the_glyph_for_how_it_settled(
+    config: Config,
+) -> None:
+    """Draft is how GitHub draws a pull request still being written, so it says
+    nothing once the item is closed or merged."""
+    opened = lambda item: [  # noqa: E731
+        ev(item, EventKind.ITEM_CREATED, at()),
+        ev(item, EventKind.ITEM_METADATA, at(hours=1), is_draft=True),
+    ]
+
+    merged = pr(8)
+    icon = icon_for(
+        project(
+            merged,
+            opened(merged) + [ev(merged, EventKind.MERGED, at(hours=2), actor="alice")],
+            config,
+        )
+    )
+    assert (icon.name, icon.css) == ("merged", "merged")
+
+    shut = pr(9)
+    icon = icon_for(
+        project(
+            shut,
+            opened(shut) + [ev(shut, EventKind.CLOSED, at(hours=2), actor="alice")],
+            config,
+        )
+    )
+    assert (icon.name, icon.css) == ("pr-closed", "closed")
 
 
 def test_issues_use_the_open_and_closed_issue_glyphs(config: Config) -> None:
@@ -89,7 +137,7 @@ def test_issues_use_the_open_and_closed_issue_glyphs(config: Config) -> None:
             config,
         )
     )
-    assert (icon.name, icon.css) == ("issue-closed", "closed")
+    assert (icon.name, icon.css) == ("issue-closed", "completed")
 
 
 def test_a_todo_and_an_unfetched_item_keep_their_own_glyphs(config: Config) -> None:

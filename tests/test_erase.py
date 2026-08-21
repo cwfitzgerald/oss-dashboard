@@ -292,8 +292,9 @@ def test_the_derivation_cache_can_be_thrown_away_whole() -> None:
 SRC = Path(__file__).parents[1] / "src" / "oss_dashboard"
 
 #: Where a `DELETE` may appear. `erase.py` holds the two erasures; the insights
-#: store owns the scoped replacements its own rebuildable cache is made of.
-DELETE_ALLOWED = {"erase.py", "insights/store.py"}
+#: store owns the scoped replacements its own rebuildable cache is made of, and
+#: an import replaces one repository's slice of that same cache wholesale.
+DELETE_ALLOWED = {"erase.py", "insights/store.py", "insights/transfer.py"}
 
 
 def test_the_erasures_are_the_only_deletes_outside_the_insights_store() -> None:

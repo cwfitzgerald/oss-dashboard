@@ -65,6 +65,7 @@ _PULL_REQUEST_FIELDS = f"""
     title
     url
     state
+    isDraft
     createdAt
     updatedAt
     closedAt
@@ -72,6 +73,7 @@ _PULL_REQUEST_FIELDS = f"""
     author {{ __typename login }}
     {_REPOSITORY}
     assignees(first: 10) {{ nodes {{ login }} }}
+    reviewDecision
     reviewRequests(first: 10) {{
       nodes {{ requestedReviewer {{ {_REVIEWER} }} }}
     }}

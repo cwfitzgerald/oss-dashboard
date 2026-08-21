@@ -68,6 +68,10 @@ a:hover { text-decoration:underline; }
 .meta { display:flex; flex-wrap:wrap; align-items:center; gap:6px; font-size:12px;
   color:var(--muted); margin-top:2px; }
 .meta .sep { opacity:.5; }
+.byline { display:inline-flex; align-items:center; gap:4px; }
+.avatar { width:16px; height:16px; border-radius:50%; background:var(--border); }
+.approved { color:var(--success); font-size:12px; }
+.changes { color:var(--danger); font-size:12px; }
 .wait { font-size:12px; font-variant-numeric:tabular-nums; color:var(--muted);
   white-space:nowrap; align-self:center; }
 .wait.warn { color:var(--attention); }
@@ -178,7 +182,7 @@ h2 .tag { font-size:12px; font-weight:400; color:var(--muted); margin-left:8px; 
 </div>
 
 <div class="wrap">
-  <h2>Desktop<span class="tag">two-line row, unchanged</span></h2>
+  <h2>Desktop<span class="tag">two-line row</span></h2>
   <div class="add" style="margin-bottom:8px">
     <input type="text" value="wg#7412" aria-label="Add an item">
     <div class="resolved">Resolves to <span class="ok">gfx-rs/wgpu#7412</span> · press Enter to add</div>
@@ -271,26 +275,32 @@ const I = {
 const ITEMS = [
   { group:'High', count:2 },
   { kind:'pr', ref:'gfx-rs/wgpu#7331', title:'Implement occlusion query support in the Vulkan backend',
+    author:'inner-daemons', review:['approved','approved'],
     reasons:[['review','review requested'],['','thread reply']], wait:'4d', waitCls:'warn', prio:'high', prioLabel:'High' },
   { kind:'issue', ref:'gfx-rs/wgpu#7290', title:'Surface loss on Wayland compositor restart is unrecoverable',
+    author:'kvark',
     reasons:[['','assigned'],['','mentioned'],['sweep','exclusive sweep']], wait:'3w', waitCls:'bad', prio:'high', prioLabel:'High' },
   { group:'Triage', count:3 },
   { kind:'issue', ref:'connorslade/ctt#42', title:'Crash in texture format conversion on Zen 5 with AVX-512 enabled',
+    author:'connorslade',
     reasons:[['sweep','exclusive sweep']], wait:'2d', waitCls:'', prio:'triage', prioLabel:'Triage' },
   { kind:'todo', ref:'—', title:'Write up the wgpu security audit scope before the W3C call',
     reasons:[['','manually added']], wait:'6h', waitCls:'', prio:'triage', prioLabel:'Triage' },
   { kind:'pr', ref:'bevyengine/bevy#19204', title:'Add WGSL const-assert diagnostics', ext:true,
+    author:'ErichDonGubler', review:['changes','changes requested'],
     reasons:[['review','review requested']], wait:'11h', waitCls:'', prio:'triage', prioLabel:'Triage' }
 ];
 function rowHTML(it) {
   if (it.group) return `<div class="group">${it.group} <span class="count">${it.count}</span></div>`;
   const reasons = it.reasons.map(([c,t]) => `<span class="reason ${c}">${t}</span>`).join('');
   const ext = it.ext ? '<span class="reason ext">external</span>' : '';
+  const by = it.author ? `<span class="byline"><img class="avatar" src="https://github.com/${it.author}.png?size=40" alt="">${it.author}</span>` : '';
+  const review = it.review ? `<span class="sep">·</span><span class="${it.review[0]}">${it.review[1]}</span>` : '';
   return `<div class="row">
     <span class="type">${I[it.kind]}</span>
     <div class="main">
       <a class="title" href="#">${it.title}</a>
-      <div class="meta"><span>${it.ref}</span>${ext}<span class="sep">·</span>${reasons}</div>
+      <div class="meta"><span>${it.ref}</span>${by}${ext}<span class="sep">·</span>${reasons}${review}</div>
     </div>
     <span class="wait ${it.waitCls}">${it.wait}</span>
     <div class="side">

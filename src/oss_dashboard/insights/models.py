@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from calendar import monthrange
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
@@ -60,6 +61,38 @@ class Rule(StrEnum):
     REVIEWS = "reviews"
 
 
+def _months_back(moment: datetime, months: int) -> datetime:
+    """The same day of the month, `months` earlier, held inside a real month."""
+    total = moment.year * 12 + moment.month - 1 - months
+    year, month = divmod(total, 12)
+    month += 1
+    return moment.replace(
+        year=year, month=month, day=min(moment.day, monthrange(year, month)[1])
+    )
+
+
+class FetchBound(StrEnum):
+    """How far back a walk reads. All time is the absence of a bound, not a member.
+
+    The stored values outlive the labels, so they are not renamed with them.
+    """
+
+    THREE_MONTHS = "3m"
+    ONE_YEAR = "1y"
+    FIVE_YEARS = "5y"
+
+    def cutoff(self, now: datetime) -> datetime:
+        """The instant a walk under this bound stops at."""
+        return _months_back(now, _BOUND_MONTHS[self])
+
+
+_BOUND_MONTHS: dict[FetchBound, int] = {
+    FetchBound.THREE_MONTHS: 3,
+    FetchBound.ONE_YEAR: 12,
+    FetchBound.FIVE_YEARS: 60,
+}
+
+
 @dataclass(frozen=True, slots=True)
 class PrSnapshot:
     number: int
@@ -97,6 +130,11 @@ class RepoFetchState:
     alike, and `pending_watermark` is the mark that walk's first press took,
     which becomes the watermark once the walk finishes. `has_push_access` is
     None when never determined.
+
+    `bound` is the remembered caret choice, None for all time. `backfill_cutoff`
+    is how deep the last completed backfill reached: the cutoff instant that
+    stopped it, or None where it ran out of history instead. None beside
+    `backfill_done` therefore means the walk reached the true beginning.
     """
 
     last_refreshed_at: datetime | None = None
@@ -105,3 +143,5 @@ class RepoFetchState:
     pending_watermark: datetime | None = None
     backfill_done: bool = False
     has_push_access: bool | None = None
+    bound: FetchBound | None = None
+    backfill_cutoff: datetime | None = None

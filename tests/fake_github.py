@@ -813,6 +813,10 @@ def pull_request(
     assignees: tuple[str, ...] = (),
     requested_users: tuple[str, ...] = (),
     requested_teams: tuple[str, ...] = (),
+    #: GitHub's own enum: `APPROVED`, `CHANGES_REQUESTED`, `REVIEW_REQUIRED`, or
+    #: null when nobody has been asked.
+    review_decision: str | None = None,
+    is_draft: bool = False,
     timeline: tuple[Mapping[str, Any], ...] | None = None,
     has_next_page: bool = False,
     end_cursor: str | None = None,
@@ -824,6 +828,7 @@ def pull_request(
         "title": title,
         "url": f"https://github.com/{owner}/{name}/pull/{number}",
         "state": state,
+        "isDraft": is_draft,
         "createdAt": created_at,
         "updatedAt": updated_at,
         "closedAt": closed_at,
@@ -833,6 +838,7 @@ def pull_request(
         ),
         "repository": repository(owner, name),
         "assignees": {"nodes": [{"login": login} for login in assignees]},
+        "reviewDecision": review_decision,
         "reviewRequests": {
             "nodes": [
                 {"requestedReviewer": {"__typename": "User", "login": login}}

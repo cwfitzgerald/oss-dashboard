@@ -51,6 +51,7 @@ _ALL_STATES = frozenset({ItemState.ACTIVE, ItemState.DONE})
 
 #: Query parameter names, one per filter axis plus the three view controls.
 PARAM_NAMES: tuple[str, ...] = (
+    "unread",
     "state",
     "snooze",
     "waking_before",
@@ -170,6 +171,7 @@ def parse_view(params) -> View:
         reasons=_enum_set(get("reason"), AttentionReason),
         waiting_longer_than=waiting_longer_than,
         title_contains=title.strip() if title else None,
+        unread=any(raw in ("1", "true", "yes") for raw in get("unread")),
     )
 
     group = DEFAULT_GROUP
@@ -205,6 +207,8 @@ def view_to_params(view: View) -> list[tuple[str, str]]:
     f = view.filters
     out: list[tuple[str, str]] = []
 
+    if f.unread:
+        out.append(("unread", "1"))
     if f.states != _DEFAULT_STATES:
         if not f.states or f.states >= _ALL_STATES:
             out.append(("state", "all"))

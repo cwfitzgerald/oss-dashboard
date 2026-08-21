@@ -3,7 +3,7 @@
 <div class="row" data-number="{{ pr.number }}">
   <span class="type">
     {% if pr.state == PrState.MERGED %}{{ icon("merged", "merged") }}
-    {% elif pr.state == PrState.CLOSED %}{{ icon("pr", "closed") }}
+    {% elif pr.state == PrState.CLOSED %}{{ icon("pr-closed", "closed") }}
     {% elif pr.is_draft %}{{ icon("draft", "draft") }}
     {% else %}{{ icon("pr", "open") }}
     {% endif %}

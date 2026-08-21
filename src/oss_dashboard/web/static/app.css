@@ -6,7 +6,7 @@
   color-scheme: light;
   --canvas:#fff; --subtle:#f6f8fa; --border:#d1d9e0; --border-muted:#d8dee4;
   --fg:#1f2328; --muted:#59636e; --accent:#0969da; --success:#1a7f37;
-  --done:#8250df; --attention:#9a6700; --danger:#cf222e;
+  --done:#8250df; --attention:#9a6700; --danger:#cf222e; --unread:#bc4c00;
   --btn-bg:#f6f8fa; --btn-hover:#eef1f4; --row-hover:#f6f8fa; --overlay:rgba(31,35,40,.4);
   /* One fixed colour per percentile, from a magma ramp: deep purple at p25
      rising to hot orange at p99, so the tail burns hottest. Each theme samples
@@ -19,7 +19,7 @@
     color-scheme: dark;
     --canvas:#0d1117; --subtle:#151b23; --border:#3d444d; --border-muted:#2f353d;
     --fg:#f0f6fc; --muted:#9198a1; --accent:#4493f8; --success:#3fb950;
-    --done:#ab7df8; --attention:#d29922; --danger:#f85149;
+    --done:#ab7df8; --attention:#d29922; --danger:#f85149; --unread:#f0883e;
     --btn-bg:#212830; --btn-hover:#262c36; --row-hover:#151b23; --overlay:rgba(1,4,9,.6);
     --chart-p25:#b73779; --chart-p50:#de4968; --chart-p90:#f7705c;
     --chart-p95:#fe9f6d; --chart-p99:#fecf92; --chart-p100:#fcfdbf;
@@ -29,7 +29,7 @@
   color-scheme: dark;
   --canvas:#0d1117; --subtle:#151b23; --border:#3d444d; --border-muted:#2f353d;
   --fg:#f0f6fc; --muted:#9198a1; --accent:#4493f8; --success:#3fb950;
-  --done:#ab7df8; --attention:#d29922; --danger:#f85149;
+  --done:#ab7df8; --attention:#d29922; --danger:#f85149; --unread:#f0883e;
   --btn-bg:#212830; --btn-hover:#262c36; --row-hover:#151b23; --overlay:rgba(1,4,9,.6);
   --chart-p25:#b73779; --chart-p50:#de4968; --chart-p90:#f7705c;
   --chart-p95:#fe9f6d; --chart-p99:#fecf92; --chart-p100:#fcfdbf;
@@ -88,7 +88,14 @@ code { font:12px/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
 
 /* ---------- filters ---------- */
 .filters { display:flex; flex-wrap:wrap; gap:8px; align-items:center; padding:12px 0 8px; }
-.filters input[type=search] { font:inherit; font-size:12px; padding:3px 8px; width:170px;
+/* The unread door: its own colour, so it cannot be missed. */
+.btn.unread { color:var(--unread); border-color:var(--unread); }
+.btn.unread .count { background:var(--unread); color:#fff; border-radius:2em;
+  padding:0 5px; font-size:11px; line-height:16px; }
+.btn.unread[aria-pressed=true] { color:#fff; background:var(--unread); }
+.btn.unread[aria-pressed=true]:hover { background:var(--unread); filter:brightness(1.05); text-decoration:none; }
+.btn.unread[aria-pressed=true] .count { background:rgba(255,255,255,.25); }
+.filters input[type=search] { font:inherit; font-size:12px; padding:3px 8px; width:260px;
   color:var(--fg); background:var(--canvas); border:1px solid var(--border); border-radius:6px; }
 .dd { position:relative; }
 .dd > summary { list-style:none; cursor:pointer; }
@@ -138,8 +145,19 @@ code { font:12px/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
    same specificity and comes later in this file. */
 .list .grp.collapsed > .row { display:none; }
 .grp + .grp .group { border-top:1px solid var(--border); }
-.row { display:flex; gap:8px; padding:8px 16px; border-top:1px solid var(--border-muted); }
+.row { display:flex; gap:8px; padding:8px 16px 8px 8px;
+  border-top:1px solid var(--border-muted); }
 .row:hover { background:var(--row-hover); }
+/* The unread token leads the row. A read row keeps the empty cell, so titles
+   never shift; only an unread cell is a button. */
+.readcell { width:16px; align-self:stretch; display:flex; align-items:center;
+  justify-content:center; flex:none; border:0; background:transparent;
+  padding:0; cursor:default; }
+button.readcell { cursor:pointer; }
+.readcell .dot { width:8px; height:8px; border-radius:50%; }
+.row.is-unread .readcell .dot { background:var(--unread); }
+button.readcell:hover .dot { box-shadow:0 0 0 3px color-mix(in srgb,var(--unread) 25%,transparent); }
+.row.is-unread .title { font-weight:700; }
 /* The row a link from the Log named. */
 .row:target { background:color-mix(in srgb,var(--accent) 8%,var(--canvas));
   box-shadow:inset 3px 0 0 var(--accent); }
@@ -147,8 +165,9 @@ code { font:12px/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
 .empty { padding:24px 16px; text-align:center; color:var(--muted); font-size:12px; }
 .type { padding-top:2px; }
 .type .open { fill:var(--success); }
-.type .merged { fill:var(--done); }
-.type .todo, .type .closed, .type .unknown { fill:var(--muted); }
+.type .merged, .type .completed { fill:var(--done); }
+.type .closed { fill:var(--danger); }
+.type .todo, .type .unknown { fill:var(--muted); }
 .type .draft { fill:var(--muted); }
 .main { flex:1; min-width:0; }
 .title { font-weight:600; color:var(--fg); }
@@ -156,6 +175,11 @@ code { font:12px/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
 .meta { display:flex; flex-wrap:wrap; align-items:center; gap:6px; font-size:12px;
   color:var(--muted); margin-top:2px; }
 .meta .sep { opacity:.5; }
+.meta a.ref { color:var(--muted); }
+.meta a.ref:hover { color:var(--accent); }
+/* The byline is muted text like the rest of the line: the row says who wrote
+   the item, not whether they can push to it. */
+.meta .avatar { width:16px; height:16px; }
 .wait { font-size:12px; font-variant-numeric:tabular-nums; color:var(--muted);
   white-space:nowrap; align-self:center; }
 .wait.warn { color:var(--attention); }
@@ -216,6 +240,7 @@ code { font:12px/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
 .modal .act.primary { background:var(--success); color:#fff; border-color:rgba(31,35,40,.15); }
 .modal .act.quiet { background:transparent; border-color:transparent; color:var(--muted); }
 .modal .act.danger { background:var(--danger); color:#fff; border-color:rgba(31,35,40,.15); }
+.modal .act.unread { background:transparent; color:var(--unread); border-color:var(--unread); }
 .modal form { margin:0; }
 .modal .rowline { display:flex; gap:6px; }
 .modal .rowline > * { flex:1; }
@@ -228,6 +253,9 @@ code { font:12px/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
 /* ---------- settings ---------- */
 h2 { font-size:16px; margin:32px 0 4px; padding-bottom:6px;
   border-bottom:1px solid var(--border); font-weight:600; }
+/* A heading inside a section, so it must not carry the rule an h2 does. Classed
+   rather than bare: every other h3 is scoped to a component of its own. */
+h3.sub { font-size:13px; margin:20px 0 0; font-weight:600; }
 .note { font-size:12px; color:var(--muted); margin:6px 0 12px; }
 .notice { border:1px solid var(--danger); border-radius:6px; padding:8px 12px;
   margin:12px 0; font-size:12px; color:var(--danger); }
@@ -254,6 +282,8 @@ input.colour { width:160px; font:inherit; font-size:12px; }
 .opt.block { display:flex; margin:8px 0; gap:6px; }
 .tbl td.nowrap { white-space:nowrap; }
 .tbl td.nowrap .btn { padding:1px 7px; }
+.tbl th.size, .tbl td.size { text-align:right; white-space:nowrap;
+  font-variant-numeric:tabular-nums; }
 
 /* ---------- log feed ------------------------------------------------------ */
 /* Every rule here is scoped under .feed or .entry: the log page and the list
@@ -311,9 +341,9 @@ input.colour { width:160px; font:inherit; font-size:12px; }
 .entry .item:hover { background:var(--row-hover); }
 .entry .item .type { align-self:center; line-height:0; }
 .entry .item .type .open { fill:var(--success); }
-.entry .item .type .merged { fill:var(--done); }
-.entry .item .type .closed, .entry .item .type .todo,
-.entry .item .type .unknown { fill:var(--muted); }
+.entry .item .type .merged, .entry .item .type .completed { fill:var(--done); }
+.entry .item .type .closed { fill:var(--danger); }
+.entry .item .type .todo, .entry .item .type .unknown { fill:var(--muted); }
 .entry .ref { color:var(--accent); font-variant-numeric:tabular-nums; white-space:nowrap; }
 .entry .ident { display:inline-flex; align-items:baseline; gap:5px; white-space:nowrap; }
 .entry .ident .gh { display:inline-flex; align-self:center; line-height:0; color:var(--muted); }
@@ -366,9 +396,25 @@ input.colour { width:160px; font:inherit; font-size:12px; }
 
 .repohead { display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin:16px 0 0; }
 .repohead .fetched { font-size:12px; color:var(--muted); margin-left:auto; }
-.select { display:inline-flex; align-items:center; gap:8px; font:inherit; font-size:13px;
-  font-weight:600; color:var(--fg); background:var(--btn-bg); border:1px solid var(--border);
-  border-radius:6px; padding:5px 12px; cursor:pointer; }
+/* The split refresh button: the face presses, the caret opens the bound menu.
+   The menu hangs off the page's right edge, so it opens leftward. */
+.split { display:inline-flex; }
+.split > .btn { border-top-right-radius:0; border-bottom-right-radius:0; }
+/* The summary holds only the caret; stretched, so both halves share one height. */
+.split > .dd { display:flex; }
+.split > .dd > summary.btn { border-top-left-radius:0; border-bottom-left-radius:0;
+  margin-left:-1px; padding:3px 6px; }
+#bounddd > .menu { left:auto; right:0; width:240px; }
+.menu .mhead { font-size:11px; font-weight:600; color:var(--muted); padding:5px 8px 2px; }
+/* The repository box: free text with an overlay of suggestions. The list only
+   shows under a script; without one the box is a plain form field. */
+.combo { position:relative; }
+.combo input { font:inherit; font-size:13px; font-weight:600; width:260px;
+  padding:4px 26px 4px 12px; color:var(--fg); background:var(--canvas);
+  border:1px solid var(--border); border-radius:6px; }
+.combo > .caret { position:absolute; right:10px; top:calc(50% - 2px); pointer-events:none; }
+.combo .menu { display:none; width:100%; min-width:0; }
+.combo.open .menu { display:block; }
 .rulebar { display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin:10px 0 0;
   font-size:12px; color:var(--muted); }
 .seg { display:inline-flex; border:1px solid var(--border); border-radius:6px; overflow:hidden; }
@@ -389,9 +435,6 @@ input.colour { width:160px; font:inherit; font-size:12px; }
 .listhead .cnt[aria-current=true] { color:var(--fg); }
 .listhead + .row { border-top:0; }
 #insights-list .row { align-items:center; }
-/* GitHub draws a closed pull request red. The shared rule stays muted: the
-   dashboard's closed items are issues as well as pull requests. */
-#insights-list .type .closed { fill:var(--danger); }
 .histmark { border:1px solid var(--attention); border-radius:6px; padding:8px 12px;
   margin:0 0 10px; font-size:12px; color:var(--attention); }
 .histmark b { font-weight:600; }
@@ -411,6 +454,10 @@ input.colour { width:160px; font:inherit; font-size:12px; }
 /* Not `.badge`: that one is the blue filter counter. */
 .approved { border:1px solid color-mix(in srgb,var(--success) 40%,transparent);
   color:var(--success); border-radius:2em; padding:0 7px; font-size:12px; line-height:18px;
+  white-space:nowrap; flex:none; }
+/* Its opposite, and the same shape: the two are read against each other. */
+.changes { border:1px solid color-mix(in srgb,var(--danger) 40%,transparent);
+  color:var(--danger); border-radius:2em; padding:0 7px; font-size:12px; line-height:18px;
   white-space:nowrap; flex:none; }
 .wclock { font-size:12px; font-variant-numeric:tabular-nums; color:var(--muted);
   white-space:nowrap; flex:none; width:38px; text-align:right; }
@@ -433,7 +480,7 @@ input.colour { width:160px; font:inherit; font-size:12px; }
    `p99 48d (−10.5d)` on the percentile row, four-figure counts on the general
    one. */
 #pctstats { font-variant-numeric:tabular-nums; gap:4px 14px; }
-#pctstats .cmplabel { min-width:186px; color:var(--muted); }
+#pctstats .cmplabel { min-width:224px; color:var(--muted); }
 #pctstats a.cmplabel:hover { color:var(--accent); }
 #pctstats > span:not(.cmplabel) { min-width:138px; }
 #genstats { font-variant-numeric:tabular-nums; }
@@ -457,10 +504,18 @@ input.colour { width:160px; font:inherit; font-size:12px; }
 .chrange { display:flex; flex-wrap:wrap; align-items:center; gap:8px;
   padding:8px 12px 0; }
 .chrange .seg > a { padding:2px 8px; }
-/* A dragged window: the chip says one is standing, and clicking it clears. */
-.seg > a.custom { color:var(--fg); background:var(--canvas); font-weight:600; }
-.seg > a.custom .x { color:var(--muted); margin-left:5px; }
-.seg > a.custom:hover .x { color:var(--fg); }
+/* The date inputs, beside the Custom chip. The menu overlays what sits to the
+   chip's right, so opening it never grows the chart. */
+.chrange .dd > summary.btn[aria-pressed=true] { font-weight:600; }
+.rangepick { top:-1px; left:calc(100% + 8px); display:flex; align-items:center;
+  gap:8px; min-width:0; width:max-content; padding:3px 3px 3px 10px;
+  font-size:12px; color:var(--muted); }
+.rangepick form { display:flex; align-items:center; gap:8px; }
+.rangepick label { display:inline-flex; align-items:center; gap:6px; }
+.rangepick input[type=date] { font:inherit; font-size:12px; padding:1px 6px;
+  color:var(--fg); background:var(--canvas); border:1px solid var(--border);
+  border-radius:6px; }
+.rangepick .mi.quiet { width:auto; }
 .chrange .weekbtn { margin-left:auto; }
 /* `.btn` sets a display, so the attribute alone would not hide it. */
 .chrange .weekbtn[hidden] { display:none; }

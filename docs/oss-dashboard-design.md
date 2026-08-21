@@ -78,7 +78,7 @@ Routing is a pure function of the input and the configured repository list, so t
 
 Grouping should be available by priority as well as by repository. Sorting should be available by the same, plus by waiting time and by archive order (see Archive). Priority sorts in the configured order of levels. Active views sort by priority by default; views showing only done items sort by archive order by default. An item with no waiting clock sorts last under waiting time. Each group section collapses from its header and shows its item count either way; collapse state is remembered by the browser, not the URL.
 
-The list looks like a github PR list. Each row carries four buttons: done, snooze, remind me, and history. Snooze and Remind me draw their durations from the same configured presets (see Time presets). In both menus, presets and the explicit date-time only select a time; two buttons at the bottom apply the selection. The snooze menu offers **Snooze** and **Also remind**; the remind menu offers **Remind me** and **Also snooze**. The combined button applies both: quiet until the time, a guaranteed return at it.
+The list looks like a github PR list. Every GitHub-backed row names its author on line two — avatar and login, as the Insights rows draw them; a TODO names none. A pull request whose current review decision is an approval or a request for changes wears the matching badge. A draft pull request wears the draft Octicon in the muted colour, the way GitHub draws them. Each row carries four buttons: done, snooze, remind me, and history. Snooze and Remind me draw their durations from the same configured presets (see Time presets). In both menus, presets and the explicit date-time only select a time; two buttons at the bottom apply the selection. The snooze menu offers **Snooze** and **Also remind**; the remind menu offers **Remind me** and **Also snooze**. The combined button applies both: quiet until the time, a guaranteed return at it.
 
 This main screen shows only active items by default.
 
@@ -108,9 +108,15 @@ Filters are GitHub-style dropdown selectors in a bar above the list. Axes combin
 - **Item type** — any item type.
 - **Attention reason** — any attention reason.
 - **Waiting longer than** — 1d / 3d / 1w. These three values are fixed and are not configurable.
-- **Title search** — substring, not fuzzy.
+- **Search** — substring, not fuzzy, over the title, a TODO's text, the repository name, the number, and the author login.
 
-The active filter set is encoded in the URL and is entirely optional; a bare URL means defaults. Filters are not persisted anywhere else, so a bookmark is how I keep one.
+The active filter set is encoded in the URL and is entirely optional; a bare URL means defaults. Filters are not persisted anywhere else, so a bookmark is how I keep one. The repository half of a row's reference is a link that toggles the Repository filter to that repository; the number half stays plain.
+
+## Unread
+
+An item is **unread** when GitHub activity by someone else was observed after my last read of it; a newly tracked item is unread until its first read. Reading is an act of mine, appended to the event log like every other: opening the item reads it, pressing the token on its row reads it, and marking it done reads it — snoozes, reminders, and priority changes do not. The modal offers **Keep unread**, which closes the modal and stands the item unread again.
+
+The row wears the token at its left edge — an orange dot, its whole cell the click target — and an unread title sits a shade bolder; read rows keep the empty cell, so nothing shifts. The filter bar leads with an **Unread** door in the same orange, a one-value axis in the URL like every filter. When a refresh I pressed finishes and left at least one item unread, the page turns that filter on in place; a quiet refresh changes nothing.
 
 Do not get fancy with styling other than following GitHub. It should be simple and readable. This is a practical tool not a pretty one.
 
@@ -128,7 +134,7 @@ A missing token is a hard error: refresh fails and says so rather than silently 
 
 ## Viewing an Item
 
-Clicking an item's title opens a small modal in the dashboard. If it's a GitHub item, the click also opens the item on github.com in a new tab, and the modal heads with the repo/number; a TODO opens no tab and heads with TODO. Either way the modal offers the same actions: done, snooze, remind me, priority, and close. Its priority dropdown is where I change an item's level, and on a done item it is also where I make the item active again. Close closes the modal and nothing else; it never closes the GitHub item. This way, when I come back from the tab, the action I want to take is already in front of me. Done and snooze also close the modal.
+Clicking an item's title opens a small modal in the dashboard. If it's a GitHub item, the click also opens the item on github.com in a new tab, and the modal heads with the repo/number; a TODO opens no tab and heads with TODO. Either way the modal offers the same actions: done, snooze, remind me, priority, and close. Its priority dropdown is where I change an item's level, on done items included: choosing a level on a done item makes it active again at that level — a priority change is a triage act, and triage belongs on the list. The same holds anywhere a priority is set. Close closes the modal and nothing else; it never closes the GitHub item. This way, when I come back from the tab, the action I want to take is already in front of me. Done and snooze also close the modal.
 
 ## Item History
 
@@ -180,6 +186,8 @@ Both menus also always offer picking an explicit date and time, which is not a p
 ### Data management
 
 Two erase buttons, each behind a confirmation that requires typing what it erases. **Erase insights data** drops the insights store; it is a rebuildable cache, so the only cost is the backfill that restores it. **Erase dashboard data** deletes the event log, the run records, and everything derived from them — items, states, clocks, watermarks. That log is the record of my actions and cannot be rebuilt: dones, snoozes, reminders, and history go with it, and the next refresh starts over as a first refresh does. The settings file survives both.
+
+Below the erase buttons, Settings says what the SQLite file holds: the total size on disk, the dashboard's share, the insights share, and a per-repository breakdown of both. Measured from the stored rows when the page loads — approximate, local, and no GitHub.
 
 ## Implementation
 

@@ -33,6 +33,7 @@ from oss_dashboard.insights.engine import (
 )
 from oss_dashboard.insights.models import (
     EventKind,
+    FetchBound,
     PrSnapshot,
     PrState,
     RepoFetchState,
@@ -312,7 +313,7 @@ def test_a_bare_url_is_the_default_view() -> None:
     view = parse("")
     assert view.repo is None
     assert view.states == frozenset({StateFilter.READY})
-    assert view.waiting_for == frozenset()
+    assert view.waiting_for == frozenset({Side.REVIEWER})
     assert view.waiting_longer_than is None
     assert view.author_access == frozenset()
     assert view.assignees == frozenset()
@@ -324,7 +325,17 @@ def test_a_bare_url_is_the_default_view() -> None:
     assert view.snapshot_week is None
     assert view.chart_range is None
     assert view.percentiles == DEFAULT_PERCENTILES
-    assert view.chart_scale is ChartScale.ASINH
+    assert view.chart_scale is ChartScale.LINEAR
+
+
+def test_a_bare_url_opens_on_reviewer_linear_and_every_percentile() -> None:
+    """The three defaults a bookmark-less URL lands on, written out as values
+    rather than as names, so a change to any of them has to be deliberate."""
+    view = parse("")
+    assert view.waiting_for == frozenset({Side.REVIEWER})
+    assert view.chart_scale is ChartScale.LINEAR
+    assert view.percentiles == (25, 50, 90, 95, 99, 100)
+    assert DEFAULT_PERCENTILES == PERCENTILES
 
 
 def test_the_default_view_encodes_to_an_empty_query() -> None:
@@ -340,9 +351,9 @@ def test_the_default_view_encodes_to_an_empty_query() -> None:
         "state=all",
         "state=ready&state=merged",
         "state=draft&state=closed&state=merged",
-        "for=reviewer",
+        "for=any",
         "for=author",
-        "for=reviewer&for=author",
+        "state=merged&for=reviewer",
         "waiting=1d",
         "waiting=1m",
         "author=write",
@@ -363,10 +374,10 @@ def test_the_default_view_encodes_to_an_empty_query() -> None:
         "range=ytd",
         "range=2026-01-05..2026-06-15",
         "pct=25&pct=99",
-        "scale=linear",
+        "scale=asinh",
         "repo=gfx-rs%2Fwgpu&state=all&for=author&waiting=1w&author=write"
         "&assignee=erichdg&q=metal&rule=reviews&sort=oldest&cmp=2026-07-20"
-        "&week=2026-06-22&range=12m&pct=50&pct=90&scale=linear",
+        "&week=2026-06-22&range=12m&pct=50&pct=90&scale=asinh",
     ],
 )
 def test_parsing_and_encoding_are_inverses(query: str) -> None:
@@ -392,6 +403,8 @@ def test_a_repeated_single_valued_axis_takes_the_first_value_it_can_read() -> No
     assert parse("sort=newest&sort=oldest").sort is InsightsSort.NEWEST
     assert parse("rule=reviews&rule=write").rule is Rule.REVIEWS
     assert parse("q=metal&q=vulkan").title_contains == "metal"
+    assert parse("for=reviewer&for=author").waiting_for == frozenset({Side.REVIEWER})
+    assert parse("for=nobody&for=author").waiting_for == frozenset({Side.AUTHOR})
 
 
 def test_a_repeated_multi_value_axis_ors_its_values() -> None:
@@ -399,9 +412,6 @@ def test_a_repeated_multi_value_axis_ors_its_values() -> None:
     every value but the first."""
     assert parse("state=draft&state=merged").states == frozenset(
         {StateFilter.DRAFT, StateFilter.MERGED}
-    )
-    assert parse("for=reviewer&for=author").waiting_for == frozenset(
-        {Side.REVIEWER, Side.AUTHOR}
     )
     assert parse("author=write&author=nowrite").author_access == frozenset(
         {WriteFilter.WRITE, WriteFilter.NO_WRITE}
@@ -453,17 +463,43 @@ def test_the_default_state_is_spelled_ready() -> None:
     assert insights_query(parse("state=open")) == ""
 
 
-def test_a_binary_axis_keeps_both_values_as_picked() -> None:
+def test_the_author_axis_keeps_both_values_as_picked() -> None:
     """Both values together constrain nothing, which is what an absent axis
     already means, but the menu has to show what I ticked."""
-    both = parse("for=reviewer&for=author")
-    assert insights_query(both) == "for=reviewer&for=author"
     assert insights_query(parse("author=write&author=nowrite")) == (
         "author=write&author=nowrite"
     )
-    assert insights_query(parse(insights_toggle_query(both, "for", "author"))) == (
-        "for=reviewer"
+
+
+def test_the_waiting_for_axis_picks_exactly_one_value() -> None:
+    """Exactly one of reviewer, author, or any; the menu replaces the axis
+    rather than ticking it."""
+    view = parse("for=author")
+    assert insights_query(parse(insights_set_query(view, "for", "reviewer"))) == ""
+    assert insights_query(parse(insights_set_query(view, "for", "any"))) == "for=any"
+
+
+def test_the_waiting_for_default_turns_with_the_state_axis() -> None:
+    """Reviewer while State sits on ready alone; any other State choice
+    defaults to any, because closed and merged PRs wait on nobody. A choice
+    written in the URL always stands."""
+    assert parse("state=merged").waiting_for == frozenset()
+    assert parse("state=all").waiting_for == frozenset()
+    assert parse("state=merged&for=reviewer").waiting_for == (
+        frozenset({Side.REVIEWER})
     )
+    assert insights_query(parse("state=merged&for=reviewer")) == (
+        "state=merged&for=reviewer"
+    )
+    # Widening State from the bare default lifts the implicit reviewer, and
+    # narrowing back to ready alone restores it.
+    added = insights_toggle_query(parse(""), "state", "merged")
+    assert added == "state=ready&state=merged"
+    assert parse(added).waiting_for == frozenset()
+    assert insights_toggle_query(parse(added), "state", "merged") == ""
+    # An explicit choice rides a State change untouched.
+    held = insights_toggle_query(parse("state=merged&for=reviewer"), "state", "draft")
+    assert parse(held).waiting_for == frozenset({Side.REVIEWER})
 
 
 def test_a_week_snaps_to_the_monday_of_the_week_it_names() -> None:
@@ -507,24 +543,24 @@ def test_a_custom_range_names_both_its_ends_as_days() -> None:
     assert parse("range=20260105..20260615").chart_range == "2026-01-05..2026-06-15"
 
 
-def test_the_y_scale_is_asinh_until_the_url_names_linear() -> None:
+def test_the_y_scale_is_linear_until_the_url_names_asinh() -> None:
     """One more axis of the same shape as the rest: the default is absent from
     the URL, the other value round-trips, and a scale nobody can read is the
     default rather than an error."""
-    assert parse("scale=linear").chart_scale is ChartScale.LINEAR
-    assert insights_query(parse("scale=linear")) == "scale=linear"
-    # Writing the default out is not wrong, but it is not how it comes back.
     assert parse("scale=asinh").chart_scale is ChartScale.ASINH
-    assert insights_query(parse("scale=asinh")) == ""
-    assert parse("scale=log").chart_scale is ChartScale.ASINH
+    assert insights_query(parse("scale=asinh")) == "scale=asinh"
+    # Writing the default out is not wrong, but it is not how it comes back.
+    assert parse("scale=linear").chart_scale is ChartScale.LINEAR
+    assert insights_query(parse("scale=linear")) == ""
+    assert parse("scale=log").chart_scale is ChartScale.LINEAR
     assert insights_query(parse("scale=log")) == ""
     # It survives every other move, and setting it keeps the rest.
-    kept = insights_set_query(parse("range=3m&scale=linear"), "week", "2026-07-20")
-    assert kept == "range=3m&scale=linear&week=2026-07-20"
-    assert insights_set_query(parse("range=3m"), "scale", "linear") == (
-        "range=3m&scale=linear"
+    kept = insights_set_query(parse("range=3m&scale=asinh"), "week", "2026-07-20")
+    assert kept == "range=3m&scale=asinh&week=2026-07-20"
+    assert insights_set_query(parse("range=3m"), "scale", "asinh") == (
+        "range=3m&scale=asinh"
     )
-    assert insights_set_query(parse("range=3m&scale=linear"), "scale", None) == (
+    assert insights_set_query(parse("range=3m&scale=asinh"), "scale", None) == (
         "range=3m"
     )
 
@@ -592,7 +628,7 @@ def test_setting_one_axis_carries_the_repeats_on_the_others() -> None:
     """Every link on the page is built this way, so a multi-value axis has to
     survive a click on any other one."""
     view = parse(
-        "state=draft&state=merged&for=reviewer&for=author&author=write"
+        "state=draft&state=merged&for=reviewer&author=write"
         "&author=nowrite&assignee=erichdg&assignee=cwfitzgerald"
     )
     for name, value in (("rule", "reviews"), ("sort", "oldest"), ("range", "6m")):
@@ -613,19 +649,6 @@ def test_setting_an_axis_replaces_every_value_it_held() -> None:
     assert parse(insights_set_query(view, "assignee", None)).assignees == frozenset()
     assert parse(insights_set_query(view, "assignee", "erichdg")).assignees == (
         frozenset({"erichdg"})
-    )
-
-
-def test_toggling_adds_and_removes_one_value() -> None:
-    view = parse("")
-    reviewer = insights_toggle_query(view, "for", "reviewer")
-    assert parse(reviewer).waiting_for == frozenset({Side.REVIEWER})
-    both = insights_toggle_query(parse(reviewer), "for", "author")
-    assert parse(both).waiting_for == frozenset({Side.REVIEWER, Side.AUTHOR})
-    back = insights_toggle_query(parse(both), "for", "reviewer")
-    assert parse(back).waiting_for == frozenset({Side.AUTHOR})
-    assert parse(insights_toggle_query(parse(back), "for", "author")).waiting_for == (
-        frozenset()
     )
 
 
@@ -671,16 +694,17 @@ def test_toggling_a_value_the_axis_cannot_read_changes_nothing() -> None:
 def test_a_shortcut_replaces_the_axes_it_names() -> None:
     """A header count is a one-click door, not a tick: it sets its axis to one
     value rather than adding to what is already on."""
-    view = parse("state=draft&state=merged&for=reviewer&for=author&q=metal")
-    assert insights_shortcut_query(view, "ready") == "q=metal"
-    assert insights_shortcut_query(view, "reviewer") == "for=reviewer&q=metal"
-    assert insights_shortcut_query(view, "approved") == "approved=1&q=metal"
+    view = parse("state=draft&state=merged&for=reviewer&q=metal")
+    assert insights_shortcut_query(view, "ready") == "for=any&q=metal"
+    assert insights_shortcut_query(view, "reviewer") == "q=metal"
+    assert insights_shortcut_query(view, "approved") == "for=any&approved=1&q=metal"
+    # Drafts wait on nobody, so `any` is already that door's default.
     assert insights_shortcut_query(view, "drafts") == "state=draft&q=metal"
 
 
 def test_toggling_one_axis_keeps_the_others() -> None:
     view = parse("repo=gfx-rs%2Fwgpu&q=metal&state=draft&assignee=erichdg&pct=99")
-    toggled = parse(insights_toggle_query(view, "for", "reviewer"))
+    toggled = parse(insights_set_query(view, "for", "reviewer"))
     assert toggled.repo == "gfx-rs/wgpu"
     assert toggled.title_contains == "metal"
     assert toggled.states == frozenset({StateFilter.DRAFT})
@@ -827,17 +851,47 @@ async def test_the_page_renders_with_the_shared_chrome(web: Harness) -> None:
 
 @pytest.mark.anyio
 async def test_a_bare_url_shows_the_default_repository(web: Harness) -> None:
-    """Selecting a repository is a read; the dropdown is the Settings table."""
+    """Selecting a repository is a read; the suggestions are the Settings table
+    plus whatever the store holds."""
     async with client(web) as http:
         bare = (await http.get("/insights")).text
         named = (await http.get("/insights", params={"repo": OTHER})).text
-        stale = (await http.get("/insights", params={"repo": "nobody/nothing"})).text
+        stale = (await http.get("/insights", params={"repo": "not a repo"})).text
     assert 'data-repo="gfx-rs/wgpu"' in bare
     assert 'data-repo="connorf/solo"' in named
     # Both configured repositories are offered, exclusive and shared alike.
     assert "connorf/solo" in bare and "gfx-rs/wgpu" in bare
-    # A name that is not mine reads as no name at all.
+    # A name that is no owner/name at all reads as no name at all.
     assert 'data-repo="gfx-rs/wgpu"' in stale
+
+
+@pytest.mark.anyio
+async def test_any_owner_name_stands_as_itself(web: Harness) -> None:
+    """An unconfigured repository shows whatever the store holds — nothing,
+    until a refresh or an import fills it — and never lands on the default."""
+    async with client(web) as http:
+        page = (await http.get("/insights", params={"repo": "bevyengine/bevy"})).text
+    assert 'value="bevyengine/bevy"' in page
+    assert "0 PRs tracked" in page
+    # The unconfigured name is typed, not suggested, until the store holds it.
+    combo = page[page.index('id="insights-repo-combo"') :]
+    combo = combo[: combo.index("</form>")]
+    assert 'data-repo="bevyengine/bevy"' not in combo
+
+
+@pytest.mark.anyio
+async def test_stored_repositories_join_the_suggestions(web: Harness) -> None:
+    """One flat set: the configured repositories, then what the store already
+    holds from a refresh of an unconfigured repo or from an import."""
+    web.insights.upsert_pr("bevyengine/bevy", snap(1))
+    async with client(web) as http:
+        page = (await http.get("/insights")).text
+    combo = page[page.index('id="insights-repo-combo"') :]
+    combo = combo[: combo.index("</form>")]
+    assert 'data-repo="bevyengine/bevy"' in combo
+    assert combo.index('data-repo="gfx-rs/wgpu"') < combo.index(
+        'data-repo="bevyengine/bevy"'
+    )
 
 
 @pytest.mark.anyio
@@ -867,7 +921,7 @@ async def test_the_repository_line_reports_what_is_stored(web: Harness) -> None:
     async with client(web) as http:
         page = (await http.get("/insights")).text
     assert "5 PRs tracked" in page
-    assert "last refreshed" in page
+    assert "refreshed" in page
     assert "never" not in page
 
 
@@ -890,7 +944,7 @@ async def test_an_unreadable_pull_request_is_left_out_of_the_page(
 async def test_a_repository_never_refreshed_says_so(web: Harness) -> None:
     async with client(web) as http:
         page = (await http.get("/insights")).text
-    assert "0 PRs tracked · last refreshed never" in page
+    assert "0 PRs tracked · refreshed never" in page
 
 
 # --- rows ---------------------------------------------------------------------
@@ -902,10 +956,11 @@ async def test_seeded_rows_render_their_court_clock_note_and_badge(
 ) -> None:
     seed(web)
     async with client(web) as http:
-        page = (await http.get("/insights")).text
+        page = (await http.get("/insights?for=any")).text
     body = list_area(page)
 
-    # Default view: ready, longest current wait first.
+    # Ready, either side, longest current wait first: an author-waiting row has
+    # to be on screen for its pill and its uncoloured clock to be readable.
     assert rows_of(page) == ["1", "2", "3"]
 
     assert "mipmap generation for compressed formats" in body
@@ -927,7 +982,8 @@ async def test_seeded_rows_render_their_court_clock_note_and_badge(
 async def test_names_are_coloured_by_write_access(web: Harness) -> None:
     seed(web)
     async with client(web) as http:
-        page = (await http.get("/insights")).text
+        # Either side: erichdg only shepherds an author-waiting row.
+        page = (await http.get("/insights?for=any")).text
     body = list_area(page)
     # admin in the permission cache, so green.
     assert '<span class="user write">cwfitzgerald</span>' in body
@@ -1042,8 +1098,10 @@ async def test_a_closed_or_merged_row_clocks_the_total_it_waited(
     for a reviewer, over every finished wait."""
     seed_history(web)
     async with client(web) as http:
-        closed = (await http.get("/insights?state=closed")).text
-        merged = (await http.get("/insights?state=merged")).text
+        # A finished PR owes neither side now, so only an unconstrained
+        # waiting-for axis holds one.
+        closed = (await http.get("/insights?state=closed&for=any")).text
+        merged = (await http.get("/insights?state=merged&for=any")).text
 
     assert clocks_of(closed) == {"7": "12d"}
     assert clocks_of(merged) == {"8": "27d"}
@@ -1057,7 +1115,7 @@ async def test_an_open_row_still_clocks_its_current_wait(web: Harness) -> None:
     """The total is history's number; an open row keeps the running one."""
     seed(web)
     async with client(web) as http:
-        page = (await http.get("/insights")).text
+        page = (await http.get("/insights?for=any")).text
 
     assert clocks_of(page) == {"1": "24d", "2": "12d", "3": "5d"}
 
@@ -1066,7 +1124,7 @@ async def test_an_open_row_still_clocks_its_current_wait(web: Harness) -> None:
 async def test_a_draft_row_wears_the_draft_icon(web: Harness) -> None:
     seed(web)
     async with client(web) as http:
-        page = (await http.get("/insights?state=all")).text
+        page = (await http.get("/insights?state=all&for=any")).text
 
     assert icons_of(page)["4"] == "draft"
     # Every other state keeps the glyph it had.
@@ -1078,20 +1136,20 @@ async def test_a_draft_row_wears_the_draft_icon(web: Harness) -> None:
 
 
 @pytest.mark.anyio
-async def test_a_closed_pull_request_is_red_here_and_muted_on_the_dashboard(
+async def test_a_closed_pull_request_is_red_everywhere(
     web: Harness,
 ) -> None:
-    """GitHub draws a closed pull request red. The shared rule stays muted: the
-    dashboard's closed items are issues as well as pull requests."""
+    """GitHub draws a closed pull request red and a completed issue purple; the
+    shared rules follow, so the dashboard and Insights agree."""
     seed_history(web)
     async with client(web) as http:
-        page = (await http.get("/insights?state=all")).text
+        page = (await http.get("/insights?state=all&for=any")).text
     assert icons_of(page) == {"7": "closed", "8": "merged"}
     css = _static("app.css")
-    assert "#insights-list .type .closed { fill:var(--danger); }" in css
-    assert ".type .todo, .type .closed, .type .unknown { fill:var(--muted); }" in css
+    assert ".type .closed { fill:var(--danger); }" in css
+    assert ".type .todo, .type .unknown { fill:var(--muted); }" in css
     assert ".type .open { fill:var(--success); }" in css
-    assert ".type .merged { fill:var(--done); }" in css
+    assert ".type .merged, .type .completed { fill:var(--done); }" in css
     assert ".type .draft { fill:var(--muted); }" in css
 
 
@@ -1099,9 +1157,9 @@ async def test_a_closed_pull_request_is_red_here_and_muted_on_the_dashboard(
 async def test_the_page_spells_the_default_state_ready(web: Harness) -> None:
     seed(web)
     async with client(web) as http:
-        page = (await http.get("/insights")).text
-        named = (await http.get("/insights?state=ready")).text
-        stale = (await http.get("/insights?state=open")).text
+        page = (await http.get("/insights?for=any")).text
+        named = (await http.get("/insights?state=ready&for=any")).text
+        stale = (await http.get("/insights?state=open&for=any")).text
     assert "State: ready " in filter_area(page)
     assert "open · non-draft" not in page
     assert "<b>3</b> ready" in head_area(page)
@@ -1121,13 +1179,16 @@ async def test_the_header_counts_are_filter_shortcuts(web: Harness) -> None:
     async with client(web) as http:
         page = (await http.get("/insights")).text
     head = head_area(page)
-    assert "<b>3</b> ready" in head
-    assert '<span class="num">2</span> waiting for reviewer' in head
+    # A bare URL already stands on the reviewer door, so that is the bold one.
+    assert '<span class="num">3</span> ready' in head
+    assert "<b>2</b> waiting for reviewer" in head
     assert '<span class="num">1</span> approved' in head
     assert '<span class="num">1</span> drafts' in head
     # Each count is the filter that would select it, and the current one says so.
-    assert 'href="?for=reviewer"' in head
-    assert 'href="?approved=1"' in head
+    # The ready and approved doors widen the waiting-for axis, which reads as
+    # `any`; drafts wait on nobody, so `any` is that door's own default.
+    assert 'href="?for=any"' in head
+    assert 'href="?for=any&amp;approved=1"' in head
     assert 'href="?state=draft"' in head
     assert re.search(r'href="\?"[^>]*aria-current="true"', head)
 
@@ -1136,9 +1197,9 @@ async def test_the_header_counts_are_filter_shortcuts(web: Harness) -> None:
 async def test_the_current_shortcut_is_the_one_marked(web: Harness) -> None:
     seed(web)
     async with client(web) as http:
-        body = list_area((await http.get("/insights?for=reviewer")).text)
+        body = list_area((await http.get("/insights?for=any")).text)
     marked = re.findall(r'href="\?([^"]*)"[^>]*aria-current="true"', body)
-    assert marked == ["for=reviewer"]
+    assert marked == ["for=any"]
 
 
 def head_area(page: str) -> str:
@@ -1151,7 +1212,7 @@ def head_area(page: str) -> str:
 @pytest.mark.parametrize(
     ("query", "bold"),
     [
-        ("", "3"),
+        ("for=any", "3"),
         ("for=reviewer", "2"),
         ("approved=1", "1"),
         ("state=draft", "1"),
@@ -1219,7 +1280,8 @@ async def test_only_an_approval_with_write_access_counts_as_approved(
         ],
     )
     async with client(web) as http:
-        page = (await http.get("/insights")).text
+        # Either side: without write access the approval hands #11 to its author.
+        page = (await http.get("/insights?for=any")).text
     body = list_area(page)
 
     assert ('<span class="approved">approved</span>' in body) is gated
@@ -1242,26 +1304,35 @@ async def test_only_an_approval_with_write_access_counts_as_approved(
 @pytest.mark.parametrize(
     ("query", "expected"),
     [
-        ("", ["1", "2", "3"]),
-        ("state=draft", ["4"]),
-        ("state=merged", ["5"]),
+        # A bare URL waits on a reviewer, so #3 is out until the axis is widened.
+        ("", ["1", "2"]),
+        ("for=any", ["1", "2", "3"]),
+        ("state=draft&for=any", ["4"]),
+        ("state=merged&for=any", ["5"]),
         ("state=closed", []),
         # #5 merged after ten days of reviewer wait, which is the clock it shows
         # and the wait it sorts by: between #2's twelve days and #3's five.
-        ("state=all", ["1", "2", "5", "3", "4"]),
+        ("state=all&for=any", ["1", "2", "5", "3", "4"]),
         ("for=reviewer", ["1", "2"]),
         ("for=author", ["3"]),
-        ("waiting=1d", ["1", "2", "3"]),
+        ("waiting=1d&for=any", ["1", "2", "3"]),
         ("waiting=1w", ["1", "2"]),
         ("waiting=1m", []),
         ("author=write", ["2"]),
-        ("author=nowrite", ["1", "3"]),
+        ("author=nowrite&for=any", ["1", "3"]),
         ("assignee=cwfitzgerald", ["2"]),
-        ("assignee=erichdg", ["3"]),
+        ("assignee=erichdg&for=any", ["3"]),
         (f"assignee={UNASSIGNED}", ["1"]),
         ("approved=1", ["2"]),
-        ("q=metal", ["3"]),
-        ("q=METAL", ["3"]),
+        ("q=metal&for=any", ["3"]),
+        ("q=METAL&for=any", ["3"]),
+        # The search reads the author, the assignees and the number as well as
+        # the title. #2 is the one PR another login wrote.
+        ("q=jmartin-dev", ["2"]),
+        ("q=QUARTZVALE&for=any", ["1", "3"]),
+        ("q=erichdg&for=any", ["3"]),
+        ("q=%233&for=any", ["3"]),
+        ("q=3&for=any", ["3"]),
         ("q=nothing here", []),
         ("for=reviewer&author=nowrite", ["1"]),
     ],
@@ -1276,26 +1347,83 @@ async def test_every_filter_axis_filters(
 
 
 @pytest.mark.anyio
+async def test_the_search_does_not_read_the_repository(web: Harness) -> None:
+    """The page is one repository, so its name is on every row and would be a
+    needle that selects everything."""
+    seed(web)
+    async with client(web) as http:
+        page = (await http.get("/insights?q=wgpu&for=any")).text
+    assert rows_of(page) == []
+
+
+@pytest.mark.anyio
+async def test_no_search_match_crosses_two_fields(web: Harness) -> None:
+    """The fields are joined, so a needle spanning the join must not match: the
+    title's last word and the author's first are not adjacent text."""
+    seed(web)
+    async with client(web) as http:
+        page = (await http.get("/insights?q=metalquartzvale&for=any")).text
+        spaced = (await http.get("/insights?q=metal+quartzvale&for=any")).text
+    assert rows_of(page) == []
+    assert rows_of(spaced) == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("needle", "expected"),
+    [
+        ("owing", ["23"]),
+        ("jmartin-dev", ["24"]),
+        ("%2324", ["24"]),
+        ("nothing here", []),
+    ],
+)
+async def test_a_snapshot_row_searches_the_same_fields(
+    web: Harness, needle: str, expected: list[str]
+) -> None:
+    """One bar, both list shapes: a week's rows answer title, author and number
+    exactly as the live rows do."""
+    seed_week(web)
+    async with client(web) as http:
+        page = (await http.get(f"/insights?{WEEK}&state=all&for=any&q={needle}")).text
+    assert rows_of(page) == expected
+
+
+@pytest.mark.anyio
+async def test_a_snapshot_search_reads_the_assignee_it_had_then(web: Harness) -> None:
+    """The search reads the same assignees the row draws and the axis filters
+    on, which for a week are the ones the entry held."""
+    seed_assigned(web)
+    async with client(web) as http:
+        week = (await http.get(f"/insights?{WEEK}&state=all&q=erichdg")).text
+        live = (await http.get("/insights?state=all&q=erichdg")).text
+    assert rows_of(week) == ["30"]
+    assert rows_of(live) == ["31"]
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("query", "expected"),
     [
-        ("state=draft&state=merged", ["5", "4"]),
-        ("state=ready&state=draft", ["1", "2", "3", "4"]),
+        ("state=draft&state=merged&for=any", ["5", "4"]),
+        ("state=ready&state=draft&for=any", ["1", "2", "3", "4"]),
         (
-            "state=ready&state=draft&state=closed&state=merged",
+            "state=ready&state=draft&state=closed&state=merged&for=any",
             ["1", "2", "5", "3", "4"],
         ),
-        ("for=reviewer&for=author", ["1", "2", "3"]),
-        ("author=write&author=nowrite", ["1", "2", "3"]),
-        ("assignee=cwfitzgerald&assignee=erichdg", ["2", "3"]),
+        # A non-ready State choice lifts the waiting-for default on its own.
+        ("state=draft&state=merged", ["5", "4"]),
+        ("state=merged", ["5"]),
+        ("author=write&author=nowrite&for=any", ["1", "2", "3"]),
+        ("assignee=cwfitzgerald&assignee=erichdg&for=any", ["2", "3"]),
         # A named user or nobody: the sentinel is a value on the axis like any
         # login, so the two OR.
-        (f"assignee=erichdg&assignee={UNASSIGNED}", ["1", "3"]),
+        (f"assignee=erichdg&assignee={UNASSIGNED}&for=any", ["1", "3"]),
         (f"assignee=cwfitzgerald&assignee={UNASSIGNED}", ["1", "2"]),
         ("assignee=CWFITZGERALD&assignee=nobody-here", ["2"]),
         # Axes still AND across the OR within each one.
         ("state=all&assignee=cwfitzgerald&assignee=erichdg&for=author", ["3"]),
-        (f"state=draft&state=merged&assignee={UNASSIGNED}", ["5", "4"]),
+        (f"state=draft&state=merged&assignee={UNASSIGNED}&for=any", ["5", "4"]),
         ("state=draft&state=merged&assignee=erichdg", []),
     ],
 )
@@ -1319,9 +1447,11 @@ async def test_values_within_an_axis_or(
     ],
 )
 async def test_the_sort_orders(web: Harness, sort: str, expected: list[str]) -> None:
+    """Either side, so all three open rows are on screen and an order can be
+    read off them."""
     seed(web)
     async with client(web) as http:
-        page = (await http.get(f"/insights?{sort}")).text
+        page = (await http.get(f"/insights?for=any&{sort}")).text
     assert rows_of(page) == expected
 
 
@@ -1361,7 +1491,7 @@ async def test_a_closed_row_sorts_by_the_wait_it_shows(web: Harness) -> None:
         REPO, 8, [tev("c8", 8, EventKind.CLOSED, ago(days=30), actor="cwfitzgerald")]
     )
     async with client(web) as http:
-        page = (await http.get("/insights?state=closed")).text
+        page = (await http.get("/insights?state=closed&for=any")).text
     assert rows_of(page) == ["8", "7"]
     assert clocks_of(page) == {"7": "1d", "8": "70d"}
 
@@ -1401,9 +1531,7 @@ async def test_a_widened_axis_stands_on_no_shortcut(web: Harness) -> None:
     axis holding two values is standing on none of them."""
     seed(web)
     async with client(web) as http:
-        both = list_area((await http.get("/insights?for=reviewer&for=author")).text)
         states = list_area((await http.get("/insights?state=ready&state=draft")).text)
-    assert 'aria-current="true"' not in both
     assert 'aria-current="true"' not in states
 
 
@@ -1416,22 +1544,21 @@ async def test_the_filter_bar_marks_every_value_an_axis_holds(web: Harness) -> N
         page = (
             await http.get(
                 f"/insights?state=draft&state=merged&assignee=erichdg"
-                f"&assignee={UNASSIGNED}&for=reviewer&for=author"
+                f"&assignee={UNASSIGNED}&for=author"
             )
         ).text
     bar = filter_area(page)
     assert marked(bar) == {
         "draft",
         "merged",
-        "reviewer",
         "author",
         "Unassigned",
         "erichdg",
         "waiting",
     }
-    # State always carries a value, so its summary names what it holds.
+    # State and Waiting for always carry a value, so their summaries name it.
     assert "State: draft or merged" in bar
-    assert 'Waiting for <span class="badge">2</span>' in bar
+    assert "Waiting for: author " in bar
     assert 'Assignee <span class="badge">2</span>' in bar
 
 
@@ -1440,13 +1567,19 @@ async def test_a_filter_menu_item_is_a_toggle_on_what_is_already_chosen(
     web: Harness,
 ) -> None:
     """A click adds to the axis or takes one value off it, and never disturbs
-    another axis."""
+    another axis.
+
+    The waiting-for axis is held on `author` rather than on its default, so the
+    axis a click does not name is one the URL actually has to carry.
+    """
     seed(web)
     async with client(web) as http:
-        page = (await http.get("/insights?state=draft&for=reviewer")).text
+        page = (await http.get("/insights?state=draft&for=author")).text
     bar = filter_area(page)
-    assert 'href="?state=draft&amp;state=closed&amp;for=reviewer">closed</a>' in bar
-    assert 'href="?state=draft">reviewer</a>' in bar
+    assert 'href="?state=draft&amp;state=closed&amp;for=author">closed</a>' in bar
+    # Waiting for replaces rather than ticks, so its entries name themselves.
+    assert 'href="?state=draft&amp;for=author">author</a>' in bar
+    assert 'href="?state=draft&amp;for=any">any</a>' in bar
 
 
 @pytest.mark.anyio
@@ -1458,12 +1591,12 @@ async def test_the_search_form_carries_every_value_of_a_multi_axis(
     seed(web)
     async with client(web) as http:
         page = (
-            await http.get("/insights?state=draft&state=merged&for=reviewer&for=author")
+            await http.get("/insights?state=draft&state=merged&for=reviewer")
         ).text
     form = filter_area(page)
     form = form[form.index('class="search"') :]
     assert form.count('name="state"') == 2
-    assert form.count('name="for"') == 2
+    assert form.count('name="for"') == 1
 
 
 @pytest.mark.anyio
@@ -1512,9 +1645,11 @@ async def test_the_rule_changes_the_derived_answer_and_fetches_nothing(
         ],
     )
     async with client(web) as http:
-        default = list_area((await http.get("/insights")).text)
-        reviews = list_area((await http.get("/insights?rule=reviews")).text)
-        writes = list_area((await http.get("/insights?rule=write")).text)
+        # Either side: the rule is what moves #7 between them, so the axis may
+        # not be the thing that decides whether it is on screen.
+        default = list_area((await http.get("/insights?for=any")).text)
+        reviews = list_area((await http.get("/insights?for=any&rule=reviews")).text)
+        writes = list_area((await http.get("/insights?for=any&rule=write")).text)
 
     assert '<span class="court author">author</span>' in default
     assert '<span class="wclock ">6d</span>' in default
@@ -1537,7 +1672,6 @@ async def test_the_rulebar_marks_the_active_frame(web: Harness) -> None:
     assert '<a href="?" aria-pressed="true">Assignees</a>' in default
     assert '<a href="?rule=write" aria-pressed="true">Write access</a>' in writes
     assert '<a href="?rule=reviews" aria-pressed="true">Reviews only</a>' in reviews
-    assert "recomputed locally — no fetch" in default
     # The labels were renamed and the stored values were not.
     assert 'href="?rule=write"' in default and 'href="?rule=reviews"' in default
 
@@ -1562,13 +1696,14 @@ async def test_the_weekly_data_is_embedded_for_the_chart(web: Harness) -> None:
         page = (await http.get("/insights")).text
     data = embedded_weeks(page)
     assert data["percentiles"] == [25, 50, 90, 95, 99, 100]
-    assert data["visible"] == [25, 50, 95]
+    # Every chip is on by default, so the two lists agree until the URL says so.
+    assert data["visible"] == [25, 50, 90, 95, 99, 100]
     # The first week holds the earliest PR creation, the last one holds now.
     assert data["weeks"][0]["start"] == "2026-06-15"
     assert data["weeks"][-1]["start"] == "2026-08-17"
     last = data["weeks"][-1]
     assert last["count"] == 2
-    assert last["label"] == "Aug 17"
+    assert last["label"] == "Aug 17, 2026"
     # Fractional days, so one axis reads in one unit.
     assert last["p"]["50"] == pytest.approx(18.0, abs=0.01)
     # Four weeks back by default.
@@ -1601,16 +1736,17 @@ async def test_a_baseline_outside_the_history_is_clamped_into_it(
 
 
 def range_area(page: str) -> str:
+    """The preset chips and the Custom chip beside them, before the scale."""
     seg = page[page.index('id="rangeseg"') :]
-    return seg[: seg.index("\n    </span>")]
+    return seg[: seg.index('id="scaleseg"')]
 
 
 @pytest.mark.anyio
 async def test_the_range_selector_offers_the_windows_and_all_time(
     web: Harness,
 ) -> None:
-    """The chips are fixed: the relative windows, the year to date, and all time.
-    A dragged window has no chip of its own."""
+    """The chips are fixed: the relative windows, the year to date, all time,
+    and the Custom chip that opens the date inputs."""
     seed(web)
     async with client(web) as http:
         page = (await http.get("/insights")).text
@@ -1622,7 +1758,9 @@ async def test_the_range_selector_offers_the_windows_and_all_time(
     assert ">YTD</a>" in seg
     # All time is the default, so it is the pressed one and it names no range.
     assert '<a data-range="" href="?" aria-pressed="true">All</a>' in seg
-    assert "rangecustom" not in seg
+    # No custom window stands, so the chip is unpressed and names none.
+    assert '<summary class="btn" aria-pressed="false">Custom…</summary>' in seg
+    assert 'name="rf"' in seg and 'name="rt"' in seg
 
 
 @pytest.mark.anyio
@@ -1643,19 +1781,39 @@ async def test_the_range_the_url_names_is_the_pressed_one(web: Harness) -> None:
 async def test_a_custom_range_gets_its_own_chip_and_a_way_to_clear_it(
     web: Harness,
 ) -> None:
-    """A dragged window is no preset, so no preset reads pressed; the chip that
-    says one is standing carries the way out."""
+    """A dragged or typed window is no preset, so no preset reads pressed; the
+    Custom chip says one is standing, opens on its two ends, and carries the
+    way out."""
     seed(web)
     async with client(web) as http:
         seg = range_area(
             (await http.get("/insights?range=2026-06-15..2026-07-20")).text
         )
-    assert 'id="rangecustom"' in seg
     assert 'title="2026-06-15..2026-07-20"' in seg
-    assert 'aria-pressed="true">custom<span class="x">&times;</span></a>' in seg
+    assert 'aria-pressed="true"' in seg and ">Custom…</summary>" in seg
+    assert 'name="rf" value="2026-06-15"' in seg
+    assert 'name="rt" value="2026-07-20"' in seg
     # Clearing it names no range, and nothing else reads pressed.
     assert seg.count('aria-pressed="true"') == 1
+    assert '<a class="mi quiet" data-range="" href="?">Clear</a>' in seg
     assert '<a data-range="" href="?" aria-pressed="false">All</a>' in seg
+
+
+@pytest.mark.anyio
+async def test_the_date_inputs_write_the_same_window_without_a_script(
+    web: Harness,
+) -> None:
+    """The form submits its two ends as `rf` and `rt` and the server reads them
+    as the canonical custom window, so the inputs work where a drag cannot."""
+    seed(web)
+    async with client(web) as http:
+        pair = (await http.get("/insights?rf=2026-06-15&rt=2026-07-20")).text
+        mixed = (await http.get("/insights?range=1m&rf=2026-06-15&rt=2026-07-20")).text
+        reversed_pair = (await http.get("/insights?rf=2026-07-20&rt=2026-06-15")).text
+    assert chip_verdict(pair) == "2026-06-15..2026-07-20"
+    # A written range outranks the pair, and a reversed pair reads as all time.
+    assert chip_verdict(mixed) == "1m"
+    assert chip_verdict(reversed_pair) is None
 
 
 def scale_area(page: str) -> str:
@@ -1665,21 +1823,21 @@ def scale_area(page: str) -> str:
 
 @pytest.mark.anyio
 async def test_the_scale_toggle_is_pressed_by_the_url(web: Harness) -> None:
-    """Two chips beside the window chips, each a link the server presses. Asinh
+    """Two chips beside the window chips, each a link the server presses. Linear
     is the default, so it names no scale, and either link keeps the window."""
     seed(web)
     async with client(web) as http:
         default = scale_area((await http.get("/insights")).text)
-        linear = scale_area((await http.get("/insights?range=3m&scale=linear")).text)
-    assert '<a data-scale="" href="?" aria-pressed="true">Asinh</a>' in default
+        asinh = scale_area((await http.get("/insights?range=3m&scale=asinh")).text)
+    assert '<a data-scale="" href="?" aria-pressed="true">Linear</a>' in default
     assert (
-        '<a data-scale="linear" href="?scale=linear" aria-pressed="false">Linear</a>'
+        '<a data-scale="asinh" href="?scale=asinh" aria-pressed="false">Asinh</a>'
         in default
     )
     assert default.count('aria-pressed="true"') == 1
-    assert 'aria-pressed="true">Linear</a>' in linear
-    assert '<a data-scale="" href="?range=3m" aria-pressed="false">Asinh</a>' in linear
-    assert linear.count('aria-pressed="true"') == 1
+    assert 'aria-pressed="true">Asinh</a>' in asinh
+    assert '<a data-scale="" href="?range=3m" aria-pressed="false">Linear</a>' in asinh
+    assert asinh.count('aria-pressed="true"') == 1
 
 
 @pytest.mark.anyio
@@ -1688,22 +1846,22 @@ async def test_the_payload_carries_the_scale_the_server_read(web: Harness) -> No
     the query the script makes."""
     seed(web)
     async with client(web) as http:
-        assert embedded_weeks((await http.get("/insights")).text)["scale"] == "asinh"
-        linear = (await http.get("/insights?scale=linear")).text
+        assert embedded_weeks((await http.get("/insights")).text)["scale"] == "linear"
+        asinh = (await http.get("/insights?scale=asinh")).text
         junk = (await http.get("/insights?scale=sideways")).text
-    assert embedded_weeks(linear)["scale"] == "linear"
-    assert embedded_weeks(junk)["scale"] == "asinh"
+    assert embedded_weeks(asinh)["scale"] == "asinh"
+    assert embedded_weeks(junk)["scale"] == "linear"
 
 
 def chip_verdict(page: str) -> object:
-    """Which range the rendered chips say is standing: a key, `custom`, or None."""
+    """Which range the rendered chips say is standing: a key, a window, or None."""
     seg = range_area(page)
     pressed = re.findall(r'data-range="([^"]*)"[^>]*aria-pressed="true"', seg)
+    custom = re.search(r'<summary[^>]*aria-pressed="true"[^>]*title="([^"]*)"', seg)
+    if custom:
+        assert not pressed, seg
+        return custom.group(1)
     assert len(pressed) == 1, seg
-    if 'id="rangecustom"' in seg and re.search(
-        r'id="rangecustom"[^>]*aria-pressed="true"', seg
-    ):
-        return re.search(r'id="rangecustom"[^>]*title="([^"]*)"', seg).group(1)
     return pressed[0] or None
 
 
@@ -1717,7 +1875,7 @@ def drawn_weeks(page: str) -> list[str]:
 def table_weeks(page: str) -> list[str]:
     """The weeks the accessible table carries, by the label each row leads with."""
     body = page[page.index('class="astable"') :]
-    return re.findall(r"<td>([A-Z][a-z]{2} \d+)</td>", body)
+    return re.findall(r"<td>([A-Z][a-z]{2} \d+, \d{4})</td>", body)
 
 
 # The seeded repository holds the ten weeks from Jun 15 to Aug 17, 2026.
@@ -1779,7 +1937,7 @@ async def test_a_range_no_chip_offers_reads_as_all_time(web: Harness) -> None:
         half = range_area((await http.get("/insights?range=2026-06-15..")).text)
     for seg in (stale, year, half):
         assert 'aria-pressed="true">All</a>' in seg
-        assert "rangecustom" not in seg
+        assert '<summary class="btn" aria-pressed="false">Custom…</summary>' in seg
 
 
 @pytest.mark.anyio
@@ -1833,7 +1991,7 @@ async def test_the_percentile_row_is_server_rendered_with_its_baseline_link(
     # Four weeks back by default, and the label is the door into that week.
     assert (
         '<a href="?week=2026-07-20" class="cmplabel" '
-        "title=\"Open this week's snapshot\">vs week of Jul 20 · 4w ago</a>" in row
+        "title=\"Open this week's snapshot\">vs week of Jul 20, 2026 · 4w ago</a>" in row
     )
     for entry in (
         '<span class="sw" style="--pc:var(--chart-p25)"></span>p25 <b>15d</b>'
@@ -1855,9 +2013,9 @@ async def test_the_baseline_link_carries_the_week_the_url_names(web: Harness) ->
     the link opens that one — the rest of the view kept."""
     seed(web)
     async with client(web) as http:
-        row = pct_area((await http.get("/insights?cmp=2026-06-22&for=reviewer")).text)
-    assert "vs week of Jun 22 · 8w ago" in row
-    assert 'href="?for=reviewer&amp;cmp=2026-06-22&amp;week=2026-06-22"' in row
+        row = pct_area((await http.get("/insights?cmp=2026-06-22&for=author")).text)
+    assert "vs week of Jun 22, 2026 · 8w ago" in row
+    assert 'href="?for=author&amp;cmp=2026-06-22&amp;week=2026-06-22"' in row
 
 
 @pytest.mark.anyio
@@ -1977,8 +2135,9 @@ def test_no_control_is_decided_by_the_script_reading_the_query() -> None:
     assert (
         "goInPlace(new URL(move.href, window.location.href).searchParams);" in handler
     )
-    # A drag is the one window the server cannot have rendered a chip for.
-    assert js.count("withRange(") == 2
+    # A drag and the typed pair are the two windows the server cannot have
+    # rendered a chip for.
+    assert js.count("withRange(") == 3
 
 
 def test_a_drag_across_the_chart_names_a_window_of_whole_weeks() -> None:
@@ -2015,7 +2174,7 @@ def test_the_foot_only_names_a_dashed_line_that_is_drawn() -> None:
     foot = js[js.index("function updateFoot()") :]
     foot = foot[: foot.index("\n    }")]
     assert "const drawn = WEEKS.indexOf(cmpWeek) >= 0;" in foot
-    assert "drawn ? 'the dashed line — ' : 'a week outside this window — '" in foot
+    assert "drawn ? '' : ' — outside this window'" in foot
 
 
 def test_the_baseline_is_read_from_the_whole_history_not_the_drawn_window() -> None:
@@ -2069,14 +2228,14 @@ async def test_the_same_data_is_a_table_without_a_script(web: Harness) -> None:
     seed(web)
     async with client(web) as http:
         page = (await http.get("/insights?range=1m")).text
-    label = "Weekly percentiles of reviewer wait, 5 weeks from Jul 20 to Aug 17"
+    label = "Weekly percentiles of reviewer wait, 5 weeks from Jul 20, 2026 to Aug 17, 2026"
     assert f"<caption>{label}</caption>" in page
     assert f'aria-label="{label}"' in page
     body = page[page.index('class="astable"') :]
     assert '<th scope="col">Week</th>' in body
     assert '<th scope="col">p100</th>' in body
     assert '<th scope="col">PRs waiting</th>' in body
-    assert table_weeks(page) == ["Jul 20", "Jul 27", "Aug 3", "Aug 10", "Aug 17"]
+    assert table_weeks(page) == ["Jul 20, 2026", "Jul 27, 2026", "Aug 3, 2026", "Aug 10, 2026", "Aug 17, 2026"]
     # The same numbers the percentile row and the chart read.
     assert body.count("<td>18d</td>") >= 1
     # The library is not what draws it.
@@ -2095,10 +2254,10 @@ async def test_the_table_names_a_window_that_holds_nothing(web: Harness) -> None
     assert table_weeks(page) == []
     assert drawn_weeks(page) == []
     assert (
-        "<caption>Weekly percentiles of reviewer wait, the week of Aug 17</caption>"
+        "<caption>Weekly percentiles of reviewer wait, the week of Aug 17, 2026</caption>"
         in one
     )
-    assert table_weeks(one) == ["Aug 17"]
+    assert table_weeks(one) == ["Aug 17, 2026"]
 
 
 def test_the_percentile_row_is_rewritten_only_when_its_baseline_moves() -> None:
@@ -2141,7 +2300,7 @@ async def test_a_week_snapshot_reads_as_history_with_a_way_back(
         page = (await http.get("/insights?week=2026-07-20")).text
     body = list_area(page)
     assert "<b>History.</b>" in body
-    assert "week of Jul 20" in body
+    assert "week of Jul 20, 2026" in body
     assert "every PR" in body and "longest wait it reached then" in body
     assert 'class="backnow" href="?"' in body
     # #2 had been waiting 18 days by then and #1 half a day. #3 was not filed
@@ -2310,7 +2469,7 @@ async def test_a_snapshot_holds_every_pr_open_at_any_point_in_the_week(
     ran, and one filed and closed inside it too. August's PR is not."""
     seed_week(web)
     async with client(web) as http:
-        page = (await http.get(f"/insights?{WEEK}&state=all")).text
+        page = (await http.get(f"/insights?{WEEK}&state=all&for=any")).text
     assert rows_of(page) == ["26", "28", "25", "20", "29", "24", "23", "21", "22"]
     body = list_area(page)
     # #20 waited from Jul 1 to its close on Jul 22, and #21 for its two days.
@@ -2331,8 +2490,8 @@ async def test_a_snapshot_row_wears_the_week_it_names(web: Harness) -> None:
 
     seed_week(web)
     async with client(web) as http:
-        page = (await http.get(f"/insights?{WEEK}&state=all")).text
-        live = list_area((await http.get("/insights?state=all")).text)
+        page = (await http.get(f"/insights?{WEEK}&state=all&for=any")).text
+        live = list_area((await http.get("/insights?state=all&for=any")).text)
     rows = dict(re.findall(r'data-number="(\d+)"(.*?)\n</div>', list_area(page), re.S))
     # A draft all week: it ran no wait, so no pill, no clock, nothing to colour.
     assert 'class="court' not in rows["22"]
@@ -2377,8 +2536,8 @@ async def test_a_snapshot_judges_ready_and_draft_at_the_entrys_moment(
     `draft` does not — and #22, a draft then, the other way about."""
     seed_week(web)
     async with client(web) as http:
-        ready = (await http.get(f"/insights?{WEEK}")).text
-        drafts = (await http.get(f"/insights?{WEEK}&state=draft")).text
+        ready = (await http.get(f"/insights?{WEEK}&for=any")).text
+        drafts = (await http.get(f"/insights?{WEEK}&state=draft&for=any")).text
     assert "28" in rows_of(ready)
     assert rows_of(drafts) == ["22"]
 
@@ -2388,17 +2547,17 @@ async def test_a_snapshot_judges_ready_and_draft_at_the_entrys_moment(
     ("query", "expected"),
     [
         # State reads the week's end, so what closed inside it is not ready.
-        ("", ["26", "28", "25", "24", "23"]),
-        ("state=draft", ["22"]),
+        ("for=any", ["26", "28", "25", "24", "23"]),
+        ("state=draft&for=any", ["22"]),
         ("state=closed", ["20", "21"]),
         ("state=merged", ["29"]),
         ("state=closed&state=merged", ["20", "29", "21"]),
         ("state=all&for=reviewer", ["26", "28", "25", "20", "29", "24", "21"]),
         ("for=author", ["23"]),
         ("waiting=1m", ["26"]),
-        ("waiting=1w", ["26", "28", "25", "24", "23"]),
+        ("waiting=1w&for=any", ["26", "28", "25", "24", "23"]),
         ("author=write", ["24"]),
-        ("author=nowrite", ["26", "28", "25", "23"]),
+        ("author=nowrite&for=any", ["26", "28", "25", "23"]),
         # The assignee axis reads the entry's own moment, so it is exercised
         # against a timeline of assignment changes instead — see below.
         ("approved=1", ["24"]),
@@ -2406,7 +2565,7 @@ async def test_a_snapshot_judges_ready_and_draft_at_the_entrys_moment(
         ("q=nothing here", []),
         # Axes AND across the values that OR within each one.
         ("state=all&for=reviewer&author=nowrite", ["26", "28", "25", "20", "29", "21"]),
-        ("sort=oldest", ["26", "23", "28", "24", "25"]),
+        ("sort=oldest&for=any", ["26", "23", "28", "24", "25"]),
     ],
 )
 async def test_every_filter_axis_filters_a_snapshot(
@@ -2749,11 +2908,13 @@ async def test_every_control_the_fragment_lands_stands_on_this_url(
     rule = fragment[fragment.index('id="insights-rule"') :]
     assert "week=2026-07-20" in rule[: rule.index("</span>")]
     # A repository change drops the week, which is one repository's instant, and
-    # keeps the window, which is not.
-    repos = fragment[fragment.index('id="insights-repos"') :]
-    repos = repos[: repos.index("</details>")]
+    # keeps the window, which is not — on the suggestion links and on the form's
+    # hidden fields alike.
+    repos = fragment[fragment.index('id="insights-repo-combo"') :]
+    repos = repos[: repos.index("</form>")]
     assert "week=" not in repos and "cmp=" not in repos
     assert "range=3m" in repos
+    assert 'name="range" value="3m"' in repos
 
 
 @pytest.mark.anyio
@@ -2786,10 +2947,10 @@ async def test_the_fragment_carries_what_a_press_changes(web: Harness) -> None:
         after = (await http.get("/insights/list")).text
         web.insights.set_repo_state(REPO, RepoFetchState(has_push_access=False))
         warned = (await http.get("/insights/list")).text
-    assert "5 PRs tracked · last refreshed never" in before
+    assert "5 PRs tracked · refreshed never" in before
     assert 'id="insights-unreadable"' not in before
     assert "4 PRs tracked" in after
-    assert "last refreshed never" not in after
+    assert "refreshed never" not in after
     assert "1 pull request" in after and "for want of a whole timeline" in after
     assert 'id="insights-no-push"' not in after
     assert 'id="insights-no-push"' in warned
@@ -2908,17 +3069,216 @@ async def test_a_finished_press_lets_the_next_one_start(wired: Harness) -> None:
 
 
 @pytest.mark.anyio
-async def test_only_a_configured_repository_may_be_pressed(wired: Harness) -> None:
+async def test_any_owner_name_may_be_pressed_and_junk_may_not(
+    wired: Harness,
+) -> None:
+    """An unconfigured repository presses fine — that is how insights are
+    gathered on repos the dashboard does not follow. Only a name that is no
+    `owner/name` at all is refused."""
     async with client(wired) as http:
-        unknown = await http.post("/insights/refresh", data={"repo": "who/what"})
+        unconfigured = await http.post("/insights/refresh", data={"repo": "who/what"})
+        assert unconfigured.status_code == 200
+        await wired.app.state.insights_task
         nothing = await http.post("/insights/refresh", data={})
+        junk = await http.post("/insights/refresh", data={"repo": "no-slash"})
         cased = await http.post("/insights/refresh", data={"repo": "GFX-RS/WGPU"})
-    assert unknown.status_code == 400
-    assert unknown.json()["status"] == "unknown_repository"
     assert nothing.status_code == 400
+    assert nothing.json()["status"] == "unknown_repository"
+    assert junk.status_code == 400
     assert cased.status_code == 200
     await wired.app.state.insights_task
-    assert wired.presses == [("gfx-rs", "wgpu")]
+    assert wired.presses == [("who", "what"), ("gfx-rs", "wgpu")]
+
+
+@pytest.mark.anyio
+async def test_export_hands_over_one_repositorys_slice(web: Harness) -> None:
+    """A file, named for the repository, that import can read back. Contacts
+    nothing."""
+    from oss_dashboard.insights.transfer import MAGIC
+
+    seed(web)
+    async with client(web) as http:
+        got = await http.get("/insights/export", params={"repo": REPO})
+        junk = await http.get("/insights/export", params={"repo": "no-slash"})
+    assert got.status_code == 200
+    assert got.headers["content-type"] == "application/octet-stream"
+    assert got.headers["content-disposition"] == (
+        'attachment; filename="gfx-rs-wgpu.insights"'
+    )
+    assert got.content.startswith(MAGIC)
+    assert junk.status_code == 400
+
+
+@pytest.mark.anyio
+async def test_import_replaces_the_slice_and_lands_on_it(web: Harness) -> None:
+    """The file names the repository, so the page lands on what it filled, and
+    what the store held for it goes."""
+    seed(web)
+    async with client(web) as http:
+        blob = (await http.get("/insights/export", params={"repo": REPO})).content
+        web.insights.upsert_pr(REPO, snap(99))
+        sent = await http.post(
+            "/insights/import",
+            data={"repo": REPO},
+            files={"file": ("gfx-rs-wgpu.insights", blob)},
+        )
+        assert sent.status_code == 303
+        landed = (await http.get(sent.headers["location"])).text
+    assert f"repo={quote(REPO, safe='')}" in sent.headers["location"]
+    assert "imported" in landed
+    assert 'id="insights-notice"' in landed
+    assert 99 not in [pr.number for pr in web.insights.prs(REPO)]
+
+
+@pytest.mark.anyio
+async def test_a_file_this_build_cannot_read_imports_nothing(web: Harness) -> None:
+    """The magic and the version gate the door; a refusal bounces back to the
+    repository it was pressed on and says why."""
+    seed(web)
+    before = web.insights.pr_count(REPO)
+    async with client(web) as http:
+        sent = await http.post(
+            "/insights/import",
+            data={"repo": REPO},
+            files={"file": ("junk.insights", b"not an export")},
+        )
+        assert sent.status_code == 303
+        landed = (await http.get(sent.headers["location"])).text
+    assert "nothing imported" in landed
+    assert web.insights.pr_count(REPO) == before
+
+
+@pytest.mark.anyio
+async def test_the_rule_bar_carries_import_and_export(web: Harness) -> None:
+    seed(web)
+    async with client(web) as http:
+        page = (await http.get("/insights")).text
+    bar = page[page.index('id="insights-rule"') :]
+    bar = bar[: bar.index("</div>")]
+    assert 'action="/insights/import"' in bar
+    assert 'enctype="multipart/form-data"' in bar
+    assert f'href="/insights/export?repo={REPO}"' in bar
+    assert ">Import…<input" in bar and ">Export</a>" in bar
+
+
+# --- the fetch bound ------------------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_the_button_face_names_the_stored_bound(web: Harness) -> None:
+    """The bound is remembered per repository, so the face reads it from the
+    store, and its absence reads as all time."""
+    seed(web)
+    web.insights.set_repo_state(REPO, RepoFetchState(bound=FetchBound.ONE_YEAR))
+    async with client(web) as http:
+        bounded = (await http.get("/insights")).text
+        unbounded = (await http.get("/insights?repo=connorf%2Fsolo")).text
+    assert "Refresh repository · 1y" in bounded
+    assert "Refresh repository · all" in unbounded
+
+
+@pytest.mark.anyio
+async def test_the_caret_menu_marks_the_stored_bound(web: Harness) -> None:
+    seed(web)
+    web.insights.set_repo_state(REPO, RepoFetchState(bound=FetchBound.THREE_MONTHS))
+    async with client(web) as http:
+        page = (await http.get("/insights")).text
+    menu = page[page.index('id="boundform"') :]
+    menu = menu[: menu.index("</form>")]
+    assert "Fetch PRs updated in the last" in menu
+    assert '<button class="mi on" name="bound" value="3m">3 months</button>' in menu
+    assert '<button class="mi" name="bound" value="">All time</button>' in menu
+
+
+@pytest.mark.anyio
+async def test_choosing_a_bound_stores_it_and_fetches_nothing(wired: Harness) -> None:
+    """The menu writes the bound and nothing else: the next press reads it."""
+    seed(wired)
+    wired.insights.set_repo_state(
+        REPO, RepoFetchState(watermark=ago(days=3), backfill_done=True)
+    )
+    async with client(wired) as http:
+        sent = await http.post(
+            "/insights/bound", data={"repo": REPO, "bound": "5y"}
+        )
+    assert sent.status_code == 303
+    assert sent.headers["location"] == f"/insights?repo={quote(REPO, safe='')}"
+    after = wired.insights.repo_state(REPO)
+    assert after is not None and after.bound == FetchBound.FIVE_YEARS
+    assert after.watermark == ago(days=3) and after.backfill_done
+    assert wired.presses == []
+
+
+@pytest.mark.anyio
+async def test_choosing_all_time_clears_the_bound(web: Harness) -> None:
+    seed(web)
+    web.insights.set_repo_state(REPO, RepoFetchState(bound=FetchBound.ONE_YEAR))
+    async with client(web) as http:
+        sent = await http.post("/insights/bound", data={"repo": REPO, "bound": ""})
+    assert sent.status_code == 303
+    state = web.insights.repo_state(REPO)
+    assert state is not None and state.bound is None
+
+
+@pytest.mark.anyio
+async def test_a_script_press_gets_json_back(web: Harness) -> None:
+    """`post()` asks for JSON, so the choice stays in place with no redirect."""
+    async with client(web) as http:
+        sent = await http.post(
+            "/insights/bound",
+            data={"repo": "who/what", "bound": "3m"},
+            headers={"accept": "application/json"},
+        )
+    assert sent.status_code == 200
+    assert sent.json() == {"status": "set", "repo": "who/what", "bound": "3m"}
+    assert web.insights.repo_state("who/what").bound == FetchBound.THREE_MONTHS
+
+
+@pytest.mark.anyio
+async def test_junk_sets_no_bound(web: Harness) -> None:
+    async with client(web) as http:
+        no_repo = await http.post("/insights/bound", data={"bound": "3m"})
+        junk = await http.post(
+            "/insights/bound", data={"repo": REPO, "bound": "2w"}
+        )
+    assert no_repo.status_code == 400
+    assert junk.status_code == 400
+    assert junk.json()["status"] == "unknown_bound"
+    assert web.insights.repo_state(REPO) is None
+
+
+@pytest.mark.anyio
+async def test_the_quiet_line_says_where_a_bound_cut_history_short(
+    web: Harness,
+) -> None:
+    """Under the chart, only when a completed walk stopped at its cutoff."""
+    seed(web)
+    async with client(web) as http:
+        silent = (await http.get("/insights")).text
+        web.insights.set_repo_state(
+            REPO,
+            RepoFetchState(
+                bound=FetchBound.ONE_YEAR,
+                backfill_done=True,
+                backfill_cutoff=datetime(2025, 8, 19, 12, 0, tzinfo=timezone.utc),
+            ),
+        )
+        told = (await http.get("/insights")).text
+    assert 'id="insights-bound-note"' not in silent
+    note = told[told.index('id="insights-bound-note"') :]
+    note = note[: note.index("</div>")]
+    assert "stored history begins Aug 19, 2025 — the bound cut it short" in note
+
+
+def test_the_bound_menu_posts_in_place() -> None:
+    """With a script the choice keeps the view's filters; without one the form
+    posts and the server lands back on the repository."""
+    js = _static("app.js")
+    handler = js[js.index("const form = event.target.closest('#boundform');") :]
+    handler = handler[: handler.index("function repoMenu")]
+    assert "event.preventDefault();" in handler
+    assert "post('/insights/bound'" in handler
+    assert "insightsRelist(true);" in handler
 
 
 @pytest.mark.anyio
@@ -3048,7 +3408,7 @@ def test_the_stat_slots_are_fixed_so_a_moving_baseline_never_reflows() -> None:
     in tabular numerals."""
     css = _static("app.css")
     assert "#pctstats { font-variant-numeric:tabular-nums;" in css
-    assert "#pctstats .cmplabel { min-width:186px" in css
+    assert "#pctstats .cmplabel { min-width:224px" in css
     assert "#pctstats > span:not(.cmplabel) { min-width:138px; }" in css
     assert "#genstats { font-variant-numeric:tabular-nums; }" in css
     for slot in ("st-open", "st-rev", "st-appr"):
@@ -3325,12 +3685,12 @@ async def test_a_write_between_two_renders_shows_in_the_second(
     """What the relist during a press depends on: any write is read again."""
     seed(web)
     async with client(web) as http:
-        before = (await http.get("/insights")).text
+        before = (await http.get("/insights?for=any")).text
         web.insights.upsert_pr(REPO, snap(9, title="wgsl abstract int"))
         web.insights.replace_events(
             REPO, 9, [tev("r9", 9, EventKind.REVIEW, ago(days=2))]
         )
-        after = (await http.get("/insights")).text
+        after = (await http.get("/insights?for=any")).text
 
     assert "9" not in rows_of(before)
     assert "9" in rows_of(after)
@@ -3393,7 +3753,7 @@ async def test_the_page_reads_what_the_engine_derives(web: Harness) -> None:
     }
 
     async with client(web) as http:
-        page = (await http.get("/insights?state=all")).text
+        page = (await http.get("/insights?state=all&for=any")).text
 
     assert rows_of(page) == [
         str(pr.number)

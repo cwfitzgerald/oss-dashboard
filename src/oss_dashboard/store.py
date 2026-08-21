@@ -291,6 +291,15 @@ _0013 = (
     """,
 )
 
+# `bound`: the fetch bound this repository remembers, as its stored value, or
+# NULL for all time. `backfill_cutoff`: how deep the last completed backfill
+# reached, or NULL where it ran out of history instead. A row that predates the
+# columns took an unbounded walk, which both defaults say.
+_0014 = (
+    "ALTER TABLE insights_repo_state ADD COLUMN bound TEXT",
+    "ALTER TABLE insights_repo_state ADD COLUMN backfill_cutoff TEXT",
+)
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration("0001_initial", _0001),
     Migration("0002_fetch_state", _0002),
@@ -305,6 +314,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration("0011_insights_state_suspect", _0011),
     Migration("0012_insights_assignment_repair", _0012),
     Migration("0013_insights_timeline_pending", _0013),
+    Migration("0014_insights_fetch_bound", _0014),
 )
 
 #: Every DDL statement the current schema is made of, in order.

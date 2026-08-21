@@ -37,6 +37,7 @@ from oss_dashboard.github.insights_queries import (
 from oss_dashboard.insights.models import (
     FORCE_PUSH_KEY_PREFIX,
     EventKind,
+    FetchBound,
     PrSnapshot,
     PrState,
     RepoFetchState,
@@ -1941,6 +1942,212 @@ def test_a_refetched_pull_request_replaces_its_events():
     harness.press()
 
     assert [event.key for event in harness.writer.events[(REPO, 3)]] == ["IC_9"]
+
+
+# --- the fetch bound ---------------------------------------------------------
+
+#: What the bounds cut at, measured from the clock the harness presses with.
+CUT_3M = datetime(2025, 12, 10, 12, tzinfo=timezone.utc)
+CUT_1Y = datetime(2025, 3, 10, 12, tzinfo=timezone.utc)
+CUT_5Y = datetime(2021, 3, 10, 12, tzinfo=timezone.utc)
+
+
+def _deep_repo(harness: Harness) -> None:
+    """Three pull requests spread over years, one to a page."""
+    harness.transport.insight_pulls[(OWNER, NAME)] = [
+        page(
+            fake.insight_pull_request(3, updated_at="2026-03-05T12:00:00Z"),
+            has_next=True,
+            cursor="c1",
+        ),
+        page(
+            fake.insight_pull_request(2, updated_at="2023-06-01T12:00:00Z"),
+            has_next=True,
+            cursor="c2",
+        ),
+        page(fake.insight_pull_request(1, updated_at="2019-01-01T12:00:00Z")),
+    ]
+    for number in (1, 2, 3):
+        harness.transport.insight_timelines[(OWNER, NAME, number)] = [
+            timeline_page(fake.insight_comment(f"IC_{number}"))
+        ]
+
+
+def test_a_bounded_backfill_stops_at_the_cutoff_and_records_it():
+    """The bound is what a first press walks to, not all time."""
+    harness = Harness()
+    _deep_repo(harness)
+    harness.writer.states[REPO] = RepoFetchState(bound=FetchBound.THREE_MONTHS)
+
+    result = harness.press()
+
+    assert result.ok and result.completed
+    # #2 was last updated before the bound, so the walk stopped on it and never
+    # asked for the page behind it.
+    assert harness.writer.numbers() == [3]
+    assert [call["cursor"] for call in harness.list_calls()] == [None, "c1"]
+    assert harness.batch_calls() == [[node_id(3)]]
+    state = harness.state()
+    assert state.backfill_done is True
+    assert state.backfill_cutoff == CUT_3M
+    assert state.bound is FetchBound.THREE_MONTHS
+
+
+def test_an_unbounded_backfill_that_runs_out_records_no_depth():
+    """No cutoff stopped it, so it reached the true beginning."""
+    harness = Harness()
+    one_pr_repo(harness)
+
+    harness.press()
+
+    state = harness.state()
+    assert state.backfill_done is True
+    assert state.backfill_cutoff is None
+
+
+def test_widening_the_bound_reopens_the_backfill_from_a_fresh_cursor():
+    """A wider bound admits history no press has read, so it is read now."""
+    harness = Harness()
+    _deep_repo(harness)
+    harness.writer.states[REPO] = RepoFetchState(
+        watermark=datetime(2026, 3, 4, 12, tzinfo=timezone.utc),
+        resume_cursor="stale",
+        backfill_done=True,
+        backfill_cutoff=CUT_1Y,
+        bound=FetchBound.FIVE_YEARS,
+    )
+
+    result = harness.press()
+
+    assert result.completed is True
+    # A fresh walk, not a resume: the stored cursor belongs to the shallower
+    # bound and says nothing about where the deeper history starts.
+    assert [call["cursor"] for call in harness.list_calls()] == [None, "c1", "c2"]
+    # #1 was last updated before the five-year bound; #2 was not.
+    assert harness.writer.numbers() == [2, 3]
+    assert harness.state().backfill_cutoff == CUT_5Y
+
+
+def test_widening_to_all_time_reopens_and_records_the_true_beginning():
+    """All time is the absence of a bound, and it is wider than any of them."""
+    harness = Harness()
+    _deep_repo(harness)
+    harness.writer.states[REPO] = RepoFetchState(
+        watermark=datetime(2026, 3, 4, 12, tzinfo=timezone.utc),
+        backfill_done=True,
+        backfill_cutoff=CUT_5Y,
+    )
+
+    result = harness.press()
+
+    assert result.completed is True
+    assert harness.writer.numbers() == [1, 2, 3]
+    assert harness.state().backfill_cutoff is None
+
+
+def test_narrowing_the_bound_neither_reopens_nor_forgets_the_depth():
+    """Narrowing never discards what is stored."""
+    harness = Harness()
+    harness.transport.insight_pulls[(OWNER, NAME)] = [
+        page(
+            fake.insight_pull_request(3, updated_at="2026-03-05T12:00:00Z"),
+            fake.insight_pull_request(2, updated_at="2026-03-01T12:00:00Z"),
+            has_next=True,
+            cursor="c1",
+        ),
+        page(fake.insight_pull_request(1, updated_at="2025-06-01T12:00:00Z")),
+    ]
+    harness.transport.insight_timelines[(OWNER, NAME, 3)] = [
+        timeline_page(fake.insight_comment("IC_3"))
+    ]
+    harness.writer.states[REPO] = RepoFetchState(
+        watermark=datetime(2026, 3, 2, 12, tzinfo=timezone.utc),
+        backfill_done=True,
+        backfill_cutoff=CUT_1Y,
+        bound=FetchBound.THREE_MONTHS,
+    )
+
+    result = harness.press()
+
+    assert result.completed is True
+    # A delta walk against the watermark, not a backfill: #2 sits behind it.
+    assert harness.writer.numbers() == [3]
+    assert harness.state().backfill_cutoff == CUT_1Y
+
+
+def test_a_delta_walk_stops_at_the_bound_when_it_is_later_than_the_watermark():
+    """PRs last updated before the bound are not walked, watermark or not."""
+    harness = Harness()
+    harness.transport.insight_pulls[(OWNER, NAME)] = [
+        page(
+            fake.insight_pull_request(3, updated_at="2026-03-05T12:00:00Z"),
+            fake.insight_pull_request(2, updated_at="2025-08-01T12:00:00Z"),
+            has_next=True,
+            cursor="c1",
+        ),
+        page(fake.insight_pull_request(1, updated_at="2025-07-01T12:00:00Z")),
+    ]
+    harness.transport.insight_timelines[(OWNER, NAME, 3)] = [
+        timeline_page(fake.insight_comment("IC_3"))
+    ]
+    harness.writer.states[REPO] = RepoFetchState(
+        watermark=datetime(2025, 6, 1, 12, tzinfo=timezone.utc),
+        backfill_done=True,
+        bound=FetchBound.THREE_MONTHS,
+    )
+
+    result = harness.press()
+
+    assert result.completed is True
+    # #2 is newer than the watermark and older than the bound, so the bound is
+    # what stopped the walk.
+    assert harness.writer.numbers() == [3]
+    assert [call["cursor"] for call in harness.list_calls()] == [None]
+
+
+def test_the_remembered_bound_survives_a_press():
+    """The caret's choice is per repository, so a press carries it through."""
+    harness = Harness()
+    one_pr_repo(harness)
+    harness.writer.states[REPO] = RepoFetchState(bound=FetchBound.ONE_YEAR)
+
+    harness.press()
+
+    assert harness.state().bound is FetchBound.ONE_YEAR
+
+
+def test_a_bounded_backfill_says_the_bound_it_walks():
+    """The progress line has to say how deep this press is going."""
+    harness = Harness()
+    one_pr_repo(harness)
+    harness.writer.states[REPO] = RepoFetchState(bound=FetchBound.FIVE_YEARS)
+
+    harness.press()
+    details = [
+        payload["detail"]
+        for payload in harness.payloads()
+        if payload["source"] == SOURCE_PULLS
+    ]
+
+    assert details[0] == "backfill · last 5y"
+
+
+def test_a_resumed_bounded_backfill_says_the_bound_too():
+    """Same walk, one press later; the depth it is going to has not changed."""
+    harness = Harness()
+    _deep_repo(harness)
+    harness.writer.states[REPO] = RepoFetchState(
+        resume_cursor="c1", bound=FetchBound.FIVE_YEARS
+    )
+
+    harness.press()
+    details = [
+        payload["detail"]
+        for payload in harness.payloads()
+        if payload["source"] == SOURCE_PULLS
+    ]
+
+    assert details[0] == "resuming backfill · last 5y"
 
 
 # --- permissions -------------------------------------------------------------

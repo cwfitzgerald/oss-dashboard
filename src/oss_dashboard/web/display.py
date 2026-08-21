@@ -33,6 +33,7 @@ from ..insights.engine import Side
 from ..logbook import ChangeOutcome, ClusterClass, ClusterEntry, ItemChange, RunEntry
 from ..runs import RunKind, SourceReport
 from ..service import (
+    EXTERNAL_REPOSITORY_BUCKET,
     TODO_REPOSITORY_BUCKET,
     TODO_REPOSITORY_LABEL,
     Filters,
@@ -163,12 +164,20 @@ def local_form_value(moment: datetime | None) -> str:
     return moment.astimezone(local_timezone()).strftime("%Y-%m-%dT%H:%M")
 
 
+def _day_text(local: datetime) -> str:
+    """`Aug 18`, carrying the year when it is not the current one."""
+    base = f"{local:%b} {local.day}"
+    if local.year != datetime.now(local.tzinfo).year:
+        return f"{base}, {local.year}"
+    return base
+
+
 def format_stamp(moment: datetime | None) -> str:
     """`Aug 18, 14:02` — what a Log entry's header is dated with."""
     if moment is None:
         return "—"
     local = moment.astimezone(local_timezone())
-    return f"{local:%b} {local.day}, {local:%H:%M}"
+    return f"{_day_text(local)}, {local:%H:%M}"
 
 
 def format_clock(moment: datetime | None) -> str:
@@ -182,8 +191,7 @@ def day_label(moment: datetime | None) -> str:
     """`Aug 18` — the Log page's date separator."""
     if moment is None:
         return "—"
-    local = moment.astimezone(local_timezone())
-    return f"{local:%b} {local.day}"
+    return _day_text(moment.astimezone(local_timezone()))
 
 
 def format_duration(seconds: float | None) -> str:
@@ -334,9 +342,10 @@ def avatar_url(login: str | None) -> str | None:
 
 
 def week_label(moment: datetime) -> str:
-    """`Jul 20` — how a week is named. Weeks are UTC, so this does not localise."""
+    """`Jul 20, 2025` — how a week is named, year always: the data spans years.
+    Weeks are UTC, so this does not localise."""
     utc = moment.astimezone(timezone.utc)
-    return f"{utc:%b} {utc.day}"
+    return f"{utc:%b} {utc.day}, {utc.year}"
 
 
 def embed_json(value: object) -> str:
@@ -447,6 +456,16 @@ ICONS: dict[str, str] = {
         '13.5a.75.75 0 1 0 0-1.5.75.75 0 0 0 0 1.5Zm8.5-4.5a.75.75 0 1 0 0-1.5.75.75 0 0 0 0 '
         '1.5ZM5 3.25a.75.75 0 1 0-1.5 0 .75.75 0 0 0 1.5 0Z"/>'
     ),
+    "pr-closed": (
+        '<path d="M3.25 1A2.25 2.25 0 0 1 4 5.372v5.256a2.251 2.251 0 1 1-1.5 '
+        '0V5.372A2.251 2.251 0 0 1 3.25 1Zm9.5 5.5a.75.75 0 0 1 .75.75v3.378a2.251 '
+        '2.251 0 1 1-1.5 0V7.25a.75.75 0 0 1 .75-.75Zm-2.03-5.273a.75.75 0 0 1 1.06 '
+        '0l.97.97.97-.97a.748.748 0 0 1 1.265.332.75.75 0 0 1-.205.729l-.97.97.97.97a.751.751 '
+        '0 0 1-.018 1.042.751.751 0 0 1-1.042.018l-.97-.97-.97.97a.749.749 0 0 '
+        '1-1.275-.326.749.749 0 0 1 .215-.734l.97-.97-.97-.97a.75.75 0 0 1 0-1.06ZM2.5 '
+        '3.25a.75.75 0 1 0 1.5 0 .75.75 0 0 0-1.5 0ZM3.25 12a.75.75 0 1 0 0 1.5.75.75 '
+        '0 0 0 0-1.5Zm9.5 0a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5Z"/>'
+    ),
     "draft": (
         '<path d="M3.25 1A2.25 2.25 0 0 1 4 5.372v5.256a2.251 2.251 0 1 1-1.5 0V5.372A2.251 '
         '2.251 0 0 1 3.25 1Zm9.5 14a2.25 2.25 0 1 1 0-4.5 2.25 2.25 0 0 1 0 4.5ZM2.5 '
@@ -538,7 +557,12 @@ class Icon:
 
 
 def icon_for(projection: Projection) -> Icon:
-    """The type icon and its colour class."""
+    """The type icon and its colour class.
+
+    A draft is drawn the way GitHub draws one, and only while it is open: a
+    draft that closes or merges takes the closed or merged icon like any other
+    pull request.
+    """
     item_type = projection.item_type
     if item_type is None:
         return Icon("unknown", "unknown")
@@ -546,13 +570,15 @@ def icon_for(projection: Projection) -> Icon:
         return Icon("todo", "todo")
     if item_type is ItemType.PR:
         if projection.is_open:
+            if projection.is_draft:
+                return Icon("draft", "draft")
             return Icon("pr", "open")
         if projection.is_merged:
             return Icon("merged", "merged")
-        return Icon("pr", "closed")
+        return Icon("pr-closed", "closed")
     if projection.is_open:
         return Icon("issue", "open")
-    return Icon("issue-closed", "closed")
+    return Icon("issue-closed", "completed")
 
 
 # --- references and links -----------------------------------------------------
@@ -564,6 +590,22 @@ def item_reference(projection: Projection) -> str:
     if identity.full_name is None or identity.number is None:
         return "—"
     return f"{identity.full_name}#{identity.number}"
+
+
+def item_repository_filter(projection: Projection) -> str | None:
+    """The Repository filter value the reference's repository half toggles.
+
+    None when the reference has no repository half. An external one-off gives
+    the external bucket rather than its own name: the Repository axis matches a
+    configured repository by name and everything else only by its bucket, so
+    the name would select nothing.
+    """
+    identity = projection.identity
+    if identity.full_name is None or identity.number is None:
+        return None
+    if projection.repo_kind is RepoKind.EXTERNAL:
+        return EXTERNAL_REPOSITORY_BUCKET
+    return identity.full_name
 
 
 def item_title(projection: Projection) -> str:
@@ -763,6 +805,10 @@ def history_line(
             return f"Priority set to {priorities.label(raw) if raw else 'unknown'}"
         case EventKind.MADE_ACTIVE:
             return "Made active again"
+        case EventKind.MARKED_READ:
+            return "Marked read"
+        case EventKind.KEPT_UNREAD:
+            return "Kept unread"
     return event.kind.value
 
 

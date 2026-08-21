@@ -3,17 +3,29 @@
 {% set waited = item.waiting_for(now) %}
 {% set href = item_href(item) %}
 {% set level = priorities.level(item.priority) %}
-<div class="row" id="{{ item_anchor(item) }}" data-item-id="{{ item.item_id }}" data-sort="{{ sort_key_string(item, view.sort, priorities) }}">
+{% set repo_filter = item_repository_filter(item) %}
+<div class="row{% if item.unread %} is-unread{% endif %}" id="{{ item_anchor(item) }}" data-item-id="{{ item.item_id }}" data-sort="{{ sort_key_string(item, view.sort, priorities) }}">
+  {# The token: the whole cell is the click target, and a read row keeps the
+     empty cell so nothing shifts. #}
+  {% if item.unread %}
+  <button class="readcell" type="button" data-action="read" title="Mark read" aria-label="Mark read"><span class="dot"></span></button>
+  {% else %}
+  <span class="readcell"><span class="dot"></span></span>
+  {% endif %}
   <span class="type">{{ icon(ic.name, ic.css) }}</span>
   <div class="main">
     <a class="title" data-open-item href="{{ href or '#' }}"{% if href %} target="_blank" rel="noopener"{% endif %}>{{ item_title(item) }}</a>
     <div class="meta">
-      <span>{{ item_reference(item) }}</span>
+      {# One unbroken token: only the repository half is a link. #}
+      <span>{% if repo_filter %}<a class="ref" href="?{{ toggle_query(view, 'repo', repo_filter) }}" title="Filter by {{ 'external one-offs' if repo_filter == EXTERNAL_REPOSITORY_BUCKET else item.identity.full_name }}">{{ item.identity.full_name }}</a>#{{ item.identity.number }}{% else %}{{ item_reference(item) }}{% endif %}</span>
+      {# A TODO has no author, so it gets no byline. #}
+      {% if item.author %}<span class="byline"><img class="avatar" src="{{ avatar_url(item.author) }}" alt="">{{ item.author }}</span>{% endif %}
       {% if item.repo_kind == RepoKind.EXTERNAL %}<span class="reason ext">external</span>{% endif %}
       {% if item.reasons or item.snooze or item.reminder %}<span class="sep">·</span>{% endif %}
       {% for reason in item.reasons %}<span class="reason {{ reason_class(reason) }}">{{ reason_label(reason) }}</span>{% endfor %}
       {% if item.snooze %}<span class="reason">asleep until {{ format_when(item.snooze.wake_at) }}</span>{% endif %}
       {% if item.reminder %}<span class="reason reminder">reminder {{ format_when(item.reminder.wake_at) }}</span>{% endif %}
+      {% if item.review_decision == ReviewDecision.APPROVED %}<span class="sep">·</span><span class="approved">approved</span>{% elif item.review_decision == ReviewDecision.CHANGES_REQUESTED %}<span class="sep">·</span><span class="changes">changes requested</span>{% endif %}
     </div>
   </div>
   {% if waited is not none %}<span class="wait {{ waiting_tier(waited) }}">{{ format_waiting(waited) }}</span>{% endif %}
