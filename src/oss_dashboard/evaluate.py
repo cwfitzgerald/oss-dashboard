@@ -75,6 +75,7 @@ REASON_ORDER: tuple[AttentionReason, ...] = (
     AttentionReason.MANUALLY_ADDED,
     AttentionReason.REMINDER,
     AttentionReason.EXCLUSIVE_SWEEP,
+    AttentionReason.AUTHORED,
 )
 
 
@@ -82,14 +83,15 @@ def reason_order(reason: AttentionReason) -> int:
     return REASON_ORDER.index(reason)
 
 
-#: Reasons my GitHub activity does not answer. The exclusive sweep survives
-#: because I am still the one who has to move the item; a manual add and a
-#: reminder survive because anything I put on the list stays there until I mark
-#: it done. All are answered by the item closing or by marking it done, which
-#: move the watermark.
+#: Reasons my GitHub activity does not answer. The exclusive sweep and authored
+#: survive because I am still the one who has to move the item; a manual add and
+#: a reminder survive because anything I put on the list stays there until I
+#: mark it done. All are answered by the item closing or by marking it done,
+#: which move the watermark.
 SELF_ANSWERED_ONLY: frozenset[AttentionReason] = frozenset(
     {
         AttentionReason.EXCLUSIVE_SWEEP,
+        AttentionReason.AUTHORED,
         AttentionReason.MANUALLY_ADDED,
         AttentionReason.REMINDER,
     }
@@ -264,9 +266,15 @@ class _State:
     url: str | None = None
     text: str | None = None
     last_tool_action_at: datetime | None = None
+    identity_item_type: ItemType | None = None
     observed_item_type: ItemType | None = None
     added_item_type: ItemType | None = None
     on_list: bool = False
+
+    @property
+    def item_type(self) -> ItemType | None:
+        """Same precedence as `Projection.item_type`."""
+        return self.identity_item_type or self.observed_item_type or self.added_item_type
 
     def add_trigger(self, pending: _Pending) -> None:
         if not self.on_list:
@@ -310,6 +318,7 @@ def evaluate(
     state = _State(
         repo_kind=repo_kind,
         live_repo_kind=repo_kind,
+        identity_item_type=identity.item_type,
         priority=scheme.default_id,
         entry_priority=scheme.default_id,
         default_priority=scheme.default_id,
@@ -561,6 +570,7 @@ def _apply(state: _State, event: Event, rescinded: frozenset[str] = frozenset())
             # already knows the pull request is a bot's.
             _apply_bot_entry(state, event)
             _arm_sweep(state, event)
+            _arm_authored(state, event)
 
         case EventKind.ITEM_METADATA:
             if "title" in event.payload:
@@ -623,6 +633,7 @@ def _apply(state: _State, event: Event, rescinded: frozenset[str] = frozenset())
             state.is_merged = False
             state.reopened_at = at
             _arm_sweep(state, event, rearm=True)
+            _arm_authored(state, event, rearm=True)
 
         case EventKind.ITEM_ADDED:
             state.text = event.payload.get("text", state.text)
@@ -976,6 +987,37 @@ def _arm_sweep(
             Trigger(
                 reason=AttentionReason.EXCLUSIVE_SWEEP,
                 occurred_at=since or event.occurred_at,
+            ),
+            seq=event.seq,
+        )
+    )
+
+
+def _arm_authored(state: _State, event: Event, *, rearm: bool = False) -> None:
+    """Arm the authored reason: an open pull request I wrote.
+
+    `event` is the creation or the reopen, and its instant is where the waiting
+    clock starts. `rearm` replaces a standing trigger so a reopen moves the
+    clock, the same way the sweep's does.
+
+    Like the sweep, ignores my-action cutoff and respects only the dismissal
+    watermark: my own pushes never answer my own pull request.
+    """
+    if not state.is_mine or not state.is_open:
+        return
+    if state.item_type is not ItemType.PR:
+        return
+    if not _after_watermark(state, event):
+        return
+    if any(p.reason is AttentionReason.AUTHORED for p in state.triggers):
+        if not rearm:
+            return
+        _drop(state, AttentionReason.AUTHORED)
+    state.add_trigger(
+        _Pending(
+            Trigger(
+                reason=AttentionReason.AUTHORED,
+                occurred_at=event.occurred_at,
             ),
             seq=event.seq,
         )

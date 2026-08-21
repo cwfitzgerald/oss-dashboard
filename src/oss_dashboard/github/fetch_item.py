@@ -37,6 +37,7 @@ from .refresh import (
     fetch_batch,
     open_session,
     record_item,
+    remember_rate_limit,
     resolve_trigger,
 )
 from .sources import Trigger
@@ -109,6 +110,7 @@ async def fetch_item(
     except Exception as exc:  # noqa: BLE001 - returned as a result, never raised
         error = describe_error(exc)
     finally:
+        remember_rate_limit(service, client)
         if owns_client:
             await client.aclose()
 

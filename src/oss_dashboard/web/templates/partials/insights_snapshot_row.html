@@ -1,0 +1,46 @@
+{% set pr = row.pr %}
+{% set entry = row.entry %}
+{% set shown = row.shown %}
+{# History: the icon, the assignees and the badge are as of the week's end; the
+   clock and the pill are the longest wait the week held. #}
+<div class="row" data-number="{{ pr.number }}">
+  <span class="type">
+    {% if entry.state == PrState.MERGED %}{{ icon("merged", "merged") }}
+    {% elif entry.state == PrState.CLOSED %}{{ icon("pr", "closed") }}
+    {% elif entry.draft %}{{ icon("draft", "draft") }}
+    {% else %}{{ icon("pr", "open") }}
+    {% endif %}
+  </span>
+  <div class="main">
+    <a class="title" href="https://github.com/{{ repo.full_name }}/pull/{{ pr.number }}" target="_blank" rel="noopener">{{ pr.title }}</a>
+    <div class="meta">
+      <span>#{{ pr.number }} opened {{ format_days(now - pr.created_at) }} ago by</span>
+      <span class="byline">
+        {% set face = avatar_url(pr.author) %}
+        {% if face %}<img class="avatar sm" src="{{ face }}" alt="" loading="lazy">{% endif %}
+        <span class="user {{ write_class(row.author_write) }}">{{ pr.author or "unknown" }}</span>
+      </span>
+      {% if shown %}<span class="sep">·</span>
+      {% if shown.end %}<span>wait ended {{ format_stamp(shown.end) }}</span>
+      {% else %}<span>still waiting at {{ format_stamp(entry.as_of) }}</span>
+      {% endif %}
+      {% endif %}
+    </div>
+  </div>
+  <div class="rowside">
+    {% if entry.approved %}<span class="approved">approved</span>{% endif %}
+    {% if row.assignees %}
+      {% for login, can_write in row.assignees %}
+      <span class="assignee">
+        {% set face = avatar_url(login) %}
+        {% if face %}<img class="avatar" src="{{ face }}" alt="" loading="lazy">{% endif %}
+        <span class="user {{ write_class(can_write) }}">{{ login }}</span>
+      </span>
+      {% endfor %}
+    {% else %}
+    <span class="assignee none">unassigned</span>
+    {% endif %}
+    {% if row.side %}<span class="court {{ row.side.value }}">{{ row.side.value }}</span>{% endif %}
+  </div>
+  <span class="wclock {{ insights_wait_tier(row.clock, row.side) }}">{{ format_days(row.clock) }}</span>
+</div>

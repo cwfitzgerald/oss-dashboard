@@ -7,6 +7,8 @@ projection is spelled on screen. Every rule that changes behaviour lives in
 
 from __future__ import annotations
 
+import json
+import math
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from urllib.parse import quote
@@ -27,6 +29,7 @@ from ..events import (
     ItemType,
     RepoKind,
 )
+from ..insights.engine import Side
 from ..logbook import ChangeOutcome, ClusterClass, ClusterEntry, ItemChange, RunEntry
 from ..runs import RunKind, SourceReport
 from ..service import (
@@ -38,10 +41,15 @@ from ..service import (
     SortKey,
 )
 from ..snooze import local_timezone
+from ..store import RateLimitObservation
+from .insights_urlstate import INSIGHTS_STATES, InsightsView, StateFilter
 from .urlstate import View, default_sort, view_query
 
 __all__ = [
     "ICONS",
+    "INSIGHTS_BAD",
+    "INSIGHTS_STATE_LABELS",
+    "INSIGHTS_WARN",
     "ITEM_TYPE_LABELS",
     "PILL_BACKGROUND_MIX",
     "PILL_BORDER_MIX",
@@ -51,6 +59,7 @@ __all__ = [
     "WAITING_BAD",
     "WAITING_WARN",
     "GroupInfo",
+    "avatar_url",
     "change_detail",
     "change_detail_class",
     "change_group_title",
@@ -60,7 +69,11 @@ __all__ = [
     "cluster_when",
     "collapse_key",
     "day_label",
+    "days_text",
+    "delta_days",
+    "embed_json",
     "format_count",
+    "format_days",
     "format_duration",
     "format_stamp",
     "format_waiting",
@@ -68,11 +81,15 @@ __all__ = [
     "group_descriptor",
     "history_line",
     "icon_for",
+    "insights_state_label",
+    "insights_states_label",
+    "insights_wait_tier",
     "item_anchor",
     "item_href",
     "item_list_href",
     "item_type_label",
     "priority_style",
+    "rate_limit_label",
     "reason_class",
     "reason_label",
     "reminder_filter_label",
@@ -84,11 +101,12 @@ __all__ = [
     "source_class",
     "source_line",
     "waiting_tier",
+    "week_label",
+    "write_class",
 ]
 
-#: Waiting-clock display tiers. The document does not fix these numbers; they
-#: line up with the two longer "waiting longer than" filter thresholds so the
-#: colour on a row and the filter that would select it agree.
+#: Waiting-clock display tiers, aligned with the "waiting longer than" filter
+#: thresholds so a row's colour agrees with the filter that would select it.
 WAITING_WARN = timedelta(days=3)
 WAITING_BAD = timedelta(weeks=1)
 
@@ -184,6 +202,157 @@ def format_count(value: int) -> str:
     return f"{value:,}"
 
 
+def rate_limit_label(
+    observation: RateLimitObservation | None, now: datetime
+) -> str:
+    """`rate limit 3,214/5,000 · resets 14:32` — the top bar's budget line.
+
+    Past the reset instant the budget is full again, and saying so takes no
+    request: the reading names the moment it comes back.
+    """
+    if observation is None:
+        return ""
+    limit = format_count(observation.limit)
+    reset_at = observation.reset_at
+    if reset_at is not None and now >= reset_at:
+        return f"rate limit {limit}/{limit}"
+    text = f"rate limit {format_count(observation.remaining)}/{limit}"
+    if reset_at is None:
+        return text
+    return f"{text} · resets {format_clock(reset_at)}"
+
+
+# --- the insights page --------------------------------------------------------
+#
+# Durations there read in one unit: days, and hours under a day. Formatting
+# only; every waiting rule lives in `insights.engine`.
+
+#: Wait-clock colour tiers, for a PR waiting on a reviewer.
+INSIGHTS_WARN = timedelta(days=3)
+INSIGHTS_BAD = timedelta(days=21)
+
+
+def _js_round(value: float) -> int:
+    """`Math.round`: the nearest whole number, ties rounding up."""
+    whole = math.floor(value)
+    return whole + 1 if value - whole >= 0.5 else whole
+
+
+def days_text(days: float) -> str:
+    """`4.3d`, `23d` from ten days up, or `11h` under one day.
+
+    Must match the chart script's `fmtDays`: same arithmetic, same double.
+    """
+    days = max(0.0, days)
+    if days < 1:
+        return f"{_js_round(days * 24)}h"
+    if days >= 10:
+        return f"{_js_round(days)}d"
+    whole, tenth = divmod(_js_round(days * 10), 10)
+    return f"{whole}.{tenth}d" if tenth else f"{whole}d"
+
+
+def format_days(delta: timedelta | None) -> str:
+    if delta is None:
+        return "—"
+    return days_text(delta.total_seconds() / 86400)
+
+
+def delta_days(now: float | None, then: float | None) -> tuple[str, str]:
+    """`(−1d)` and the class that colours it, for the percentile row.
+
+    Same rule and threshold as the chart script's hover preview.
+    """
+    if now is None:
+        return "", ""
+    if then is None:
+        return "(new)", ""
+    change = now - then
+    if change > 0.05:
+        return f"(+{days_text(change)})", "up"
+    if change < -0.05:
+        return f"(−{days_text(-change)})", "down"
+    return "(±0d)", ""
+
+
+def insights_wait_tier(delta: timedelta | None, side: Side | None) -> str:
+    """`""` / `warn` / `bad`.
+
+    Only a reviewer wait is coloured: a long author wait is not the project's
+    neglect.
+    """
+    if delta is None or side is not Side.REVIEWER:
+        return ""
+    if delta >= INSIGHTS_BAD:
+        return "bad"
+    if delta >= INSIGHTS_WARN:
+        return "warn"
+    return ""
+
+
+#: How the State axis spells its values. The set itself lives in
+#: `insights_urlstate.INSIGHTS_STATES`, so the menu iterates that.
+INSIGHTS_STATE_LABELS: dict[StateFilter, str] = {
+    StateFilter.READY: "ready",
+    StateFilter.DRAFT: "draft",
+    StateFilter.CLOSED: "closed",
+    StateFilter.MERGED: "merged",
+    StateFilter.ALL: "all",
+}
+
+
+def insights_state_label(state: StateFilter) -> str:
+    return INSIGHTS_STATE_LABELS.get(state, str(state))
+
+
+def insights_states_label(view: InsightsView) -> str:
+    """The State axis as its summary reads it: every value it holds, or `all`."""
+    if view.every_state:
+        return INSIGHTS_STATE_LABELS[StateFilter.ALL]
+    return " or ".join(
+        INSIGHTS_STATE_LABELS[state]
+        for state in INSIGHTS_STATES
+        if state in view.states
+    )
+
+
+def write_class(has_write: bool | None) -> str:
+    """Green with write access, yellow without, and nothing when unknown."""
+    if has_write is None:
+        return ""
+    return "write" if has_write else "nowrite"
+
+
+def avatar_url(login: str | None) -> str | None:
+    """A login's avatar on GitHub's CDN. Read at render time, never stored.
+
+    No login means no avatar, not a broken image.
+    """
+    if not login:
+        return None
+    return f"https://github.com/{quote(login, safe='')}.png?size=40"
+
+
+def week_label(moment: datetime) -> str:
+    """`Jul 20` — how a week is named. Weeks are UTC, so this does not localise."""
+    utc = moment.astimezone(timezone.utc)
+    return f"{utc:%b} {utc.day}"
+
+
+def embed_json(value: object) -> str:
+    """JSON safe to put inside a `<script type="application/json">` element.
+
+    A script element is raw text: escaping `<`, `>`, `&` as HTML entities
+    would corrupt the JSON. They are escaped as JSON string escapes instead.
+    """
+    return (
+        json.dumps(value, separators=(",", ":"))
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
+    )
+
+
 # --- reasons and priorities ---------------------------------------------------
 
 REASON_LABELS: dict[AttentionReason, str] = {
@@ -195,6 +364,7 @@ REASON_LABELS: dict[AttentionReason, str] = {
     AttentionReason.MANUALLY_ADDED: "manually added",
     AttentionReason.REMINDER: "reminder",
     AttentionReason.EXCLUSIVE_SWEEP: "exclusive sweep",
+    AttentionReason.AUTHORED: "authored",
 }
 
 _REASON_CLASSES: dict[AttentionReason, str] = {
@@ -237,14 +407,12 @@ PILL_BORDER_MIX = 35
 def priority_style(level: PriorityLevel) -> str:
     """The pill's colours, inline.
 
-    The colour is configured, so it cannot live in the stylesheet without a
-    build step. The mix is against the theme tokens rather than fixed values, so
-    the browser resolves it again under whichever theme is showing.
+    Mixed against theme tokens rather than fixed values, so the browser
+    resolves it again under whichever theme is showing.
 
-    A value that is not a colour falls back to the neutral tokens. This is a
-    style attribute, so a hand-edited file holding `red;position:fixed;…` would
-    otherwise be writing CSS rather than naming a colour, and the file is meant
-    to be hand-edited.
+    A value that is not a colour falls back to the neutral tokens: this is a
+    style attribute, and a hand-edited config holding `red;position:fixed;…`
+    would otherwise inject arbitrary CSS.
     """
     if not is_colour(level.color):
         return (
@@ -278,6 +446,13 @@ ICONS: dict[str, str] = {
         '5.734 0 0 1 5 7.123v3.505a2.25 2.25 0 1 1-1.5 0V5.372a2.25 2.25 0 1 1 1.95-.218ZM4.25 '
         '13.5a.75.75 0 1 0 0-1.5.75.75 0 0 0 0 1.5Zm8.5-4.5a.75.75 0 1 0 0-1.5.75.75 0 0 0 0 '
         '1.5ZM5 3.25a.75.75 0 1 0-1.5 0 .75.75 0 0 0 1.5 0Z"/>'
+    ),
+    "draft": (
+        '<path d="M3.25 1A2.25 2.25 0 0 1 4 5.372v5.256a2.251 2.251 0 1 1-1.5 0V5.372A2.251 '
+        '2.251 0 0 1 3.25 1Zm9.5 14a2.25 2.25 0 1 1 0-4.5 2.25 2.25 0 0 1 0 4.5ZM2.5 '
+        '3.25a.75.75 0 1 0 1.5 0 .75.75 0 0 0-1.5 0ZM3.25 12a.75.75 0 1 0 0 1.5.75.75 0 0 '
+        '0 0-1.5Zm9.5 0a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5ZM14 7.5a1.25 1.25 0 1 1-2.5 0 '
+        '1.25 1.25 0 0 1 2.5 0Zm-4.5-4a1.25 1.25 0 1 1-2.5 0 1.25 1.25 0 0 1 2.5 0Z"/>'
     ),
     "issue": (
         '<path d="M8 9.5a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3Z"/>'
@@ -363,12 +538,7 @@ class Icon:
 
 
 def icon_for(projection: Projection) -> Icon:
-    """The type icon and its colour class.
-
-    A GitHub item that no refresh has seen yet has no type: it gets the neutral
-    ring, never the issue icon. A merged pull request is the merge glyph in
-    purple; one closed without merging keeps the pull-request glyph, muted.
-    """
+    """The type icon and its colour class."""
     item_type = projection.item_type
     if item_type is None:
         return Icon("unknown", "unknown")
@@ -399,8 +569,8 @@ def item_reference(projection: Projection) -> str:
 def item_title(projection: Projection) -> str:
     """What the row's link says.
 
-    A GitHub item added by hand has no title until a refresh fetches one; it
-    shows its reference rather than the internal item id.
+    Falls back to the reference (not the internal item id) until a refresh
+    fetches a title.
     """
     return projection.title or projection.text or item_reference(projection)
 
@@ -429,10 +599,8 @@ def item_anchor(projection: Projection) -> str:
 def item_list_href(projection: Projection) -> str:
     """The item's own row in the list, as it stands now.
 
-    Only the state axis is set, so no other filter can hide the row, and the
-    state is the item's current one rather than the one it had when whatever
-    is linking to it happened. The fragment is percent-encoded because an item
-    id carries `:`, `/` and `#`.
+    Only the state axis is set, so no other filter can hide the row. The
+    fragment is percent-encoded because an item id carries `:`, `/`, and `#`.
     """
     filters = Filters(states=frozenset({projection.state}))
     query = view_query(View(filters=filters, sort=default_sort(filters)))
@@ -516,13 +684,9 @@ def sort_descending(key: SortKey, descending: bool) -> bool:
 def collapse_key(group: GroupKey, group_key: str) -> str:
     """What the browser remembers a collapsed section under.
 
-    The axis and the group's own identifier, so collapsing Triage while grouped
-    by priority says nothing about a repository that happens to be called the
-    same. Deliberately the identifier and not the label: renaming a level keeps
-    the section collapsed, which is the same thing being the same thing.
-
-    The URL never carries this. Collapse state is the browser's, so a bookmarked
-    filter is still just a filter.
+    The axis plus the group's identifier (not label), so a same-named group
+    under a different axis doesn't collide, and renaming a level doesn't
+    reset its collapsed state.
     """
     return f"{GroupKey(group).value}:{group_key}"
 
@@ -663,8 +827,8 @@ def run_label(kind: RunKind) -> str:
 def run_headline(entry: RunEntry) -> str:
     """The grey half of a run's header, after its name.
 
-    Two numbers, not one: how much moved, and how much was looked at. A quiet
-    run has to read as quiet rather than as a failure.
+    Reports both how much moved and how much was looked at, so a quiet run
+    reads as quiet, not as a failure.
     """
     stamp = format_stamp(entry.run.started_at)
     if not entry.run.ok:
@@ -693,8 +857,7 @@ def run_foot(entry: RunEntry) -> str:
 def source_line(source: SourceReport) -> str:
     """One line for what a source did, as the run reported it.
 
-    The document says a run entry says what each source did, so a source that
-    failed or gave up part way has to read that way and not as a quiet zero.
+    A source that failed or gave up part way must not read as a quiet zero.
     """
     detail = source.detail.strip() or f"{source.count} items"
     if not source.ok or source.error:
@@ -825,7 +988,7 @@ def cluster_verb(
 
 
 def repo_kind_label(kind: RepoKind) -> str:
-    """`TODO` in capitals, as the document spells it; the rest as they read."""
+    """`TODO` in capitals; the rest as they read."""
     if kind is RepoKind.TODO:
         return TODO_REPOSITORY_LABEL
     return kind.value

@@ -55,6 +55,7 @@ __all__ = [
     "TODO_REPOSITORY_LABEL",
     "TOPIC_ITEM",
     "TOPIC_REFRESH",
+    "TOPIC_STALE",
     "WAITING_THRESHOLDS",
     "Filters",
     "GroupKey",
@@ -71,6 +72,11 @@ __all__ = [
 #: is published by the GitHub layer, not here.
 TOPIC_ITEM = "item"
 TOPIC_REFRESH = "refresh"
+
+#: Every connected page has to start over: what it holds cannot be patched into
+#: what is now true. Published by the erasures and by nothing else. Item updates
+#: say "re-render this row"; this says "you know nothing".
+TOPIC_STALE = "stale"
 
 #: Repository filter value for items in repos that are not configured.
 EXTERNAL_REPOSITORY_BUCKET = "external"

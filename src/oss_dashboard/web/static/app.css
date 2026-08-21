@@ -8,6 +8,11 @@
   --fg:#1f2328; --muted:#59636e; --accent:#0969da; --success:#1a7f37;
   --done:#8250df; --attention:#9a6700; --danger:#cf222e;
   --btn-bg:#f6f8fa; --btn-hover:#eef1f4; --row-hover:#f6f8fa; --overlay:rgba(31,35,40,.4);
+  /* One fixed colour per percentile, from a magma ramp: deep purple at p25
+     rising to hot orange at p99, so the tail burns hottest. Each theme samples
+     the window of the ramp that clears its own surface. */
+  --chart-p25:#1d1147; --chart-p50:#4f127b; --chart-p90:#872781;
+  --chart-p95:#c03a76; --chart-p99:#ed5a5f; --chart-p100:#fb8761;
 }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
@@ -16,6 +21,8 @@
     --fg:#f0f6fc; --muted:#9198a1; --accent:#4493f8; --success:#3fb950;
     --done:#ab7df8; --attention:#d29922; --danger:#f85149;
     --btn-bg:#212830; --btn-hover:#262c36; --row-hover:#151b23; --overlay:rgba(1,4,9,.6);
+    --chart-p25:#b73779; --chart-p50:#de4968; --chart-p90:#f7705c;
+    --chart-p95:#fe9f6d; --chart-p99:#fecf92; --chart-p100:#fcfdbf;
   }
 }
 :root[data-theme="dark"] {
@@ -24,6 +31,8 @@
   --fg:#f0f6fc; --muted:#9198a1; --accent:#4493f8; --success:#3fb950;
   --done:#ab7df8; --attention:#d29922; --danger:#f85149;
   --btn-bg:#212830; --btn-hover:#262c36; --row-hover:#151b23; --overlay:rgba(1,4,9,.6);
+  --chart-p25:#b73779; --chart-p50:#de4968; --chart-p90:#f7705c;
+  --chart-p95:#fe9f6d; --chart-p99:#fecf92; --chart-p100:#fcfdbf;
 }
 
 * { box-sizing:border-box; }
@@ -52,6 +61,9 @@ code { font:12px/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
 .btn:hover { background:var(--btn-hover); text-decoration:none; }
 .btn.primary { color:#fff; background:var(--success); border-color:rgba(31,35,40,.15); }
 .btn.primary:hover { background:var(--success); filter:brightness(1.05); }
+/* Destructive, the way GitHub draws it: red on the plain surface, filled on hover. */
+.btn.danger { color:var(--danger); }
+.btn.danger:hover { color:#fff; background:var(--danger); border-color:rgba(31,35,40,.15); }
 .btn[disabled], .btn.busy { opacity:.6; cursor:default; }
 .caret { border-top:4px solid currentColor; border-left:4px solid transparent;
   border-right:4px solid transparent; opacity:.7; }
@@ -67,15 +79,11 @@ code { font:12px/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
 .resolved .bad { color:var(--danger); font-weight:500; }
 .resolved .warn { color:var(--attention); font-weight:500; }
 
-/* ---------- refresh log ---------- */
-.log { border:1px solid var(--border); border-radius:6px; margin:8px 0; background:var(--subtle); }
-.log-head { display:flex; align-items:center; gap:8px; padding:6px 12px;
-  border-bottom:1px solid var(--border); font-size:12px; }
-.log-body { max-height:180px; overflow:auto; padding:6px 12px;
-  font:12px/1.6 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
-.log-body .line { white-space:pre-wrap; color:var(--muted); }
-.log-body .line.err { color:var(--danger); }
-.log-body .line.ok { color:var(--success); }
+/* ---------- refresh panel ---------- */
+/* Everything else it needs comes from the `.entry.run` rules in the log feed
+   section; only the placement and the scroll bound are its own. */
+.refresh-panel { margin-top:16px; }
+.refresh-panel .stream { max-height:180px; overflow:auto; }
 .spacer { flex:1; }
 
 /* ---------- filters ---------- */
@@ -141,6 +149,7 @@ code { font:12px/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
 .type .open { fill:var(--success); }
 .type .merged { fill:var(--done); }
 .type .todo, .type .closed, .type .unknown { fill:var(--muted); }
+.type .draft { fill:var(--muted); }
 .main { flex:1; min-width:0; }
 .title { font-weight:600; color:var(--fg); }
 .title:hover { color:var(--accent); }
@@ -224,6 +233,10 @@ h2 { font-size:16px; margin:32px 0 4px; padding-bottom:6px;
   margin:12px 0; font-size:12px; color:var(--danger); }
 .notice ul { margin:6px 0 0; padding-left:18px; }
 .notice.warn { border-color:var(--attention); color:var(--attention); }
+.notice.quiet { border-color:var(--border); color:var(--muted); }
+/* The destructive controls, fenced off the way GitHub fences them. */
+.zone.danger { border:1px solid var(--danger); border-radius:6px; padding:4px 12px 12px; }
+.zone.danger hr { border:0; border-top:1px solid var(--border); margin:14px 0; }
 .inline { display:inline-flex; flex-wrap:wrap; align-items:center; gap:8px; margin:0; }
 .opt { display:inline-flex; align-items:center; gap:4px; font-size:12px; color:var(--muted); }
 .tbl { width:100%; border-collapse:collapse; font-size:12px; margin-bottom:12px; }
@@ -345,5 +358,153 @@ input.colour { width:160px; font:inherit; font-size:12px; }
 .feed.is-narrow .head .rest { order:3; flex-basis:100%; }
 .feed.is-narrow .head .spacer { display:none; }
 .feed.is-narrow .head .disc { margin-left:auto; }
+
+/* ---------- insights ------------------------------------------------------ */
+/* Its own page, sharing the tokens, the chrome and the row shape. Everything
+   here is scoped under .page or a class the rest of the stylesheet does not
+   use, so the dashboard and the Log are untouched. */
+
+.repohead { display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin:16px 0 0; }
+.repohead .fetched { font-size:12px; color:var(--muted); margin-left:auto; }
+.select { display:inline-flex; align-items:center; gap:8px; font:inherit; font-size:13px;
+  font-weight:600; color:var(--fg); background:var(--btn-bg); border:1px solid var(--border);
+  border-radius:6px; padding:5px 12px; cursor:pointer; }
+.rulebar { display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin:10px 0 0;
+  font-size:12px; color:var(--muted); }
+.seg { display:inline-flex; border:1px solid var(--border); border-radius:6px; overflow:hidden; }
+.seg > a { font:inherit; font-size:12px; font-weight:500; color:var(--muted);
+  background:var(--btn-bg); padding:3px 10px; }
+.seg > a:hover { color:var(--fg); background:var(--btn-hover); text-decoration:none; }
+.seg > a + a { border-left:1px solid var(--border); }
+.seg > a[aria-pressed=true] { color:var(--fg); background:var(--canvas); font-weight:600; }
+
+/* ---------- insights list ---------- */
+.listhead { display:flex; flex-wrap:wrap; gap:16px; padding:9px 16px; background:var(--subtle);
+  border-bottom:1px solid var(--border); border-radius:5px 5px 0 0; font-size:13px; }
+.listhead .cnt { color:var(--muted); font-weight:400; }
+/* Only the count the view stands on is bold, and bold is a real step. */
+.listhead .cnt .num { color:inherit; font-weight:400; font-variant-numeric:tabular-nums; }
+.listhead .cnt b { color:inherit; font-weight:700; font-variant-numeric:tabular-nums; }
+.listhead .cnt:hover { color:var(--fg); text-decoration:none; }
+.listhead .cnt[aria-current=true] { color:var(--fg); }
+.listhead + .row { border-top:0; }
+#insights-list .row { align-items:center; }
+/* GitHub draws a closed pull request red. The shared rule stays muted: the
+   dashboard's closed items are issues as well as pull requests. */
+#insights-list .type .closed { fill:var(--danger); }
+.histmark { border:1px solid var(--attention); border-radius:6px; padding:8px 12px;
+  margin:0 0 10px; font-size:12px; color:var(--attention); }
+.histmark b { font-weight:600; }
+.user { font-weight:500; }
+.user.write { color:var(--success); }
+.user.nowrite { color:var(--attention); }
+.avatar { width:20px; height:20px; border-radius:50%; background:var(--subtle);
+  border:1px solid var(--border); flex:none; }
+.avatar.sm { width:16px; height:16px; }
+.byline { display:inline-flex; align-items:center; gap:4px; }
+.assignee { display:inline-flex; align-items:center; gap:6px; font-size:12px;
+  white-space:nowrap; flex:none; }
+.assignee.none { color:var(--danger); font-weight:500; font-style:italic; }
+.court { border:1px solid var(--border); border-radius:2em; padding:0 8px; font-size:12px;
+  line-height:18px; white-space:nowrap; flex:none; color:var(--muted); }
+.court.reviewer { color:var(--accent); border-color:color-mix(in srgb,var(--accent) 40%,transparent); }
+/* Not `.badge`: that one is the blue filter counter. */
+.approved { border:1px solid color-mix(in srgb,var(--success) 40%,transparent);
+  color:var(--success); border-radius:2em; padding:0 7px; font-size:12px; line-height:18px;
+  white-space:nowrap; flex:none; }
+.wclock { font-size:12px; font-variant-numeric:tabular-nums; color:var(--muted);
+  white-space:nowrap; flex:none; width:38px; text-align:right; }
+.wclock.warn { color:var(--attention); }
+.wclock.bad { color:var(--danger); font-weight:500; }
+.rowside { display:contents; }
+
+/* ---------- stat block: general row, then percentile row ---------- */
+.stats { display:flex; flex-direction:column; gap:6px; margin:16px 2px 0; }
+.statrow { display:flex; flex-wrap:wrap; align-items:baseline; gap:4px 18px;
+  font-size:13px; color:var(--muted); }
+.statrow b { color:var(--fg); font-size:15px; font-weight:600; font-variant-numeric:tabular-nums; }
+.statrow .delta { font-weight:500; }
+.statrow .delta.up { color:var(--danger); }
+.statrow .delta.down { color:var(--success); }
+.statrow .sw { display:inline-block; width:10px; height:3px; border-radius:2px;
+  background:var(--pc); margin-right:5px; vertical-align:2px; }
+/* Fixed slots: a moving comparison must change numbers, never positions. Every
+   span is sized for its widest possible content, not the current one:
+   `p99 48d (−10.5d)` on the percentile row, four-figure counts on the general
+   one. */
+#pctstats { font-variant-numeric:tabular-nums; gap:4px 14px; }
+#pctstats .cmplabel { min-width:186px; color:var(--muted); }
+#pctstats a.cmplabel:hover { color:var(--accent); }
+#pctstats > span:not(.cmplabel) { min-width:138px; }
+#genstats { font-variant-numeric:tabular-nums; }
+#genstats .st-open { min-width:168px; }
+#genstats .st-rev { min-width:232px; }
+#genstats .st-appr { min-width:262px; }
+
+/* ---------- chart card ---------- */
+.chartcard { border:1px solid var(--border); border-radius:6px; margin:12px 0 0;
+  background:var(--canvas); }
+.chartcard .chead { display:flex; flex-wrap:wrap; align-items:center; gap:8px;
+  padding:10px 12px 0; }
+.chartcard .chead h3 { font-size:13px; font-weight:600; margin:0; }
+.chartcard .chead .sub { font-size:12px; color:var(--muted); }
+.pctchips { display:flex; gap:4px; margin-left:auto; }
+.pctchips .btn { padding:1px 8px; gap:5px; }
+.pctchips .sw { width:10px; height:3px; border-radius:2px; background:var(--pc); }
+.pctchips .btn[aria-pressed=false] { color:var(--muted); }
+.pctchips .btn[aria-pressed=false] .sw { background:var(--border); }
+/* The range the chart draws, and the way out of one week's snapshot. */
+.chrange { display:flex; flex-wrap:wrap; align-items:center; gap:8px;
+  padding:8px 12px 0; }
+.chrange .seg > a { padding:2px 8px; }
+/* A dragged window: the chip says one is standing, and clicking it clears. */
+.seg > a.custom { color:var(--fg); background:var(--canvas); font-weight:600; }
+.seg > a.custom .x { color:var(--muted); margin-left:5px; }
+.seg > a.custom:hover .x { color:var(--fg); }
+.chrange .weekbtn { margin-left:auto; }
+/* `.btn` sets a display, so the attribute alone would not hide it. */
+.chrange .weekbtn[hidden] { display:none; }
+.chartbox { position:relative; padding:4px 8px 8px; }
+/* The height the script draws at, held by the box: remounting the chart empties
+   this element for an instant, and the page must not shorten under a scroll. */
+#insights-chart { width:100%; min-height:360px; }
+/* uPlot draws the grid and the axis text on the canvas from the tokens the
+   script reads, so only its own elements are styled here. */
+.uplot, .uplot * { font-family:inherit; }
+.u-cursor-x, .u-cursor-y { border-color:var(--border); }
+/* The band a drag paints; the library's own grey is invisible in dark. */
+.u-select { background:var(--border-muted); opacity:.6; }
+.u-cursor-pt { box-shadow:0 0 0 2px var(--canvas); }
+.tooltip { position:absolute; pointer-events:none; background:var(--canvas);
+  border:1px solid var(--border); border-radius:6px; padding:6px 10px; font-size:12px;
+  box-shadow:0 3px 8px var(--overlay); white-space:nowrap; display:none; z-index:2; }
+.tooltip .tt-date { font-weight:600; margin-bottom:2px; }
+.tooltip .tt-line { color:var(--muted); }
+.tooltip .tt-line b { color:var(--fg); font-weight:600; font-variant-numeric:tabular-nums; }
+.chartfoot { padding:0 12px 10px; font-size:12px; color:var(--muted); }
+.chartfoot .pin { color:var(--fg); }
+details.astable { margin:0 12px 10px; font-size:12px; color:var(--muted); }
+details.astable table { border-collapse:collapse; margin-top:6px; }
+details.astable caption { text-align:left; padding:0 0 4px; }
+details.astable th, details.astable td { border:1px solid var(--border-muted); padding:2px 8px;
+  font-variant-numeric:tabular-nums; text-align:right; }
+details.astable th { background:var(--subtle); }
+
+/* ---------- insights narrow: measured on the page block ---------- */
+.page.is-narrow .row { display:grid; column-gap:8px; row-gap:8px; padding:12px;
+  grid-template-columns:16px 1fr 44px; align-items:start;
+  grid-template-areas:"icon main wclock" "side side side"; }
+.page.is-narrow .type { grid-area:icon; padding-top:2px; }
+.page.is-narrow .main { grid-area:main; }
+.page.is-narrow .wclock { grid-area:wclock; padding-top:2px; }
+.page.is-narrow .rowside { grid-area:side; display:flex; align-items:center; gap:8px; }
+.page.is-narrow .rowside .court { margin-left:auto; }
+.page.is-narrow .repohead .fetched { flex-basis:100%; margin-left:0; }
+.page.is-narrow .pctchips { margin-left:0; flex-basis:100%; padding-bottom:4px; }
+.page.is-narrow .chrange .weekbtn { margin-left:0; }
+/* The stat block goes to columns at its own, earlier cutover: the width where
+   the percentile row would otherwise wrap. */
+.stats.is-cols { flex-direction:row; align-items:flex-start; gap:24px; }
+.stats.is-cols .statrow { flex:1; flex-direction:column; align-items:flex-start; gap:8px; }
 
 @media (prefers-reduced-motion:no-preference) { .row, .btn, .iconbtn { transition:background-color .1s; } }

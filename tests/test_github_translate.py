@@ -167,6 +167,23 @@ def test_a_merged_item_records_its_merge() -> None:
     assert EventKind.CLOSED not in kinds(events)
 
 
+def test_a_withheld_close_leaves_the_rest_of_the_snapshot_alone() -> None:
+    """The close is the only thing `close_from_state` governs. Creation and
+    metadata are not in doubt and are recorded either way."""
+    state = snapshot(
+        state="MERGED",
+        merged_at="2026-03-05T10:00:00Z",
+        closed_at="2026-03-05T10:00:00Z",
+    )
+    withheld = events_from_snapshot(state, VIEWER, close_from_state=False)
+    assert EventKind.MERGED not in kinds(withheld)
+    assert EventKind.CLOSED not in kinds(withheld)
+    assert kinds(withheld) == [
+        kind for kind in kinds(events_from_snapshot(state, VIEWER))
+        if kind is not EventKind.MERGED
+    ]
+
+
 def test_metadata_key_moves_only_when_the_item_does() -> None:
     unchanged = events_from_snapshot(snapshot(), VIEWER)
     again = events_from_snapshot(snapshot(), VIEWER)

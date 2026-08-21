@@ -1,11 +1,16 @@
 """The Starlette application factory.
 
-`refresh_fn`, `fetch_item_fn` and `check_repo_fn` are injected: this package
-knows how to start a refresh, how to fetch the item someone just added, and how
-to ask whether a repository exists, and nothing about GitHub. With no
-`refresh_fn` the button says so rather than pretending; with no `fetch_item_fn`
-an added item is tracked and fills in on the next refresh; with no
-`check_repo_fn` a repository is added unchecked.
+`refresh_fn`, `fetch_item_fn`, `check_repo_fn` and `insights_refresh_fn` are
+injected: this package knows how to start a refresh, how to fetch the item
+someone just added, how to ask whether a repository exists, and how to press one
+repository's insights refresh — and nothing about GitHub. With no `refresh_fn`
+the button says so rather than pretending; with no `fetch_item_fn` an added item
+is tracked and fills in on the next refresh; with no `check_repo_fn` a repository
+is added unchecked; with no `insights_refresh_fn` the Insights page reads what is
+stored and cannot fetch.
+
+`insights_refresh_fn` takes an owner and a name and reports itself over the bus.
+It writes no run record: an insights press is not on the Log.
 
 The first two are handed the run's `RunCollector` and return whatever their
 fetch has to say about itself. The routes read that through
@@ -28,6 +33,7 @@ from typing import Any
 import anyio
 from starlette.applications import Starlette
 
+from ..insights.derivation import Derivations
 from ..routing import GitHubRef
 from ..runs import RunCollector
 from ..service import Service
@@ -48,6 +54,7 @@ def create_app(
     refresh_fn: Callable[[RunCollector], Awaitable[Any]] | None = None,
     fetch_item_fn: Callable[[GitHubRef, RunCollector], Awaitable[Any]] | None = None,
     check_repo_fn: Callable[[str, str], Awaitable[Any]] | None = None,
+    insights_refresh_fn: Callable[[str, str], Awaitable[Any]] | None = None,
 ) -> Starlette:
     """Build the app around an already-constructed `Service`."""
 
@@ -65,6 +72,9 @@ def create_app(
             task = getattr(app.state, "refresh_task", None)
             if task is not None and not task.done():
                 task.cancel()
+            press = getattr(app.state, "insights_task", None)
+            if press is not None and not press.done():
+                press.cancel()
             if service.bus is not None:
                 service.bus.close()
 
@@ -73,9 +83,14 @@ def create_app(
     app.state.refresh_fn = refresh_fn
     app.state.fetch_item_fn = fetch_item_fn
     app.state.check_repo_fn = check_repo_fn
+    app.state.insights_refresh_fn = insights_refresh_fn
     app.state.templates = build_templates()
+    # What the Insights read path holds between renders. In memory only, keyed by
+    # the insights store's write counter, so a press retires it as it writes.
+    app.state.insights_derivations = Derivations()
     app.state.shutdown_event = None
     app.state.refresh_task = None
+    app.state.insights_task = None
     # Created eagerly: routes poke it, and a test may drive the app without
     # running the lifespan.
     app.state.snooze_poke = asyncio.Event()

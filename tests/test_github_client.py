@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime
 
 import fake_github as fake
 import httpx
@@ -58,6 +59,46 @@ def test_the_queries_this_tool_sends_all_pass_the_guard() -> None:
 def test_the_transport_refuses_any_method_but_get() -> None:
     with pytest.raises(WriteAttempted):
         asyncio.run(transport(object()).rest("POST", "/notifications"))
+
+
+# --- the rate-limit reading --------------------------------------------------
+
+
+def test_the_reading_carries_when_the_budget_comes_back() -> None:
+    client = GitHubClient(fake.FakeTransport())
+    asyncio.run(client.viewer_login())
+
+    reading = client.rate_limit
+    assert reading is not None
+    assert reading.reset_at == datetime.fromisoformat(fake.RATE_LIMIT_RESET_AT)
+    assert reading.as_payload() == {
+        "remaining": reading.remaining,
+        "limit": 5000,
+        "reset_at": reading.reset_at.isoformat(),
+    }
+
+
+def test_an_answer_without_a_reset_time_is_still_a_reading() -> None:
+    fake_transport = fake.FakeTransport()
+    fake_transport.rate_limit_reset_at = None
+    client = GitHubClient(fake_transport)
+    asyncio.run(client.viewer_login())
+
+    reading = client.rate_limit
+    assert reading is not None
+    assert reading.reset_at is None
+    assert reading.as_payload()["reset_at"] is None
+
+
+def test_the_rest_headers_name_the_reset_as_whole_seconds() -> None:
+    """REST says it as an epoch, GraphQL says it as a stamp; both land as one
+    instant."""
+    client = GitHubClient(fake.FakeTransport())
+    asyncio.run(client.get("/user"))
+
+    reading = client.rate_limit
+    assert reading is not None
+    assert reading.reset_at == datetime.fromisoformat(fake.RATE_LIMIT_RESET_AT)
 
 
 # --- transport errors --------------------------------------------------------

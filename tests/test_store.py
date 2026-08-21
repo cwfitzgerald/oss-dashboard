@@ -33,6 +33,62 @@ def test_migrations_are_not_reapplied(tmp_path: Path) -> None:
         assert second.get_item(pr(1).item_id) is not None
 
 
+# --- the rate-limit observation -----------------------------------------------
+
+
+def test_the_rate_limit_migration_applies(store: Store) -> None:
+    assert "0006_rate_limit_observation" in store.applied_migrations()
+    columns = {
+        row["name"]
+        for row in store.connection.execute(
+            "PRAGMA table_info(rate_limit_observation)"
+        ).fetchall()
+    }
+    assert columns == {"id", "remaining", "limit", "reset_at", "observed_at"}
+
+
+def test_a_store_that_has_seen_no_fetch_holds_no_reading(store: Store) -> None:
+    assert store.rate_limit_observation() is None
+
+
+def test_the_last_reading_replaces_the_one_before_it(store: Store) -> None:
+    reset = at(hours=1)
+    store.record_rate_limit(4990, 5000, reset)
+    store.record_rate_limit(3214, 5000, reset)
+
+    rows = store.connection.execute(
+        "SELECT COUNT(*) AS n FROM rate_limit_observation"
+    ).fetchone()["n"]
+    assert rows == 1
+    stored = store.rate_limit_observation()
+    assert stored is not None
+    assert (stored.remaining, stored.limit) == (3214, 5000)
+    assert stored.reset_at == reset
+    assert stored.observed_at.tzinfo is not None
+
+
+def test_a_reading_without_a_reset_time_is_still_stored(store: Store) -> None:
+    store.record_rate_limit(4990, 5000)
+    stored = store.rate_limit_observation()
+    assert stored is not None
+    assert stored.reset_at is None
+
+
+def test_the_reading_survives_a_reopen(tmp_path: Path) -> None:
+    path = tmp_path / "data.db"
+    reset = at(hours=2)
+    with Store(path) as first:
+        first.record_rate_limit(1200, 5000, reset)
+    with Store(path) as second:
+        stored = second.rate_limit_observation()
+        assert stored is not None
+        assert (stored.remaining, stored.limit, stored.reset_at) == (
+            1200,
+            5000,
+            reset,
+        )
+
+
 def test_double_append_of_the_same_natural_key_is_a_no_op(store: Store) -> None:
     identity = store.ensure_item(pr(7))
     event = ev(identity, EventKind.COMMENT, at(hours=1), key="github.comment:node-1")

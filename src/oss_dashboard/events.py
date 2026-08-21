@@ -98,6 +98,7 @@ class AttentionReason(StrEnum):
     MANUALLY_ADDED = "manually_added"
     REMINDER = "reminder"
     EXCLUSIVE_SWEEP = "exclusive_sweep"
+    AUTHORED = "authored"
 
 
 class EventKind(StrEnum):

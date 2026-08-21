@@ -8,6 +8,9 @@ A message dropped by an overrun queue is the exception: the one that says a row
 no longer matches has no later message to correct it, so the row would sit there
 until a reload. A connection that has lost anything gets a `stale` event instead,
 and the page reloads itself.
+
+An erase sends the same event, for the same reason: no per-row message can carry
+a page from what it is showing to a store with nothing in it.
 """
 
 from __future__ import annotations
@@ -23,7 +26,7 @@ from starlette.responses import PlainTextResponse, Response
 
 from ..bus import Bus, Subscription
 from ..evaluate import Projection
-from ..service import TOPIC_ITEM, TOPIC_REFRESH, Service
+from ..service import TOPIC_ITEM, TOPIC_REFRESH, TOPIC_STALE, Service
 from . import display
 from .templating import render_row
 from .urlstate import View, parse_view
@@ -90,6 +93,8 @@ async def event_stream(
                     "event": "refresh",
                     "data": json.dumps(message.payload, default=str),
                 }
+            elif message.topic == TOPIC_STALE:
+                yield {"event": "stale", "data": "{}"}
     finally:
         # Without this a reload leaks a subscription per connection and the
         # bus fans out to queues nobody drains.
@@ -104,7 +109,7 @@ async def open_stream(
     A response nobody ever iterates — a client that aborts during the handshake —
     would otherwise leave a subscription attached to the bus for good.
     """
-    subscription = bus.subscribe([TOPIC_ITEM, TOPIC_REFRESH])
+    subscription = bus.subscribe([TOPIC_ITEM, TOPIC_REFRESH, TOPIC_STALE])
     stream = event_stream(templates, service, subscription, view)
     try:
         async for frame in stream:

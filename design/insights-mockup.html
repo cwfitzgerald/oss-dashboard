@@ -1,0 +1,675 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OSS Dashboard — insights page</title>
+<style>
+:root {
+  --canvas:#fff; --subtle:#f6f8fa; --border:#d1d9e0; --border-muted:#d8dee4;
+  --fg:#1f2328; --muted:#59636e; --accent:#0969da; --success:#1a7f37;
+  --done:#8250df; --attention:#9a6700; --danger:#cf222e;
+  --btn-bg:#f6f8fa; --btn-hover:#eef1f4; --row-hover:#f6f8fa; --overlay:rgba(31,35,40,.4);
+  --chart-p25:#1d1147; --chart-p50:#4f127b; --chart-p90:#872781;
+  --chart-p95:#c03a76; --chart-p99:#ed5a5f; --chart-p100:#fb8761;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --canvas:#0d1117; --subtle:#151b23; --border:#3d444d; --border-muted:#2f353d;
+    --fg:#f0f6fc; --muted:#9198a1; --accent:#4493f8; --success:#3fb950;
+    --done:#ab7df8; --attention:#d29922; --danger:#f85149;
+    --btn-bg:#212830; --btn-hover:#262c36; --row-hover:#151b23; --overlay:rgba(1,4,9,.6);
+    --chart-p25:#b73779; --chart-p50:#de4968; --chart-p90:#f7705c;
+    --chart-p95:#fe9f6d; --chart-p99:#fecf92; --chart-p100:#fcfdbf;
+  }
+}
+:root[data-theme="dark"] {
+  --canvas:#0d1117; --subtle:#151b23; --border:#3d444d; --border-muted:#2f353d;
+  --fg:#f0f6fc; --muted:#9198a1; --accent:#4493f8; --success:#3fb950;
+  --done:#ab7df8; --attention:#d29922; --danger:#f85149;
+  --btn-bg:#212830; --btn-hover:#262c36; --row-hover:#151b23; --overlay:rgba(1,4,9,.6);
+  --chart-p25:#b73779; --chart-p50:#de4968; --chart-p90:#f7705c;
+  --chart-p95:#fe9f6d; --chart-p99:#fecf92; --chart-p100:#fcfdbf;
+}
+* { box-sizing:border-box; }
+body { margin:0; background:var(--canvas); color:var(--fg);
+  font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans",Helvetica,Arial,sans-serif; }
+a { color:var(--accent); text-decoration:none; }
+a:hover { text-decoration:underline; }
+.wrap { max-width:1012px; margin:0 auto; padding:0 16px 64px; }
+.icon { width:16px; height:16px; flex:none; fill:currentColor; }
+.icon.sm { width:14px; height:14px; }
+:focus-visible { outline:2px solid var(--accent); outline-offset:1px; }
+
+/* ---------- chrome (identical to the log mockup) ---------- */
+.topbar { border-bottom:1px solid var(--border); background:var(--subtle); }
+.topbar-inner { display:flex; flex-wrap:wrap; align-items:center; gap:8px; max-width:1012px;
+  margin:0 auto; padding:12px 16px; }
+.topbar h1 { font-size:14px; font-weight:600; margin:0; }
+.nav { display:flex; align-items:center; gap:4px; flex:1; margin-left:8px; }
+.nav a { font-size:12px; font-weight:500; color:var(--muted); padding:3px 8px;
+  border:1px solid transparent; border-radius:6px; }
+.nav a:hover { color:var(--fg); background:var(--btn-hover); text-decoration:none; }
+.nav a[aria-current=page] { color:var(--fg); background:var(--canvas); border-color:var(--border); }
+.btn { display:inline-flex; align-items:center; gap:6px; font:inherit; font-size:12px;
+  font-weight:500; color:var(--fg); background:var(--btn-bg); border:1px solid var(--border);
+  border-radius:6px; padding:3px 8px; cursor:pointer; white-space:nowrap; }
+.btn:hover { background:var(--btn-hover); text-decoration:none; }
+.btn.primary { color:#fff; background:var(--success); border-color:rgba(31,35,40,.15); }
+.wait { font-size:12px; font-variant-numeric:tabular-nums; color:var(--muted); white-space:nowrap; }
+.caret { border-top:4px solid currentColor; border-left:4px solid transparent;
+  border-right:4px solid transparent; opacity:.7; }
+
+/* ---------- repo header ---------- */
+.repohead { display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin:16px 0 0; }
+.repohead .fetched { font-size:12px; color:var(--muted); margin-left:auto; }
+.select { display:inline-flex; align-items:center; gap:8px; font:inherit; font-size:13px;
+  font-weight:600; color:var(--fg); background:var(--btn-bg); border:1px solid var(--border);
+  border-radius:6px; padding:5px 12px; cursor:pointer; }
+.rulebar { display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin:10px 0 0;
+  font-size:12px; color:var(--muted); }
+.seg { display:inline-flex; border:1px solid var(--border); border-radius:6px; overflow:hidden; }
+.seg button { font:inherit; font-size:12px; font-weight:500; color:var(--muted);
+  background:var(--btn-bg); border:0; padding:3px 10px; cursor:pointer; }
+.seg button + button { border-left:1px solid var(--border); }
+.seg button[aria-pressed=true] { color:var(--fg); background:var(--canvas); font-weight:600; }
+
+/* ---------- live repo-refresh panel (same card as the shared refresh panel) ---------- */
+.entry { border:1px solid var(--border); border-radius:6px; background:var(--canvas);
+  overflow:hidden; margin:12px 0 0; }
+.entry.run { border-left:3px solid var(--border-muted); }
+.entry.run.live { border-left-color:var(--accent); }
+.entry .head { display:flex; flex-wrap:wrap; align-items:center; gap:8px; padding:8px 12px;
+  background:var(--subtle); font-size:12px; }
+.entry .head .what { font-weight:600; font-size:13px; color:var(--fg); }
+.entry .head .rest { color:var(--muted); min-width:0; }
+.entry .head .spacer { flex:1; }
+.entry .head .live-dot { width:8px; height:8px; border-radius:50%; background:var(--accent); flex:none; }
+.stream { padding:6px 12px; background:var(--subtle); border-top:1px solid var(--border);
+  font:12px/1.6 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
+.stream .line { white-space:pre-wrap; color:var(--muted); }
+
+/* ---------- stat block: general row + percentile row ---------- */
+.stats { display:flex; flex-direction:column; gap:6px; margin:16px 2px 0; }
+.statrow { display:flex; flex-wrap:wrap; align-items:baseline; gap:4px 18px;
+  font-size:13px; color:var(--muted); }
+.statrow b { color:var(--fg); font-size:15px; font-weight:600; font-variant-numeric:tabular-nums; }
+.statrow .delta { font-weight:500; }
+.statrow .delta.up { color:var(--danger); }
+.statrow .delta.down { color:var(--success); }
+.statrow .sw { display:inline-block; width:10px; height:3px; border-radius:2px;
+  background:var(--pc); margin-right:5px; vertical-align:2px; }
+/* fixed slots: a moving comparison must not reflow the row.
+   Sized for the widest possible entry (p99 48d (−10.5d)), not the current one. */
+#pctstats { font-variant-numeric:tabular-nums; gap:4px 14px; }
+#pctstats .cmplabel { min-width:186px; color:var(--muted); }
+#pctstats a.cmplabel:hover { color:var(--accent); }
+#pctstats > span:not(.cmplabel) { min-width:138px; }
+
+/* ---------- chart card ---------- */
+.chartcard { border:1px solid var(--border); border-radius:6px; margin:12px 0 0; background:var(--canvas); }
+.chartcard .chead { display:flex; flex-wrap:wrap; align-items:center; gap:8px;
+  padding:10px 12px 0; }
+.chartcard .chead h3 { font-size:13px; font-weight:600; margin:0; }
+.chartcard .chead .sub { font-size:12px; color:var(--muted); }
+.pctchips { display:flex; gap:4px; margin-left:auto; }
+.pctchips .btn { padding:1px 8px; gap:5px; }
+.pctchips .sw { width:10px; height:3px; border-radius:2px; background:var(--pc); }
+.pctchips .btn[aria-pressed=false] { color:var(--muted); }
+.pctchips .btn[aria-pressed=false] .sw { background:var(--border); }
+.chartbox { position:relative; padding:4px 8px 8px; }
+.chartbox svg { display:block; width:100%; height:auto; }
+.chartbox .axis { font-size:11px; fill:var(--muted); }
+.chartbox .grid { stroke:var(--border-muted); stroke-width:1; }
+.chartbox .endlbl { font-size:11px; font-weight:600; }
+.chartbox .cmpline { stroke:var(--muted); stroke-width:1; stroke-dasharray:4 3; }
+.tooltip { position:absolute; pointer-events:none; background:var(--canvas);
+  border:1px solid var(--border); border-radius:6px; padding:6px 10px; font-size:12px;
+  box-shadow:0 3px 8px var(--overlay); white-space:nowrap; display:none; z-index:2; }
+.tooltip .tt-date { font-weight:600; margin-bottom:2px; }
+.tooltip .tt-line { color:var(--muted); }
+.tooltip .tt-line b { color:var(--fg); font-weight:600; font-variant-numeric:tabular-nums; }
+.chartfoot { padding:0 12px 10px; font-size:12px; color:var(--muted); }
+.chartfoot .pin { color:var(--fg); }
+details.astable { margin:0 12px 10px; font-size:12px; color:var(--muted); }
+details.astable table { border-collapse:collapse; margin-top:6px; }
+details.astable th, details.astable td { border:1px solid var(--border-muted); padding:2px 8px;
+  font-variant-numeric:tabular-nums; text-align:right; }
+details.astable th { background:var(--subtle); }
+
+/* ---------- filters ---------- */
+.filters { display:flex; flex-wrap:wrap; gap:8px; align-items:center; padding:16px 0 8px; }
+.filters .spacer { flex:1; }
+.filters input[type=search] { font:inherit; font-size:12px; padding:3px 8px; width:170px;
+  color:var(--fg); background:var(--canvas); border:1px solid var(--border); border-radius:6px; }
+
+/* ---------- PR list ---------- */
+.list { border:1px solid var(--border); border-radius:6px; overflow:hidden; }
+.listhead { display:flex; flex-wrap:wrap; gap:16px; padding:9px 16px; background:var(--subtle);
+  border-bottom:1px solid var(--border); font-size:13px; }
+.listhead .cnt { color:var(--muted); font-weight:600; }
+.listhead .cnt b { color:inherit; font-weight:600; font-variant-numeric:tabular-nums; }
+.listhead .cnt:hover { color:var(--fg); text-decoration:none; }
+.listhead .cnt[aria-current=true] { color:var(--fg); }
+.row { display:flex; gap:8px; padding:8px 16px; border-top:1px solid var(--border-muted);
+  align-items:center; }
+.row:hover { background:var(--row-hover); }
+#prlist > .row:first-child { border-top:0; }
+.type { line-height:0; }
+.type .open { fill:var(--success); }
+.type .merged { fill:var(--done); }
+.type .closed { fill:var(--danger); }
+.main { flex:1; min-width:0; }
+.title { font-weight:600; color:var(--fg); }
+.title:hover { color:var(--accent); }
+.meta { display:flex; flex-wrap:wrap; align-items:center; gap:6px; font-size:12px;
+  color:var(--muted); margin-top:2px; }
+.meta .sep { opacity:.5; }
+.user { font-weight:500; }
+.user.write { color:var(--success); }
+.user.nowrite { color:var(--attention); }
+.avatar { width:20px; height:20px; border-radius:50%; background:var(--subtle);
+  border:1px solid var(--border); display:inline-flex; align-items:center; justify-content:center;
+  font-size:9px; font-weight:600; color:var(--muted); flex:none; }
+.avatar.sm { width:16px; height:16px; font-size:8px; }
+.byline { display:inline-flex; align-items:center; gap:4px; }
+.assignee { display:inline-flex; align-items:center; gap:6px; font-size:12px;
+  white-space:nowrap; flex:none; }
+.assignee.none { color:var(--danger); font-weight:500; font-style:italic; }
+.court { border:1px solid var(--border); border-radius:2em; padding:0 8px; font-size:12px;
+  line-height:18px; white-space:nowrap; flex:none; color:var(--muted); }
+.court.reviewer { color:var(--accent); border-color:color-mix(in srgb,var(--accent) 40%,transparent); }
+.court.author { color:var(--muted); }
+.badge { border:1px solid color-mix(in srgb,var(--success) 40%,transparent); color:var(--success);
+  border-radius:2em; padding:0 7px; font-size:12px; line-height:18px; white-space:nowrap; }
+.wclock { font-size:12px; font-variant-numeric:tabular-nums; color:var(--muted);
+  white-space:nowrap; flex:none; width:38px; text-align:right; }
+.wclock.warn { color:var(--attention); }
+.wclock.bad { color:var(--danger); font-weight:500; }
+
+/* ---------- narrow: measured width, same approach as the other mockups ---------- */
+.page.is-narrow .row { display:grid; column-gap:8px; row-gap:8px; padding:12px;
+  grid-template-columns:16px 1fr 44px; align-items:start;
+  grid-template-areas:"icon main wclock" "side side side"; }
+.page.is-narrow .type { grid-area:icon; padding-top:2px; }
+.page.is-narrow .main { grid-area:main; }
+.page.is-narrow .wclock { grid-area:wclock; padding-top:2px; }
+.page.is-narrow .rowside { grid-area:side; display:flex; align-items:center; gap:8px; }
+.page.is-narrow .repohead .fetched { flex-basis:100%; margin-left:0; }
+.rowside { display:contents; }
+.page.is-narrow .rowside .court { margin-left:auto; }
+.page.is-narrow .pctchips { margin-left:0; flex-basis:100%; padding-bottom:4px; }
+/* the stat block goes to columns at its own, earlier cutover: the exact width
+   where the percentile row would otherwise wrap */
+.stats.is-cols { flex-direction:row; align-items:flex-start; gap:24px; }
+.stats.is-cols .statrow { flex:1; flex-direction:column; align-items:flex-start; gap:8px; }
+
+/* ---------- annotations ---------- */
+h2 { font-size:16px; margin:40px 0 4px; padding-bottom:6px; border-bottom:1px solid var(--border);
+  font-weight:600; }
+h2 .tag { font-size:12px; font-weight:400; color:var(--muted); margin-left:8px; }
+.note { font-size:12px; color:var(--muted); margin:6px 0 14px; }
+.note b { color:var(--fg); font-weight:600; }
+.q { border-left:3px solid var(--attention); padding:2px 0 2px 10px; margin:10px 0; font-size:12px; }
+.q b { color:var(--fg); }
+.q.open { border-left-color:var(--danger); }
+.toggle { display:flex; flex-wrap:wrap; gap:6px; align-items:center; margin:16px 0 0;
+  font-size:12px; color:var(--muted); }
+.toggle .gap { width:8px; }
+.toggle .btn[aria-pressed=true] { background:var(--accent); color:#fff; border-color:transparent; }
+@media (prefers-reduced-motion:no-preference) { .btn, .row { transition:background-color .1s; } }
+</style>
+</head>
+<body>
+
+<div class="topbar">
+  <div class="topbar-inner">
+    <svg class="icon" viewBox="0 0 16 16"><path d="M8 0a8 8 0 1 0 0 16A8 8 0 0 0 8 0Zm0 1.5a6.5 6.5 0 1 1 0 13 6.5 6.5 0 0 1 0-13Zm2.28 4.22a.75.75 0 0 1 0 1.06l-3 3a.75.75 0 0 1-1.06 0l-1.5-1.5a.75.75 0 1 1 1.06-1.06l.97.97 2.47-2.47a.75.75 0 0 1 1.06 0Z"/></svg>
+    <h1>OSS Dashboard</h1>
+    <nav class="nav">
+      <a href="#">Dashboard</a>
+      <a href="#" aria-current="page">Insights</a>
+      <a href="#">Log</a>
+      <a href="#">Settings</a>
+    </nav>
+    <span class="wait">rate limit 4,812</span>
+    <button class="btn primary">Refresh</button>
+  </div>
+</div>
+
+<div class="wrap">
+  <div class="toggle">
+    <span>Theme:</span>
+    <button class="btn" data-theme-set="system" aria-pressed="true">System</button>
+    <button class="btn" data-theme-set="light" aria-pressed="false">Light</button>
+    <button class="btn" data-theme-set="dark" aria-pressed="false">Dark</button>
+    <span class="gap"></span>
+    <span>Layout:</span>
+    <button class="btn" data-force="auto" aria-pressed="true">Auto</button>
+    <button class="btn" data-force="wide" aria-pressed="false">Force wide</button>
+    <button class="btn" data-force="narrow" aria-pressed="false">Force narrow</button>
+    <span id="measured"></span>
+  </div>
+
+  <div class="page" id="page">
+
+    <!-- repo header -->
+    <div class="repohead">
+      <button class="select">gfx-rs/wgpu <span class="caret"></span></button>
+      <button class="btn primary">Refresh repository</button>
+      <span class="fetched">2,412 PRs tracked · last refreshed Aug 18, 14:02</span>
+    </div>
+
+    <div class="rulebar">
+      <span>Response rule:</span>
+      <span class="seg" id="courtrule">
+        <button aria-pressed="true">Reviews + assignee comments</button>
+        <button aria-pressed="false">Reviews + write-access comments</button>
+        <button aria-pressed="false">Reviews only</button>
+      </span>
+      <span>recomputed locally — no fetch</span>
+    </div>
+
+    <!-- what a running repo refresh looks like: the same live-run card as the shared refresh panel -->
+    <div class="entry run live">
+      <div class="head">
+        <span class="live-dot"></span>
+        <span class="what">Refresh gfx-rs/wgpu</span>
+        <span class="rest">· running · backfill 1,840 of ~2,412 PRs · resumable</span>
+        <span class="spacer"></span>
+        <button class="btn">Dismiss</button>
+      </div>
+      <div class="stream">
+        <div class="line">pull requests · updated since Aug 11 · page 3 · 214 changed</div>
+        <div class="line">timelines · 96/214 fetched · rate limit 4,381</div>
+      </div>
+    </div>
+
+    <!-- filters -->
+    <div class="filters">
+      <button class="btn">State: open · non-draft <span class="caret"></span></button>
+      <button class="btn">Waiting for: any <span class="caret"></span></button>
+      <button class="btn">Waiting &gt; <span class="caret"></span></button>
+      <button class="btn">Author: any <span class="caret"></span></button>
+      <button class="btn">Assignee: any <span class="caret"></span></button>
+      <span class="spacer"></span>
+      <input type="search" placeholder="Title contains…">
+      <button class="btn">Sort: waiting <span class="caret"></span></button>
+    </div>
+
+    <!-- PR list; the header counts are one-click filter shortcuts -->
+    <div class="list">
+      <div class="listhead">
+        <a href="#" class="cnt" aria-current="true"><b>143</b> open</a>
+        <a href="#" class="cnt"><b>61</b> waiting for reviewer</a>
+        <a href="#" class="cnt"><b>7</b> approved</a>
+        <a href="#" class="cnt"><b>21</b> drafts</a>
+      </div>
+      <div id="prlist"></div>
+    </div>
+
+    <!-- synthesis, below the list: the list is the working surface -->
+    <div class="stats">
+      <div class="statrow">
+        <span><b>143</b> open + 21 drafts</span>
+        <span><b>61</b> waiting for reviewer (43%)</span>
+        <span><b>7</b> approved unmerged, oldest 12d</span>
+      </div>
+      <div class="statrow" id="pctstats"></div>
+    </div>
+
+    <!-- chart -->
+    <div class="chartcard">
+      <div class="chead">
+        <h3>Waiting for a reviewer, weekly</h3>
+        <span class="sub">every open non-draft PR waiting on a reviewer that week</span>
+        <div class="pctchips" id="pctchips"></div>
+      </div>
+      <div class="chartbox" id="chartbox">
+        <svg id="chart" viewBox="0 0 960 240" role="img"
+          aria-label="Weekly percentiles of reviewer wait, last 26 weeks"></svg>
+        <div class="tooltip" id="tooltip"></div>
+      </div>
+      <div class="chartfoot" id="chartfoot"></div>
+      <details class="astable"><summary>As table</summary><div id="tblwrap"></div></details>
+    </div>
+
+  </div>
+
+  <h2>What this page is<span class="tag">proposal</span></h2>
+  <p class="note">Project health for one repository at a time, over <b>everyone's PRs</b>, not just mine.
+    It answers two questions: <b>who is each open PR waiting on, and for how long</b> — and whether
+    review responsiveness is getting better or worse. It reads nothing from the main dashboard's
+    event log and writes nothing to it; the only shared things are the app, the chrome, and the token.</p>
+
+  <h2>Decisions this encodes</h2>
+  <div class="q"><b>The list leads; synthesis follows.</b> Filters and the PR list come first — they are
+    the working surface. The stat line and the graph sit below, as context you scroll to, not chrome you
+    scroll past.</div>
+  <div class="q"><b>Numbers are doors, not tiles.</b> The counts live in the list header as one-click
+    filter shortcuts, the way GitHub's Open/Closed counts work; each visible percentile's current value
+    rides its line-end label, because those are the rightmost data points anyway. The stat block below
+    the list restates the full set in two rows — general counts, then every percentile's current value
+    with its delta against the comparison week, each wearing its chart color, toggled on or not. Wide
+    lays them as two rows; narrow as two columns.</div>
+  <div class="q"><b>The comparison is a line you can move.</b> Percentile deltas read (−1d) against a
+    named comparison week — four weeks ago by default — drawn as a dashed line on the graph. Hovering
+    the graph previews a different baseline and the deltas follow live; clicking sets it.</div>
+  <div class="q"><b>The clock answers "how long has the current side been sitting on it."</b>
+    Reviewer wait runs from the author's first response after the last reviewer action (or from
+    the PR being filed / leaving draft, if never reviewed). Later author pushes do not reset it. A
+    reviewer action resets it and hands the PR back to the author.</div>
+  <div class="q"><b>Approval hands it straight back to the reviewer.</b> An approved-but-unmerged PR is
+    waiting on a maintainer to press merge, so its clock runs from the approval. It wears an
+    <b>approved</b> badge so it reads apart from "needs first review."</div>
+  <div class="q"><b>The response rule is a toggle, not a constant.</b> Three frames — reviews + assignee
+    comments (default), reviews + write-access comments, reviews only — recomputed locally from the
+    stored timeline, so switching costs nothing and never fetches.</div>
+  <div class="q"><b>Author and assignee are shown the way GitHub shows them, with avatars and names.</b>
+    The meta line reads "#N opened 24d ago by [avatar] author"; the assignee sits on the right with
+    avatar and name. Green name = has write access, yellow = does not, muted = unknown.</div>
+  <div class="q"><b>Percentiles are chips, not a fixed pair.</b> p25 / p50 / p90 / p95 / p99 each toggle
+    a line; p25, p50, and p95 are on by default. Each percentile keeps one fixed color from a
+    magma ramp — deep purple at p25 rising to hot orange at p99, so the tail burns hottest. Each
+    theme samples the window of the ramp that clears its surface; both windows validate for monotone
+    lightness, step separation, and contrast. Percentile lines can never cross, so the vertical order
+    always identifies them too. Direct labels sit at the line ends; one axis; the scale re-fits the
+    visible lines.</div>
+  <div class="q"><b>Durations are days, everywhere.</b> Axis ticks, tooltips, tiles, and wait clocks all
+    say 23d, never 3w2d; hours only under one day. One unit means every number on the page compares
+    at a glance.</div>
+  <div class="q"><b>The graph plots the backlog's wait distribution, sampled weekly.</b> Each point
+    takes every PR that was open, non-draft, and waiting for a reviewer during that week and asks how
+    long each had been waiting; the point is that distribution's percentiles. Closed PRs contribute to the
+    weeks they were open, which is what makes the history honest — a mass-close does not erase past neglect.</div>
+  <div class="q"><b>Refreshing a repo is explicit, delta, and resumable.</b> The button is the only thing
+    that fetches. It walks PRs by <code>updatedAt</code> from the stored cursor; the first backfill is
+    long, streams progress in the same live-run card the shared refresh panel uses, and resumes where
+    it stopped. The topbar Refresh never touches insights data.</div>
+  <div class="q"><b>Closed and merged PRs keep their record.</b> Every completed reviewer-court interval
+    is stored, so a closed PR still reports its total time in the reviewer court and keeps feeding the graph's history.</div>
+
+  <div class="q"><b>A push never discharges the review obligation.</b> Any push — the author's or a
+    maintainer's — counts as an author response and puts the PR back on the reviewer. Even if we push,
+    we still need to approve.</div>
+  <div class="q"><b>The baseline label is a door too.</b> "vs week of Jul 20" links to that week's
+    snapshot: the list as it was — every PR waiting for a reviewer then, waits as of then, closed ones
+    included, plainly marked as history.</div>
+  <div class="q"><b>Insights fetches stay off the Log page.</b> The page keeps its own last-refreshed
+    time and resume cursor per repository; the Log stays the dashboard's durable record.</div>
+  <div class="q"><b>Write-access colors degrade honestly.</b> Collaborator-permission queries where the
+    token can (cached per refresh), authorAssociation as the fallback, muted when unknown — and a quiet
+    on-page warning when push access is missing, so approximate colors never masquerade as exact.</div>
+  <div class="q"><b>The dropdown is the Settings repository table.</b> Exclusive and shared alike, no
+    external one-offs; adding a repo in Settings is what adds it here.</div>
+  <div class="q"><b>Draft time waits for no one.</b> Leaving draft starts the reviewer wait clock as if
+    filed then; the default filter hides drafts.</div>
+</div>
+
+<script>
+// Theme: no attribute follows the system, an attribute pins the choice.
+document.querySelectorAll('[data-theme-set]').forEach(b => b.addEventListener('click', () => {
+  const v = b.dataset.themeSet;
+  if (v === 'system') document.documentElement.removeAttribute('data-theme');
+  else document.documentElement.setAttribute('data-theme', v);
+  document.querySelectorAll('[data-theme-set]').forEach(o =>
+    o.setAttribute('aria-pressed', String(o === b)));
+}));
+
+// Court-rule segmented control (visual only in this mockup).
+document.querySelectorAll('#courtrule button').forEach(b => b.addEventListener('click', () => {
+  document.querySelectorAll('#courtrule button').forEach(o =>
+    o.setAttribute('aria-pressed', String(o === b)));
+}));
+
+function fmtDays(v) {
+  if (v < 1) return Math.round(v * 24) + 'h';
+  return (v < 10 ? v.toFixed(1).replace(/\.0$/, '') : Math.round(v)) + 'd';
+}
+
+/* ---------------- PR rows ---------------- */
+const PR_ICON = '<svg class="icon open" viewBox="0 0 16 16"><path d="M1.5 3.25a2.25 2.25 0 1 1 3 2.122v5.256a2.251 2.251 0 1 1-1.5 0V5.372A2.25 2.25 0 0 1 1.5 3.25Zm5.677-.177L9.573.677A.25.25 0 0 1 10 .854V2.5h1A2.5 2.5 0 0 1 13.5 5v5.628a2.251 2.251 0 1 1-1.5 0V5a1 1 0 0 0-1-1h-1v1.646a.25.25 0 0 1-.427.177L7.177 3.427a.25.25 0 0 1 0-.354ZM3.75 2.5a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5Zm0 9.5a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5Zm8.25.75a.75.75 0 1 0 1.5 0 .75.75 0 0 0-1.5 0Z"/></svg>';
+const PRS = [
+  { n:10112, title:'Fix mipmap generation for compressed texture formats',
+    opened:'24d ago', author:'quartzvale', aw:false,
+    assignee:null, court:'reviewer', courtNote:'no review yet', wait:'23d', waitCls:'bad' },
+  { n:9984, title:'Add WGSL const-assert diagnostics to the validator',
+    opened:'42d ago', author:'jmartin-dev', aw:true,
+    assignee:{ login:'cwfitzgerald', aw:true }, court:'reviewer', approved:true, wait:'12d', waitCls:'warn' },
+  { n:10098, title:'Rework suballocation in the Vulkan backend allocator',
+    opened:'18d ago', author:'lena-b', aw:false,
+    assignee:{ login:'erichdg', aw:true }, court:'reviewer', courtNote:'author replied', wait:'6d', waitCls:'warn' },
+  { n:10121, title:'Expose timestamp period on the adapter',
+    opened:'11h ago', author:'firstpr-sam', aw:false,
+    assignee:null, court:'reviewer', courtNote:'no review yet', wait:'11h', waitCls:'' },
+  { n:10071, title:'Implement occlusion query support on Metal',
+    opened:'21d ago', author:'nova-render', aw:false,
+    assignee:{ login:'cwfitzgerald', aw:true }, court:'author', courtNote:'changes requested', wait:'5d', waitCls:'' },
+];
+function avatarSpan(login, small) {
+  return `<span class="avatar${small ? ' sm' : ''}">${login.slice(0,2).toUpperCase()}</span>`;
+}
+function userSpan(login, hasWrite) {
+  return `<span class="user ${hasWrite ? 'write' : 'nowrite'}">${login}</span>`;
+}
+function rowHTML(p) {
+  const badge = p.approved ? '<span class="badge">approved</span>' : '';
+  const note = p.courtNote ? `<span class="sep">·</span><span>${p.courtNote}</span>` : '';
+  const assignee = p.assignee
+    ? `<span class="assignee">${avatarSpan(p.assignee.login)}${userSpan(p.assignee.login, p.assignee.aw)}</span>`
+    : '<span class="assignee none">unassigned</span>';
+  return `<div class="row">
+    <span class="type">${PR_ICON}</span>
+    <div class="main">
+      <a class="title" href="#">${p.title}</a>
+      <div class="meta"><span>#${p.n} opened ${p.opened} by</span><span class="byline">${avatarSpan(p.author, true)}${userSpan(p.author, p.aw)}</span>${note}</div>
+    </div>
+    <div class="rowside">
+      ${badge}
+      ${assignee}
+      <span class="court ${p.court}">${p.court}</span>
+    </div>
+    <span class="wclock ${p.waitCls}">${p.wait}</span>
+  </div>`;
+}
+document.getElementById('prlist').innerHTML = PRS.map(rowHTML).join('');
+
+/* ---------------- chart ---------------- */
+// 26 weekly samples: [week, p25, p50, p90, p95, p99, N PRs in court] — days.
+const WEEKS = [
+  ['Feb 23', 0.9, 2.1,  9.5, 13, 24, 41], ['Mar 2',  1.0, 2.4, 10.2, 14, 26, 44],
+  ['Mar 9',  0.8, 2.2, 11.0, 15, 28, 47], ['Mar 16', 1.2, 2.8, 11.8, 16, 30, 45],
+  ['Mar 23', 1.3, 3.1, 12.5, 17, 33, 49], ['Mar 30', 1.1, 2.9, 13.4, 18, 35, 52],
+  ['Apr 6',  1.4, 3.4, 14.1, 19, 36, 50], ['Apr 13', 1.2, 3.0, 12.8, 18, 38, 48],
+  ['Apr 20', 1.5, 3.6, 13.9, 19, 40, 53], ['Apr 27', 1.8, 4.2, 15.6, 21, 43, 57],
+  ['May 4',  2.0, 4.8, 17.2, 24, 47, 60], ['May 11', 2.4, 5.5, 19.8, 27, 52, 63],
+  ['May 18', 2.7, 6.1, 22.5, 30, 58, 66], ['May 25', 2.5, 5.7, 24.0, 32, 61, 62],
+  ['Jun 1',  2.2, 5.2, 21.6, 29, 63, 58], ['Jun 8',  1.9, 4.6, 19.3, 26, 60, 55],
+  ['Jun 15', 1.7, 4.1, 17.8, 24, 57, 52], ['Jun 22', 1.8, 4.4, 18.6, 25, 55, 54],
+  ['Jun 29', 1.6, 4.0, 16.9, 23, 52, 51], ['Jul 6',  1.5, 3.8, 16.2, 22, 50, 53],
+  ['Jul 13', 1.7, 4.3, 17.5, 23, 48, 56], ['Jul 20', 1.6, 4.1, 18.1, 24, 47, 58],
+  ['Jul 27', 1.8, 4.5, 18.9, 25, 49, 60], ['Aug 3',  1.7, 4.2, 18.4, 25, 51, 59],
+  ['Aug 10', 1.6, 4.0, 19.1, 26, 50, 61], ['Aug 17', 1.6, 4.0, 19.0, 25, 48, 61],
+];
+// Fixed color per percentile, whichever are visible.
+const SERIES = [
+  { key:'p25', idx:1, on:false },
+  { key:'p50', idx:2, on:true  },
+  { key:'p90', idx:3, on:false },
+  { key:'p95', idx:4, on:true  },
+  { key:'p99', idx:5, on:false },
+];
+SERIES[0].on = true; // defaults: p25, p50, p95
+const NIDX = 6;
+const W = 960, H = 240, ML = 36, MR = 74, MT = 12, MB = 26;
+const svg = document.getElementById('chart');
+const NS = 'http://www.w3.org/2000/svg';
+let ymax = 30, dots = {}, cmpline = null;
+let cmpIdx = WEEKS.length - 5, hoverIdx = null;
+
+function el(name, attrs, text) {
+  const e = document.createElementNS(NS, name);
+  for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
+  if (text != null) e.textContent = text;
+  svg.appendChild(e);
+  return e;
+}
+const xAt = i => ML + i * (W - ML - MR) / (WEEKS.length - 1);
+const yAt = v => MT + (1 - v / ymax) * (H - MT - MB);
+const visible = () => SERIES.filter(s => s.on);
+
+function render() {
+  svg.replaceChildren();
+  const vis = visible();
+  const peak = Math.max(1, ...vis.flatMap(s => WEEKS.map(w => w[s.idx])));
+  const step = peak <= 36 ? 10 : 20;
+  ymax = Math.max(step, Math.ceil(peak * 1.08 / step) * step);
+  for (let d = 0; d <= ymax; d += step) {
+    el('line', { class:'grid', x1:ML, x2:W - MR, y1:yAt(d), y2:yAt(d) });
+    el('text', { class:'axis', x:ML - 6, y:yAt(d) + 4, 'text-anchor':'end' }, d + 'd');
+  }
+  WEEKS.forEach(([lbl], i) => {
+    if (i % 4 === 0) el('text', { class:'axis', x:xAt(i), y:H - 8, 'text-anchor':'middle' }, lbl);
+  });
+  const last = WEEKS.length - 1;
+  for (const s of vis) {
+    const d = WEEKS.map((w, i) =>
+      `${i ? 'L' : 'M'}${xAt(i).toFixed(1)},${yAt(w[s.idx]).toFixed(1)}`).join('');
+    el('path', { d, fill:'none', stroke:`var(--chart-${s.key})`, 'stroke-width':2,
+      'stroke-linejoin':'round', 'stroke-linecap':'round' });
+  }
+  // end labels, pushed apart when lines converge
+  const lbls = vis.map(s => ({ s, y: yAt(WEEKS[last][s.idx]) + 4 }))
+    .sort((a, b) => b.y - a.y);
+  for (let i = 1; i < lbls.length; i++)
+    lbls[i].y = Math.min(lbls[i].y, lbls[i - 1].y - 12);
+  for (const { s, y } of lbls)
+    el('text', { class:'endlbl', fill:`var(--chart-${s.key})`, x:xAt(last) + 6, y },
+      `${s.key} ${fmtDays(WEEKS[last][s.idx])}`);
+  cmpline = el('line', { class:'cmpline', y1:MT, y2:H - MB });
+  dots = {};
+  for (const s of vis) dots[s.key] = el('circle', { r:4, fill:`var(--chart-${s.key})`,
+    stroke:'var(--canvas)', 'stroke-width':2, visibility:'hidden' });
+  const hit = el('rect', { x:ML, y:0, width:W - ML - MR, height:H, fill:'transparent' });
+  hit.addEventListener('mousemove', ev => {
+    hoverIdx = idxFromEvent(ev);
+    showAt(hoverIdx, ev.clientX);
+    refreshCmp();
+  });
+  hit.addEventListener('mouseleave', () => { hoverIdx = null; hideHover(); refreshCmp(); });
+  hit.addEventListener('click', ev => { cmpIdx = idxFromEvent(ev); refreshCmp(); });
+  refreshCmp();
+}
+
+const box = document.getElementById('chartbox');
+const tip = document.getElementById('tooltip');
+const foot = document.getElementById('chartfoot');
+function hideHover() {
+  tip.style.display = 'none';
+  for (const d of Object.values(dots)) d.setAttribute('visibility', 'hidden');
+}
+function agoLabel(i) {
+  const ago = WEEKS.length - 1 - i;
+  return ago === 0 ? 'this week' : `${ago}w ago`;
+}
+function refreshCmp() {
+  const i = hoverIdx ?? cmpIdx;
+  const x = xAt(i);
+  cmpline.setAttribute('x1', x);
+  cmpline.setAttribute('x2', x);
+  updateStats(i);
+  updateFoot();
+}
+function updateStats(i) {
+  const base = WEEKS[i], cur = WEEKS[WEEKS.length - 1];
+  const parts = [`<a href="#" class="cmplabel" title="Open this week's snapshot">vs week of ${base[0]} · ${agoLabel(i)}</a>`];
+  for (const s of SERIES) {
+    const d = cur[s.idx] - base[s.idx];
+    const up = d > 0.05, down = d < -0.05;
+    const delta = up || down ? `(${up ? '+' : '−'}${fmtDays(Math.abs(d))})` : '(±0d)';
+    parts.push(`<span><span class="sw" style="--pc:var(--chart-${s.key})"></span>${s.key} ` +
+      `<b>${fmtDays(cur[s.idx])}</b> <span class="delta ${up ? 'up' : down ? 'down' : ''}">${delta}</span></span>`);
+  }
+  document.getElementById('pctstats').innerHTML = parts.join('');
+}
+function updateFoot() {
+  if (hoverIdx !== null && hoverIdx !== cmpIdx) {
+    foot.innerHTML = `Previewing <span class="pin">week of ${WEEKS[hoverIdx][0]}</span> as the comparison — click to set it.`;
+  } else {
+    foot.innerHTML = `Deltas compare now with the dashed line — <span class="pin">week of ${WEEKS[cmpIdx][0]} · ${agoLabel(cmpIdx)}</span>. Hover to preview, click to move it.`;
+  }
+}
+function showAt(i, clientX) {
+  const w = WEEKS[i], x = xAt(i);
+  const parts = [];
+  for (const s of visible()) {
+    dots[s.key].setAttribute('cx', x);
+    dots[s.key].setAttribute('cy', yAt(w[s.idx]));
+    dots[s.key].setAttribute('visibility', 'visible');
+    parts.push(`${s.key} <b>${fmtDays(w[s.idx])}</b>`);
+  }
+  tip.innerHTML = `<div class="tt-date">Week of ${w[0]}</div>
+    <div class="tt-line">${parts.join(' · ')}</div>
+    <div class="tt-line"><b>${w[NIDX]}</b> PRs waiting for a reviewer</div>`;
+  tip.style.display = 'block';
+  const bw = box.getBoundingClientRect(), tw = tip.getBoundingClientRect().width;
+  const px = clientX === null ? (x / W) * bw.width : clientX - bw.left;
+  tip.style.left = Math.min(Math.max(px + 14, 0), bw.width - tw - 4) + 'px';
+  tip.style.top = '18px';
+}
+function idxFromEvent(ev) {
+  const r = svg.getBoundingClientRect();
+  const fx = (ev.clientX - r.left) / r.width * W;
+  return Math.max(0, Math.min(WEEKS.length - 1,
+    Math.round((fx - ML) / ((W - ML - MR) / (WEEKS.length - 1)))));
+}
+// percentile chips: fixed color per percentile, toggling visibility only
+const chips = document.getElementById('pctchips');
+for (const s of SERIES) {
+  const b = document.createElement('button');
+  b.className = 'btn';
+  b.style.setProperty('--pc', `var(--chart-${s.key})`);
+  b.setAttribute('aria-pressed', String(s.on));
+  b.innerHTML = `<span class="sw"></span>${s.key}`;
+  b.addEventListener('click', () => {
+    if (s.on && visible().length === 1) return;
+    s.on = !s.on;
+    b.setAttribute('aria-pressed', String(s.on));
+    render();
+  });
+  chips.appendChild(b);
+}
+render();
+
+// table view of the same data
+document.getElementById('tblwrap').innerHTML =
+  '<table><tr><th>Week</th><th>p25</th><th>p50</th><th>p90</th><th>p95</th><th>p99</th><th>PRs in court</th></tr>' +
+  WEEKS.map(w => `<tr><td>${w[0]}</td>${w.slice(1, 7).map(v => `<td>${v}</td>`).join('')}</tr>`).join('') +
+  '</table>';
+
+/* ---------------- narrow layout from measured width ---------------- */
+const NARROW_AT = 720, STATS_COLS_AT = 960;
+let force = 'auto';
+const page = document.getElementById('page');
+const stats = document.querySelector('.stats');
+function apply() {
+  const w = page.getBoundingClientRect().width;
+  const narrow = force === 'auto' ? w < NARROW_AT : force === 'narrow';
+  const cols = force === 'auto' ? w < STATS_COLS_AT : force === 'narrow';
+  page.classList.toggle('is-narrow', narrow);
+  stats.classList.toggle('is-cols', cols);
+  document.getElementById('measured').textContent =
+    `page measures ${Math.round(w)}px → ${narrow ? 'narrow' : 'wide'}, stats ${cols ? 'columns' : 'rows'}`;
+}
+new ResizeObserver(apply).observe(document.documentElement);
+new ResizeObserver(apply).observe(page);
+document.querySelectorAll('[data-force]').forEach(b => b.addEventListener('click', () => {
+  force = b.dataset.force;
+  document.querySelectorAll('[data-force]').forEach(o =>
+    o.setAttribute('aria-pressed', String(o === b)));
+  apply();
+}));
+apply();
+</script>
+</body>
+</html>

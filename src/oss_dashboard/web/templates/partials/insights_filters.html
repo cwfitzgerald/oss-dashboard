@@ -1,0 +1,80 @@
+{# The dashboard's grammar: dropdown selectors, axes AND, values within an axis
+   OR, and every choice a plain link, so a filter change is a navigation and the
+   URL is the whole state.
+
+   Every menu carries an id, so a swap that lands under an open one can put it
+   back open. #}
+<div class="filters">
+
+  {# The one axis that always carries a value, so its summary names it rather
+     than counting it. `all` ticks every state, which is what it means. #}
+  <details id="f-state" class="dd">
+    <summary class="btn">State: {{ insights_states_label(view) }} <span class="caret"></span></summary>
+    <div class="menu">
+      {% for value in INSIGHTS_STATES %}
+      <a class="mi{% if value in view.states %} on{% endif %}" href="?{{ insights_toggle_query(view, 'state', value.value) }}">{{ insights_state_label(value) }}</a>
+      {% endfor %}
+      <a class="mi{% if view.every_state %} on{% endif %}" href="?{{ insights_set_query(view, 'state', StateFilter.ALL.value) }}">{{ insights_state_label(StateFilter.ALL) }}</a>
+    </div>
+  </details>
+
+  <details id="f-for" class="dd">
+    <summary class="btn">Waiting for{% if view.waiting_for %} <span class="badge">{{ view.waiting_for|length }}</span>{% endif %} <span class="caret"></span></summary>
+    <div class="menu">
+      {% for value in Side %}
+      <a class="mi{% if value in view.waiting_for %} on{% endif %}" href="?{{ insights_toggle_query(view, 'for', value.value) }}">{{ value.value }}</a>
+      {% endfor %}
+      <a class="mi quiet" href="?{{ insights_set_query(view, 'for', none) }}">Any</a>
+    </div>
+  </details>
+
+  <details id="f-waiting" class="dd">
+    <summary class="btn">Waiting &gt;{% if view.waiting_longer_than %} <span class="badge">1</span>{% endif %} <span class="caret"></span></summary>
+    <div class="menu">
+      {% for label in INSIGHTS_WAITING_THRESHOLDS %}
+      <a class="mi{% if view.waiting_longer_than == INSIGHTS_WAITING_THRESHOLDS[label] %} on{% endif %}" href="?{{ insights_set_query(view, 'waiting', label) }}">{{ label }}</a>
+      {% endfor %}
+      <a class="mi quiet" href="?{{ insights_set_query(view, 'waiting', none) }}">Any</a>
+    </div>
+  </details>
+
+  <details id="f-author" class="dd">
+    <summary class="btn">Author{% if view.author_access %} <span class="badge">{{ view.author_access|length }}</span>{% endif %} <span class="caret"></span></summary>
+    <div class="menu">
+      <a class="mi{% if WriteFilter.WRITE in view.author_access %} on{% endif %}" href="?{{ insights_toggle_query(view, 'author', WriteFilter.WRITE.value) }}">Has write access</a>
+      <a class="mi{% if WriteFilter.NO_WRITE in view.author_access %} on{% endif %}" href="?{{ insights_toggle_query(view, 'author', WriteFilter.NO_WRITE.value) }}">Does not</a>
+      <a class="mi quiet" href="?{{ insights_set_query(view, 'author', none) }}">Any</a>
+    </div>
+  </details>
+
+  {# Only the logins the repository's own data names, so the menu can never
+     offer a filter that selects nothing. Unassigned is a value on this axis, so
+     one user or nobody is a filter a click can build. #}
+  <details id="f-assignee" class="dd">
+    <summary class="btn">Assignee{% if view.assignees %} <span class="badge">{{ view.assignees|length }}</span>{% endif %} <span class="caret"></span></summary>
+    <div class="menu">
+      <a class="mi{% if UNASSIGNED in view.assignees %} on{% endif %}" href="?{{ insights_toggle_query(view, 'assignee', UNASSIGNED) }}">Unassigned</a>
+      {% for login in assignee_logins %}
+      <a class="mi{% if login|lower in view.assignees %} on{% endif %}" href="?{{ insights_toggle_query(view, 'assignee', login) }}">{{ login }}</a>
+      {% endfor %}
+      <a class="mi quiet" href="?{{ insights_set_query(view, 'assignee', none) }}">Any</a>
+    </div>
+  </details>
+
+  <span class="spacer"></span>
+
+  <form method="get" class="search">
+    {{ insights_hidden_inputs(view, ('q',)) }}
+    <input type="search" name="q" value="{{ view.title_contains or '' }}" placeholder="Title contains…" aria-label="Title contains">
+  </form>
+
+  <details id="f-sort" class="dd keep">
+    <summary class="btn keep">Sort: {{ view.sort.value }} <span class="caret"></span></summary>
+    <div class="menu">
+      {% for key in InsightsSort %}
+      <a class="mi{% if view.sort == key %} on{% endif %}" href="?{{ insights_set_query(view, 'sort', none if key == InsightsSort.WAITING else key.value) }}">{{ key.value }}</a>
+      {% endfor %}
+    </div>
+  </details>
+
+</div>

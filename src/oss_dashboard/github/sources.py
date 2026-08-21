@@ -1,4 +1,4 @@
-"""The six sources a refresh fans out across.
+"""The seven sources a refresh fans out across.
 
 Each one answers the same question in a different way — *which items should be
 looked at* — and each returns triggers, not conclusions. A trigger names an item
@@ -38,9 +38,11 @@ from .translate import (
 
 __all__ = [
     "SEARCH_ASSIGNED",
+    "SEARCH_AUTHORED",
     "SEARCH_RESULT_CAP",
     "SEARCH_REVIEW_REQUESTED",
     "SOURCE_ASSIGNED",
+    "SOURCE_AUTHORED",
     "SOURCE_EXCLUSIVE_ISSUES",
     "SOURCE_EXCLUSIVE_PULLS",
     "SOURCE_ITEMS",
@@ -51,6 +53,7 @@ __all__ = [
     "SourceResult",
     "Trigger",
     "assigned_source",
+    "authored_source",
     "exclusive_issues_source",
     "exclusive_pulls_source",
     "merge_triggers",
@@ -64,11 +67,12 @@ SOURCE_EXCLUSIVE_ISSUES = "exclusive_issues"
 SOURCE_EXCLUSIVE_PULLS = "exclusive_pulls"
 SOURCE_ASSIGNED = "assigned"
 SOURCE_REVIEW_REQUESTED = "review_requested"
+SOURCE_AUTHORED = "authored"
 SOURCE_TRACKED = "tracked"
 
-#: Not one of the document's six: the batched state and timeline fetch that runs
-#: after the sources have named their items. It reports on the same channel so
-#: the log panel shows the second half of a refresh too.
+#: Not one of the document's seven: the batched state and timeline fetch that
+#: runs after the sources have named their items. It reports on the same channel
+#: so the log panel shows the second half of a refresh too.
 SOURCE_ITEMS = "items"
 
 SOURCE_NAMES: tuple[str, ...] = (
@@ -77,6 +81,7 @@ SOURCE_NAMES: tuple[str, ...] = (
     SOURCE_EXCLUSIVE_PULLS,
     SOURCE_ASSIGNED,
     SOURCE_REVIEW_REQUESTED,
+    SOURCE_AUTHORED,
     SOURCE_TRACKED,
 )
 
@@ -84,6 +89,7 @@ SOURCE_NAMES: tuple[str, ...] = (
 #: needs no `read:org` and sees requests aimed at teams I belong to.
 SEARCH_ASSIGNED = "assignee:@me is:open sort:updated-desc"
 SEARCH_REVIEW_REQUESTED = "review-requested:@me is:open is:pr sort:updated-desc"
+SEARCH_AUTHORED = "author:@me is:open is:pr sort:updated-desc"
 
 #: GitHub search never returns more than this, whatever `issueCount` says.
 SEARCH_RESULT_CAP = 1000
@@ -502,6 +508,10 @@ async def review_requested_source(client: GitHubClient) -> SourceResult:
     for trigger in result.triggers:
         trigger.review_requested_to_me = True
     return result
+
+
+async def authored_source(client: GitHubClient) -> SourceResult:
+    return await _search_source(client, SOURCE_AUTHORED, SEARCH_AUTHORED)
 
 
 async def _search_source(client: GitHubClient, name: str, query: str) -> SourceResult:

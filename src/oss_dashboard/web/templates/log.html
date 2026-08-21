@@ -2,19 +2,8 @@
 {% block title %}Log{% endblock %}
 
 {% block body %}
-  {# The run you are watching. It streams the same frames the dashboard panel
-     shows, and is replaced by the durable entry below when the run ends. #}
-  <div class="feed" id="live-wrap" hidden>
-    <div class="entry run live" id="live-run">
-      <div class="head">
-        <span class="live-dot"></span>
-        <span class="what">Refresh</span>
-        <span class="rest" id="live-rest">· running</span>
-      </div>
-      <div class="stream" id="live-stream"></div>
-    </div>
-  </div>
-
+  {# The run you are watching streams into the shared refresh panel above; the
+     durable entry replaces this feed when the run ends. #}
   <div class="feed" id="log-feed">
     {% include "partials/log_feed.html" %}
   </div>

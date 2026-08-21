@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from functools import cache
 from types import TracebackType
 from typing import Any, Protocol, Self
@@ -65,10 +66,16 @@ class NotFound(GitHubError):
 class RateLimit:
     remaining: int
     limit: int
+    #: When the budget goes back to `limit`. None where GitHub did not say.
+    reset_at: datetime | None = None
 
-    def as_payload(self) -> dict[str, int]:
+    def as_payload(self) -> dict[str, Any]:
         """The shape refresh progress messages carry."""
-        return {"remaining": self.remaining, "limit": self.limit}
+        return {
+            "remaining": self.remaining,
+            "limit": self.limit,
+            "reset_at": self.reset_at.isoformat() if self.reset_at else None,
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -260,7 +267,7 @@ class GitHubClient:
         """The most recent reading, GraphQL preferred since most calls are."""
         return self._graphql_rate_limit or self._rest_rate_limit
 
-    def rate_limit_payload(self) -> dict[str, int] | None:
+    def rate_limit_payload(self) -> dict[str, Any] | None:
         current = self.rate_limit
         return current.as_payload() if current is not None else None
 
@@ -331,7 +338,9 @@ class GitHubClient:
             return
         try:
             self._graphql_rate_limit = RateLimit(
-                remaining=int(raw["remaining"]), limit=int(raw["limit"])
+                remaining=int(raw["remaining"]),
+                limit=int(raw["limit"]),
+                reset_at=_reset_from_iso(raw.get("resetAt")),
             )
         except (KeyError, TypeError, ValueError):  # pragma: no cover - defensive
             return
@@ -343,10 +352,35 @@ class GitHubClient:
             return
         try:
             self._rest_rate_limit = RateLimit(
-                remaining=int(remaining), limit=int(limit)
+                remaining=int(remaining),
+                limit=int(limit),
+                reset_at=_reset_from_epoch(response.header("X-RateLimit-Reset")),
             )
         except ValueError:  # pragma: no cover - defensive
             return
+
+
+def _reset_from_iso(raw: object) -> datetime | None:
+    """GraphQL `resetAt`. A reading without one is still a reading."""
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        moment = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone(timezone.utc)
+
+
+def _reset_from_epoch(raw: str | None) -> datetime | None:
+    """The REST header, which is whole seconds since the epoch."""
+    if raw is None:
+        return None
+    try:
+        return datetime.fromtimestamp(int(raw), tz=timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return None
 
 
 def open_client(token: str, *, concurrency: int = MAX_CONCURRENCY) -> GitHubClient:

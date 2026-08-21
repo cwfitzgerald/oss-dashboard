@@ -33,6 +33,7 @@ __all__ = [
     "CONFIG_FILENAME",
     "DATABASE_FILENAME",
     "DEFAULT_HOST",
+    "DEFAULT_INSIGHTS_RATE_LIMIT_FLOOR",
     "DEFAULT_LOG_CLUSTER_WINDOW",
     "DEFAULT_PORT",
     "DEFAULT_PRIORITY_ID",
@@ -66,6 +67,9 @@ DEFAULT_PORT = 8112
 #: How close together two of my actions have to be for the Log page to show them
 #: as one entry. Ten minutes, as shipped.
 DEFAULT_LOG_CLUSTER_WINDOW = timedelta(minutes=10)
+
+#: The remaining rate-limit points an insights press stops at, as shipped.
+DEFAULT_INSIGHTS_RATE_LIMIT_FLOOR = 1000
 
 
 class ConfigError(Exception):
@@ -314,6 +318,12 @@ def _default_log_table() -> Any:
     return table
 
 
+def _default_insights_table() -> Any:
+    table = tomlkit.table()
+    table["rate_limit_floor"] = DEFAULT_INSIGHTS_RATE_LIMIT_FLOOR
+    return table
+
+
 # --- configuration -----------------------------------------------------------
 
 
@@ -392,6 +402,7 @@ class Config:
         doc["snooze"] = snooze
         doc["priorities"] = _default_priorities_table()
         doc["log"] = _default_log_table()
+        doc["insights"] = _default_insights_table()
         doc.add(tomlkit.nl())
         doc["repositories"] = tomlkit.aot()
         return doc
@@ -597,6 +608,34 @@ class Config:
         if value < 0:
             raise ConfigError("log.cluster_window_minutes cannot be negative")
         self._table("log")["cluster_window_minutes"] = value
+
+    # -- insights -------------------------------------------------------------
+
+    @property
+    def insights_rate_limit_floor(self) -> int:
+        """The remaining rate-limit points an insights press stops at.
+
+        Zero is a legal answer and means the press only stops when the limit is
+        spent. A negative or unreadable one is not: it would leave nothing for
+        the press to stop against.
+        """
+        raw = self._doc.get("insights", {}).get("rate_limit_floor")
+        if raw in (None, ""):
+            return DEFAULT_INSIGHTS_RATE_LIMIT_FLOOR
+        if isinstance(raw, bool) or not isinstance(raw, int):
+            raise ConfigError(
+                f"insights.rate_limit_floor must be a whole number of points; "
+                f"got {raw!r}"
+            )
+        if raw < 0:
+            raise ConfigError("insights.rate_limit_floor cannot be negative")
+        return int(raw)
+
+    def set_insights_rate_limit_floor(self, points: int) -> None:
+        value = int(points)
+        if value < 0:
+            raise ConfigError("insights.rate_limit_floor cannot be negative")
+        self._table("insights")["rate_limit_floor"] = value
 
     # -- priority levels ------------------------------------------------------
 
@@ -972,6 +1011,7 @@ class Config:
             ("priorities.levels", lambda: self.priority_levels),
             ("priorities.bot_logins", lambda: self.bot_logins),
             ("log.cluster_window_minutes", lambda: self.log_cluster_window),
+            ("insights.rate_limit_floor", lambda: self.insights_rate_limit_floor),
             ("repositories", lambda: self.repositories),
         )
         for label, probe in checks:

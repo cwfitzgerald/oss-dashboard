@@ -130,7 +130,7 @@ class RunOutcome:
     events_recorded: int = 0
     warnings: tuple[str, ...] = ()
     item_errors: tuple[str, ...] = ()
-    rate_limit: Mapping[str, int] | None = None
+    rate_limit: Mapping[str, Any] | None = None
     #: Set when the run could not do its job at all. Per-source and per-item
     #: failures live in `sources` and `item_errors` instead.
     error: str | None = None
@@ -303,13 +303,16 @@ def _sequence(raw: object) -> Sequence[Any]:
     return raw
 
 
-def _rate_limit(raw: object) -> dict[str, int] | None:
+def _rate_limit(raw: object) -> dict[str, Any] | None:
+    """A stored reading. Counts read back as numbers, instants as the text they
+    were written as; anything else is dropped."""
     if not isinstance(raw, Mapping):
         return None
-    out: dict[str, int] = {}
+    out: dict[str, Any] = {}
     for key, value in raw.items():
         try:
             out[str(key)] = int(value)
         except (TypeError, ValueError):
-            continue
+            if isinstance(value, str):
+                out[str(key)] = value
     return out or None

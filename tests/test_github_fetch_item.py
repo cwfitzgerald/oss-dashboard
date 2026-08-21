@@ -255,6 +255,78 @@ def test_a_client_this_call_built_is_closed_on_the_way_out(
     assert harness.transport.closed
 
 
+def _with_a_force_pushed_item(harness: Harness) -> None:
+    """The item, with a force push and a comment on its timeline."""
+    with_the_item(harness)
+    harness.transport.nodes[NODE_ID] = fake.pull_request(
+        7412,
+        node_id=NODE_ID,
+        owner=WGPU[0],
+        name=WGPU[1],
+        timeline=(
+            fake.comment("IC_1", author="someone", at="2026-03-01T09:00:00Z"),
+            fake.force_pushed("HRFP_1", at="2026-03-01T10:00:00Z"),
+        ),
+    )
+
+
+def test_a_single_fetch_asks_for_and_records_a_force_push(harness: Harness) -> None:
+    """A force push arrives in its own document, and the single-item path reads
+    that document like any other read does."""
+    _with_a_force_pushed_item(harness)
+    harness.add()
+
+    assert harness.fetch().ok
+    sent = [query for query, _ in harness.transport.graphql_calls]
+    assert any("HEAD_REF_FORCE_PUSHED_EVENT" in query for query in sent)
+    pushes = [
+        event
+        for event in harness.store.events_for(ITEM_ID)
+        if event.kind is EventKind.PUSHED
+    ]
+    assert [event.payload.get("force") for event in pushes] == [True]
+
+
+def _log(harness: Harness) -> list[tuple]:
+    """The item's log, less the in-tool actions, whose keys are
+    fresh uuids, and less the row numbers and the wall clock."""
+    return [
+        (
+            event.kind,
+            event.occurred_at,
+            event.natural_key,
+            event.actor,
+            event.by_me,
+            dict(event.payload),
+        )
+        for event in harness.store.events_for(ITEM_ID)
+        if event.kind.is_github
+    ]
+
+
+def test_a_single_fetch_records_what_a_refresh_would_have(
+    harness: Harness, tmp_path: Path
+) -> None:
+    """Which path read the item is not allowed to change the log either.
+
+    `fetch_item` is one trigger through the same batch fetch, so the pair fetch
+    covers it; this pins the answer against the refresh that reads the same data
+    and reaches the item through the tracked source instead.
+    """
+    _with_a_force_pushed_item(harness)
+    harness.add()
+    assert harness.fetch().ok
+
+    swept = Harness(tmp_path / "swept")
+    try:
+        _with_a_force_pushed_item(swept)
+        swept.add()
+        assert asyncio.run(run_refresh(swept.service, swept.client)).ok
+        assert _log(swept) == _log(harness)
+    finally:
+        swept.close()
+
+
 def test_an_abandoned_timeline_resumes_where_it_stopped(harness: Harness) -> None:
     """What was read is recorded, and the watermark moves to the end of it, so
     the next read asks for the tail rather than these pages over again. It never

@@ -24,14 +24,18 @@ from .bus import Bus
 from .config import (
     CONFIG_FILENAME,
     DATABASE_FILENAME,
+    DEFAULT_INSIGHTS_RATE_LIMIT_FLOOR,
     Config,
     ConfigError,
     data_dir,
 )
 from .github.doctor import format_report, run_doctor
 from .github.fetch_item import ItemFetchResult, fetch_item
+from .github.insights import InsightsRefreshResult, refresh_repository
 from .github.refresh import RefreshResult, run_refresh
 from .github.repo_check import RepoCheckResult, check_repository
+from .insights.models import PrState
+from .insights.store import InsightsStore
 from .routing import GitHubRef
 from .runs import RunCollector
 from .service import Service
@@ -117,7 +121,39 @@ def _serve() -> int:
         """The one caller of `check_repository`, reached only by adding a repo."""
         return await check_repository(owner, name)
 
-    app = create_app(service, refresh_fn, fetch_item_fn, check_repo_fn)
+    insights_store = InsightsStore(store)
+
+    async def insights_refresh_fn(owner: str, name: str) -> InsightsRefreshResult:
+        """The one caller of `refresh_repository`, reached only by its button.
+
+        The press reports itself over the bus, so nothing comes back for the web
+        layer to record: insights keeps its own per-repository record instead of
+        an entry on the Log. The assignees worth a permission lookup are the ones
+        already stored, which is what makes that lookup targeted; the press adds
+        the ones it walks itself.
+
+        The rate-limit floor is read from the service at press time, so a change
+        on the settings screen holds from the next press with no restart. A value
+        edited into the file by hand can be unreadable, and raising here would
+        leave the button spinning on a press that published nothing, so the
+        default stands in — the same reading the settings screen shows.
+        """
+        try:
+            rate_limit_floor = service.config.insights_rate_limit_floor
+        except ConfigError:
+            rate_limit_floor = DEFAULT_INSIGHTS_RATE_LIMIT_FLOOR
+        return await refresh_repository(
+            insights_store,
+            owner,
+            name,
+            bus=service.bus,
+            assignees_to_check=_stored_assignees(insights_store, f"{owner}/{name}"),
+            rate_limit_floor=rate_limit_floor,
+        )
+
+    app = create_app(
+        service, refresh_fn, fetch_item_fn, check_repo_fn, insights_refresh_fn
+    )
 
     print(f"oss-dashboard: http://{config.host}:{config.port}/  (data in {directory})")
     try:
@@ -125,6 +161,17 @@ def _serve() -> int:
     finally:
         store.close()
     return 0
+
+
+def _stored_assignees(insights_store: InsightsStore, repo: str) -> tuple[str, ...]:
+    """Every login assigned to an open pull request, once each. Reads the store."""
+    seen: dict[str, str] = {}
+    for pr in insights_store.prs(repo):
+        if pr.state is not PrState.OPEN:
+            continue
+        for login in pr.assignees:
+            seen.setdefault(login.lower(), login)
+    return tuple(seen.values())
 
 
 def _reconcile(service: Service) -> None:

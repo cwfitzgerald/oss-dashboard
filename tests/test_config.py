@@ -7,6 +7,7 @@ import pytest
 
 from oss_dashboard.config import (
     DEFAULT_HOST,
+    DEFAULT_INSIGHTS_RATE_LIMIT_FLOOR,
     DEFAULT_LOG_CLUSTER_WINDOW,
     DEFAULT_PORT,
     DEFAULT_PRIORITY_LEVELS,
@@ -478,6 +479,80 @@ def test_an_unusable_cluster_window_is_reported() -> None:
         with pytest.raises(ConfigError):
             config.log_cluster_window
         assert any("cluster_window" in problem for problem in config.validate())
+
+
+# --- the insights rate-limit floor --------------------------------------------
+
+
+def test_the_rate_limit_floor_defaults_to_a_thousand_points() -> None:
+    assert (
+        Config.from_string("").insights_rate_limit_floor
+        == DEFAULT_INSIGHTS_RATE_LIMIT_FLOOR
+    )
+    assert (
+        Config.defaults().insights_rate_limit_floor
+        == DEFAULT_INSIGHTS_RATE_LIMIT_FLOOR
+    )
+
+
+def test_the_rate_limit_floor_round_trips_through_the_file(tmp_path: Path) -> None:
+    path = tmp_path / "config.toml"
+    config = Config.defaults(path)
+    config.set_insights_rate_limit_floor(250)
+    config.save()
+
+    assert Config.load(path).insights_rate_limit_floor == 250
+    assert "rate_limit_floor = 250" in path.read_text(encoding="utf-8")
+
+
+def test_a_hand_written_rate_limit_floor_is_read_as_it_stands() -> None:
+    config = Config.from_string("[insights]\nrate_limit_floor = 5000\n")
+    assert config.insights_rate_limit_floor == 5000
+    assert config.validate() == []
+
+
+def test_a_hand_written_comment_survives_a_rate_limit_floor_write(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "config.toml"
+    path.write_text(
+        f"schema_version = {SCHEMA_VERSION}\n\n"
+        "# mine, by hand\n[insights]\nrate_limit_floor = 400\n",
+        encoding="utf-8",
+    )
+    config = Config.load(path)
+    config.set_insights_rate_limit_floor(600)
+    config.save()
+
+    written = path.read_text(encoding="utf-8")
+    assert "# mine, by hand" in written
+    assert "rate_limit_floor = 600" in written
+
+
+def test_a_zero_rate_limit_floor_is_allowed() -> None:
+    """The press spends the whole limit, which is a thing you might want."""
+    assert Config.from_string(
+        "[insights]\nrate_limit_floor = 0\n"
+    ).insights_rate_limit_floor == 0
+
+
+def test_an_unusable_rate_limit_floor_is_reported() -> None:
+    for text in (
+        '[insights]\nrate_limit_floor = "lots"\n',
+        "[insights]\nrate_limit_floor = -5\n",
+        "[insights]\nrate_limit_floor = 1.5\n",
+    ):
+        config = Config.from_string(text)
+        with pytest.raises(ConfigError):
+            config.insights_rate_limit_floor
+        assert any("rate_limit_floor" in problem for problem in config.validate())
+
+
+def test_a_negative_rate_limit_floor_cannot_be_written() -> None:
+    config = Config.defaults()
+    with pytest.raises(ConfigError):
+        config.set_insights_rate_limit_floor(-1)
+    assert config.insights_rate_limit_floor == DEFAULT_INSIGHTS_RATE_LIMIT_FLOOR
 
 
 def test_migrating_a_v2_file_writes_the_log_section() -> None:

@@ -1,0 +1,46 @@
+{% set pr = row.pr %}
+{% set waiting = row.waiting %}
+<div class="row" data-number="{{ pr.number }}">
+  <span class="type">
+    {% if pr.state == PrState.MERGED %}{{ icon("merged", "merged") }}
+    {% elif pr.state == PrState.CLOSED %}{{ icon("pr", "closed") }}
+    {% elif pr.is_draft %}{{ icon("draft", "draft") }}
+    {% else %}{{ icon("pr", "open") }}
+    {% endif %}
+  </span>
+  <div class="main">
+    <a class="title" href="https://github.com/{{ repo.full_name }}/pull/{{ pr.number }}" target="_blank" rel="noopener">{{ pr.title }}</a>
+    <div class="meta">
+      <span>#{{ pr.number }} opened {{ format_days(now - pr.created_at) }} ago by</span>
+      <span class="byline">
+        {% set face = avatar_url(pr.author) %}
+        {% if face %}<img class="avatar sm" src="{{ face }}" alt="" loading="lazy">{% endif %}
+        <span class="user {{ write_class(row.author_write) }}">{{ pr.author or "unknown" }}</span>
+      </span>
+      {% if waiting.note %}<span class="sep">·</span><span>{{ waiting.note.value }}</span>{% endif %}
+    </div>
+  </div>
+  <div class="rowside">
+    {% if waiting.approved %}<span class="approved">approved</span>{% endif %}
+    {% if row.assignees %}
+      {% for login, can_write in row.assignees %}
+      <span class="assignee">
+        {% set face = avatar_url(login) %}
+        {% if face %}<img class="avatar" src="{{ face }}" alt="" loading="lazy">{% endif %}
+        <span class="user {{ write_class(can_write) }}">{{ login }}</span>
+      </span>
+      {% endfor %}
+    {% else %}
+    <span class="assignee none">unassigned</span>
+    {% endif %}
+    {% if waiting.waiting_for %}<span class="court {{ waiting.waiting_for.value }}">{{ waiting.waiting_for.value }}</span>{% endif %}
+  </div>
+  {# A closed or merged row keeps its history: `row.clock` is then the total it
+     waited for a reviewer over its life, and it is uncoloured, because that
+     neglect is now over. The sort reads the same clock. #}
+  {% if pr.state == PrState.MERGED or pr.state == PrState.CLOSED %}
+  <span class="wclock">{{ format_days(row.clock) }}</span>
+  {% else %}
+  <span class="wclock {{ insights_wait_tier(row.clock, waiting.waiting_for) }}">{{ format_days(row.clock) }}</span>
+  {% endif %}
+</div>

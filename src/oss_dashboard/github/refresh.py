@@ -14,7 +14,7 @@ Shape of a run:
    document says a missing token or one without `notifications` fails the whole
    refresh loudly rather than skipping a source quietly.
 2. Ask who the viewer is, once. Every `by_me` in the run is decided against it.
-3. Fan the six sources out in parallel, each producing triggers — items to look
+3. Fan the seven sources out in parallel, each producing triggers — items to look
    at — and the watermark it earned.
 4. Fetch state and timeline for every triggered item, in batches, and record
    each item's events as its batch lands. Items update incrementally; nothing
@@ -29,9 +29,10 @@ nothing. Nothing here writes to the log directly.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
+from typing import Any
 
 from ..bus import Message
 from ..events import Event, EventKind, ItemType, utcnow
@@ -48,13 +49,14 @@ from .fetch_state import (
     item_type_key,
 )
 from .queries import (
+    FORCE_PUSHES,
     RESOLVE_ITEM,
     TIMELINE_ISSUES,
-    TIMELINE_PAGE_SIZE,
     TIMELINE_PULL_REQUESTS,
 )
 from .sources import (
     SOURCE_ASSIGNED,
+    SOURCE_AUTHORED,
     SOURCE_EXCLUSIVE_ISSUES,
     SOURCE_EXCLUSIVE_PULLS,
     SOURCE_ITEMS,
@@ -64,6 +66,7 @@ from .sources import (
     SourceResult,
     Trigger,
     assigned_source,
+    authored_source,
     exclusive_issues_source,
     exclusive_pulls_source,
     merge_triggers,
@@ -80,12 +83,12 @@ from .translate import (
     parse_item_node,
     team_mention_event,
     team_reviewer_slug,
+    timeline_moment,
     unattributed_team_request,
 )
 
 __all__ = [
     "NODES_BATCH_SIZE",
-    "TIMELINE_BATCH_BUDGET",
     "FetchedBatch",
     "FetchedItem",
     "RefreshResult",
@@ -93,28 +96,50 @@ __all__ = [
     "fetch_batch",
     "open_session",
     "record_item",
+    "remember_rate_limit",
     "resolve_trigger",
     "run_refresh",
 ]
 
-#: How many timeline entries one query may ask GitHub for, across every node in
-#: it. Measured against the live API, not documented by it: a `nodes(ids:)`
-#: query whose nodes hold more than roughly 1080 timeline entries between them
-#: comes back with some of those entries simply absent. Not truncated at the
-#: end — dropped from the middle, so what is left interleaves with what is gone,
-#: and `pageInfo.hasNextPage` is false, `totalCount` is unchanged and no error
-#: is raised. Nothing in the response says it happened, so nothing downstream
-#: can notice; the watermark then moves past entries this tool never saw and
-#: buries them for good. Staying under the budget is the only defence there is.
+#: Items one `nodes(ids:)` document asks for. Measured against the live API,
+#: which documents none of this.
 #:
-#: Measured on the same node, varying only the rest of the batch: 1061 entries
-#: in one query came back whole, 1083 came back five entries short.
-TIMELINE_BATCH_BUDGET = 1000
-
-#: `nodes(ids:)` accepts up to 100 ids. This is far fewer, because one query's
-#: worth of timeline pages has to fit inside `TIMELINE_BATCH_BUDGET` whatever
-#: the items in it turn out to hold.
-NODES_BATCH_SIZE = TIMELINE_BATCH_BUDGET // TIMELINE_PAGE_SIZE
+#: Asking a many-node document for `HEAD_REF_FORCE_PUSHED_EVENT` alongside other
+#: types makes GitHub silently drop state-event types from every node in it —
+#: merges, closes and reopens among them, all or nothing per node and type.
+#: Nothing in the answer admits to it: no error, `hasNextPage` false on a
+#: truncated connection, and `totalCount` the unfiltered timeline total. There
+#: is no tripwire to build, and a watermark that moves past entries never seen
+#: buries them for good.
+#:
+#: The defence is the split, not the omission. `TIMELINE_PULL_REQUESTS` asks for
+#: everything but force pushes and `FORCE_PUSHES` asks for those alone, both
+#: over the same ids and the same window, and the two halves are folded together
+#: before anything reads them — so the log records what one whole document used
+#: to, and nothing about it depends on how the items were chunked.
+#:
+#: There are two regimes, and every size below names the one that governs it.
+#:
+#: A document that selects force pushes truncates, and where it starts depends
+#: on the document, so no single count bounds them all: the old wide shape —
+#: force pushes beside everything else — came back whole at 1061 asked entries
+#: and short from 1083, and the narrow force-push-only shape came back whole at
+#: 334 and short from 373. A document that selects no force pushes has never
+#: been measured lossy: that shape was whole at 10 nodes, whole at 20, and whole
+#: over 2000 asked entries.
+#:
+#: This batch size feeds both halves of the pair, so both bounds apply to it,
+#: and the counts are of entries asked for rather than of nodes:
+#:
+#: * the main document selects no force pushes, so the clean regime bounds it —
+#:   `NODES_BATCH_SIZE` × `TIMELINE_PAGE_SIZE` = 1000, inside the 2000 measured
+#:   whole;
+#: * the companion selects force pushes alone, so the narrow bracket bounds it —
+#:   `NODES_BATCH_SIZE` × `FORCE_PUSH_PAGE_SIZE` = 250, inside the 334.
+#:
+#: Both products are asserted in the tests, because raising either page size
+#: reintroduces mid-timeline truncation that nothing in the answer admits to.
+NODES_BATCH_SIZE = 10
 
 #: How far one item's timeline is followed past its batched first page, in one
 #: refresh. A budget per run, not a limit on the item: the timeline pages
@@ -149,7 +174,7 @@ class RefreshResult:
     events_recorded: int = 0
     warnings: tuple[str, ...] = ()
     item_errors: tuple[str, ...] = ()
-    rate_limit: Mapping[str, int] | None = None
+    rate_limit: Mapping[str, Any] | None = None
     #: Set when the refresh could not run at all. Per-source and per-item
     #: failures are reported in `sources` and `item_errors` instead.
     error: str | None = None
@@ -202,7 +227,7 @@ async def run_refresh(
     concurrency: int = MAX_CONCURRENCY,
     collector: RunCollector | None = None,
 ) -> RefreshResult:
-    """Fetch everything the six sources name and record what changed.
+    """Fetch everything the seven sources name and record what changed.
 
     Pass `github` to reuse a client (and to test without a network); leave it
     out and one is built from a freshly resolved token and closed on the way
@@ -265,6 +290,9 @@ async def run_refresh(
                 SOURCE_REVIEW_REQUESTED,
                 lambda: review_requested_source(client),
                 client,
+            ),
+            reporter.run_source(
+                SOURCE_AUTHORED, lambda: authored_source(client), client
             ),
             reporter.run_source(
                 SOURCE_TRACKED, lambda: _tracked(service), client
@@ -341,6 +369,7 @@ async def run_refresh(
     finished_at = utcnow()
     events_recorded = service.store.event_count() - events_before
     rate_limit = client.rate_limit_payload()
+    remember_rate_limit(service, client)
 
     if fatal is not None:
         reporter.publish("refresh_error", detail=fatal, rate_limit=rate_limit)
@@ -392,6 +421,19 @@ async def open_session(
         raise
 
 
+def remember_rate_limit(service: Service, client: GitHubClient) -> None:
+    """Store the last reading this fetch saw, so the top bar has one to show.
+
+    A fetch that observed nothing leaves the stored reading alone: it is the
+    newest one anything knows, and no request is sent to improve on it.
+    """
+    observed = client.rate_limit
+    if observed is not None:
+        service.store.record_rate_limit(
+            observed.remaining, observed.limit, observed.reset_at
+        )
+
+
 # --- progress ----------------------------------------------------------------
 
 
@@ -408,7 +450,7 @@ class _Reporter:
         source: str | None = None,
         detail: str = "",
         count: int | None = None,
-        rate_limit: Mapping[str, int] | None = None,
+        rate_limit: Mapping[str, Any] | None = None,
     ) -> None:
         bus = self._service.bus
         if bus is None:
@@ -484,9 +526,18 @@ class FetchedItem:
     #: Why the timeline walk gave up, or None when it read to the end. What was
     #: read is still recorded, and the watermark moves to the end of it.
     abandoned: str | None = None
-    #: True when the timeline came back filtered by a `since`, which is what
-    #: decides how a commit's date is read. See `translate._pushed_at`.
+    #: True when this item has been read before, so its own watermark is where
+    #: its unrecorded history starts. Decided per item, from that item's own
+    #: watermark, never from the batch: a batch carries one `since`, and letting
+    #: a batch-mate's full read speak for this item would make the bytes written
+    #: to the log depend on how the items were chunked. What it decides is how a
+    #: commit's date is read. See `translate._pushed_at`.
     windowed: bool = False
+    #: True when the force-push half of a pull request's read never arrived. Half
+    #: a window is not a window: the force pushes belong among the entries that
+    #: came with them, so nothing here may move the watermark and the whole
+    #: window is asked for again. `abandoned` carries the reason.
+    unpaired: bool = False
 
 
 @dataclass(slots=True)
@@ -704,9 +755,24 @@ async def fetch_batch(
     item_type: ItemType,
     fetch_state: FetchState,
 ) -> FetchedBatch:
+    """Read state and timeline for one batch of items of one type.
+
+    A pull request's timeline arrives in two halves — see `NODES_BATCH_SIZE` —
+    and both are read here, for the same ids and the same window, so that
+    everything downstream sees one timeline and cannot tell there were two
+    documents. One id or ten makes no difference to any of it.
+
+    The batch's `since` shapes the query and nothing else. What each item
+    records against is its own watermark, read here per item, because the batch
+    an item happened to be read in may not change what lands in the log.
+    """
     query = TIMELINE_PULL_REQUESTS if item_type is ItemType.PR else TIMELINE_ISSUES
     by_node_id = {trigger.node_id: trigger for trigger in batch if trigger.node_id}
-    since = _batch_since(batch, fetch_state)
+    watermarks = {
+        trigger.item_id: fetch_state.get_time(item_timeline_since_key(trigger.item_id))
+        for trigger in batch
+    }
+    since = _query_since(watermarks.values())
 
     data = await client.graphql(
         query,
@@ -729,7 +795,7 @@ async def fetch_batch(
             trigger=trigger,
             snapshot=snapshot,
             timeline=list(timeline),
-            windowed=since is not None,
+            windowed=watermarks.get(trigger.item_id) is not None,
         )
         await _follow_timeline(client, query, snapshot, since, page_info, entry)
         fetched.items.append(entry)
@@ -738,17 +804,178 @@ async def fetch_batch(
         for node_id, trigger in by_node_id.items()
         if node_id not in answered
     ]
+    if item_type is ItemType.PR:
+        await _pair_force_pushes(client, fetched.items, since)
     return fetched
 
 
-def _batch_since(
-    batch: Sequence[Trigger], fetch_state: FetchState
-) -> datetime | None:
-    """The oldest watermark in the batch, or None when any item has never been
-    fetched — which is the full-history backfill, deliberately uncapped."""
+async def _pair_force_pushes(
+    client: GitHubClient, items: Sequence[FetchedItem], since: datetime | None
+) -> None:
+    """Read the force pushes of every pull request the main half answered for.
+
+    The other half of the same read: same ids, same window, folded into the same
+    timeline. An item whose half did not arrive is held back whole rather than
+    recorded without it — a force push is the only evidence there is that a push
+    was mine when the commit behind it carries an address my account does not
+    know, and a delete-only force push leaves no commit at all.
+    """
+    by_node_id = {entry.snapshot.node_id: entry for entry in items}
+    if not by_node_id:
+        return
+    try:
+        data = await client.graphql(
+            FORCE_PUSHES,
+            {"ids": list(by_node_id), "since": since.isoformat() if since else None},
+        )
+    except Exception as exc:  # noqa: BLE001 - a held item, not a lost batch
+        for entry in items:
+            _defer(
+                entry,
+                f"force pushes failed: {type(exc).__name__}: {describe_error(exc)}",
+            )
+        return
+
+    answered: set[str] = set()
+    for node in data.get("nodes") or []:
+        if not isinstance(node, Mapping):
+            continue
+        node_id = node.get("id")
+        entry = by_node_id.get(node_id) if isinstance(node_id, str) else None
+        if entry is None:
+            continue
+        answered.add(node_id)
+        page, page_info = _timeline_page(node)
+        found = list(page)
+        error = await _follow_force_pushes(client, node_id, since, page_info, found)
+        entry.timeline = _folded(entry.timeline, _inside_the_read(found, entry))
+        if error is not None:
+            _defer(entry, error)
+    for node_id, entry in by_node_id.items():
+        if node_id not in answered:
+            _defer(entry, "GitHub did not return this item's force pushes")
+
+
+async def _follow_force_pushes(
+    client: GitHubClient,
+    node_id: str,
+    since: datetime | None,
+    page_info: Mapping[str, object],
+    found: list[Mapping[str, object]],
+) -> str | None:
+    """Page one item's force pushes past the batched first page.
+
+    Rare: a window holding more than `FORCE_PUSH_PAGE_SIZE` of them is a busy
+    rebase. The same document does the paging, so the cursor is spent under the
+    filter it was minted under. Returns why it stopped short, or None.
+    """
+    pages = 0
+    while page_info.get("hasNextPage"):
+        pages += 1
+        cursor = page_info.get("endCursor")
+        if not isinstance(cursor, str) or not cursor:
+            return "force pushes promised a next page but named no cursor"
+        if pages > _TIMELINE_MAX_PAGES:
+            return (
+                f"force pushes stopped after {_TIMELINE_MAX_PAGES} pages "
+                "with more to read"
+            )
+        try:
+            data = await client.graphql(
+                FORCE_PUSHES,
+                {
+                    "ids": [node_id],
+                    "since": since.isoformat() if since else None,
+                    "cursor": cursor,
+                },
+            )
+        except Exception as exc:  # noqa: BLE001 - a held item, not a lost page
+            return (
+                f"force push page {pages} failed: "
+                f"{type(exc).__name__}: {describe_error(exc)}"
+            )
+        nodes = data.get("nodes") or []
+        node = nodes[0] if nodes and isinstance(nodes[0], Mapping) else None
+        if node is None:
+            return "force push page did not come back with the item"
+        page, page_info = _timeline_page(node)
+        found.extend(page)
+    return None
+
+
+def _inside_the_read(
+    found: Sequence[Mapping[str, object]], entry: FetchedItem
+) -> list[Mapping[str, object]]:
+    """The force pushes that fall inside the stretch the main half really read.
+
+    The two halves page independently, so a main half that gave up part way
+    covers less of the window than its companion does. Keeping a force push past
+    that point would move the watermark beyond entries of other types this read
+    never saw. It is left for the next refresh instead, which is what happens to
+    everything else past the resume point.
+    """
+    if entry.abandoned is None:
+        return list(found)
+    limit = newest_timeline_moment(entry.timeline)
+    if limit is None:
+        return []
+    return [
+        node
+        for node in found
+        if (at := timeline_moment(node)) is not None and at <= limit
+    ]
+
+
+def _defer(entry: FetchedItem, reason: str) -> None:
+    """Hold one item back for the next refresh, whole window and all.
+
+    Rides the machinery an abandoned walk already has: `abandoned` is what says
+    the shortfall out loud and what holds a closed item's source watermarks back
+    so something names it again. `unpaired` is the part an abandoned walk does
+    not need — its window is contiguous from the start, and this one is not.
+
+    Both reasons are kept when the walk had already given up: the pair came
+    apart as well, and reporting only the first hides half of why this item is
+    being read again.
+    """
+    entry.unpaired = True
+    entry.abandoned = (
+        reason if entry.abandoned is None else f"{entry.abandoned}; {reason}"
+    )
+
+
+def _folded(
+    entries: Sequence[Mapping[str, object]], extra: Sequence[Mapping[str, object]]
+) -> list[Mapping[str, object]]:
+    """Two reads of one window as the one connection would have returned them.
+
+    A stable merge on each entry's own moment, so entries that were already
+    there keep their relative order: the timeline is read in order, and one
+    thing in it — whether a team-routed review request has been seen before its
+    removal — depends on what came earlier.
+
+    Sorted whether or not the companion found anything, so the order the reader
+    sees never depends on whether this pull request happened to be force pushed.
+    """
+    epoch = datetime.min.replace(tzinfo=timezone.utc)
+    combined = [*entries, *extra]
+    return sorted(combined, key=lambda node: timeline_moment(node) or epoch)
+
+
+def _query_since(watermarks: Iterable[datetime | None]) -> datetime | None:
+    """The `since` one batched document is sent, or None for a full read.
+
+    The oldest watermark in the batch, and None as soon as one item has never
+    been fetched — that item needs its whole history, which is the full-history
+    backfill and is deliberately uncapped.
+
+    This shapes the query alone. Reading further back than an item needs costs
+    queries and records nothing new, because a re-seen event has the same natural
+    key; deciding what an item *writes* from this value would instead make the
+    log depend on the batch. See `FetchedItem.windowed`.
+    """
     oldest: datetime | None = None
-    for trigger in batch:
-        stored = fetch_state.get_time(item_timeline_since_key(trigger.item_id))
+    for stored in watermarks:
         if stored is None:
             return None
         if oldest is None or stored < oldest:
@@ -778,8 +1005,10 @@ async def _follow_timeline(
     """Page one item's timeline when a batched first page did not cover it.
 
     A batch shares one cursor, so anything past the first page is fetched for
-    that single node. `totalCount` ignores the item-type filter, so `pageInfo`
-    is the only thing worth believing.
+    that single node — with the document the cursor came from, because a cursor
+    names a position in one filtered connection and means nothing in another.
+    `totalCount` ignores the item-type filter, so `pageInfo` is the only thing
+    worth believing.
 
     Every way of stopping short of the last page is recorded on `entry`,
     including a page that failed outright: the events read so far are still
@@ -835,7 +1064,9 @@ def record_item(
 
     The timeline events come first so a close or merge that knows who did it
     survives deduplication against the state-derived fallback for the same
-    instant.
+    instant. That ordering only settles one read; across reads the log decides,
+    and the first row under a key keeps it — so a read that stopped short of the
+    close moment withholds the fallback entirely. See `_close_is_settled`.
 
     The watermark is what says which window the next fetch asks for, so it stops
     short of anything this window saw but could not decide. A team-routed review
@@ -862,7 +1093,11 @@ def record_item(
             windowed=entry.windowed,
         )
     )
-    events.extend(events_from_snapshot(snapshot, viewer))
+    events.extend(
+        events_from_snapshot(
+            snapshot, viewer, close_from_state=_close_is_settled(entry)
+        )
+    )
     events.extend(
         team_mention_event(identity, mention)
         for mention in entry.trigger.team_mentions
@@ -875,6 +1110,13 @@ def record_item(
     since_key = item_timeline_since_key(identity.item_id)
     fetch_state.set(item_node_id_key(identity.item_id), snapshot.node_id)
     fetch_state.set(item_type_key(identity.item_id), snapshot.item_type.value)
+
+    if entry.unpaired:
+        # Half the window came back, so no instant in it is a resume point: the
+        # force pushes that belong among these entries were never read, and
+        # anything the watermark stepped over would be buried. The window is
+        # asked for again whole, and what was read stands.
+        return
 
     read_to = (
         snapshot.updated_at
@@ -893,6 +1135,35 @@ def record_item(
     if previous is not None and read_to <= previous:
         return
     fetch_state.set_time(since_key, read_to)
+
+
+def _close_is_settled(entry: FetchedItem) -> bool:
+    """Whether this read may fall back on the item's own close or merge field.
+
+    The fallback names no actor, and it shares the natural key of the timeline
+    event that does. Writing it first takes the key for good, and `by_me` then
+    stays false on a close that was mine — which is the one thing that would have
+    settled every answerable reason on the item.
+
+    A read that reached the end of its window may fall back. Either the timeline
+    carried the close, in which case the attributed row is already ahead of the
+    fallback and wins, or it did not: the close is older than the window and
+    already recorded, or the item's timeline never carried one at all. That last
+    case is the only thing recording it.
+
+    A read that gave up short of the close moment may not. The attributed event
+    is in the stretch this read never got to, and it is still coming: the item
+    stays derived open, so the tracked source names it on the next press, and
+    that press reads the tail. A closed item's abandoned walk also holds the
+    source watermarks back, so nothing steps over it either.
+    """
+    if entry.abandoned is None:
+        return True
+    moment = entry.snapshot.merged_at or entry.snapshot.closed_at
+    if moment is None:
+        return True
+    read_to = newest_timeline_moment(entry.timeline)
+    return read_to is not None and read_to >= moment
 
 
 def _team_requests_seen(service: Service, item_id: str) -> set[str]:

@@ -1,0 +1,119 @@
+{# The whole view, and the whole fragment a swap replaces. Every control here is
+   built from the URL the server parsed, so an in-place move — a week, a range,
+   the way back out of a snapshot — rewrites all of them at once and none is
+   left answering for the URL the page was loaded with. #}
+<div class="repohead">
+  <details class="dd" id="insights-repos">
+    <summary class="select">{{ repo.full_name }} <span class="caret"></span></summary>
+    <div class="menu">
+      {% for candidate in repositories %}
+      <a class="mi{% if candidate.full_name == repo.full_name %} on{% endif %}" href="?{{ insights_set_query(view, 'repo', candidate.full_name|lower) }}">{{ candidate.full_name }}</a>
+      {% endfor %}
+    </div>
+  </details>
+  <button class="btn primary" type="button" id="insights-refresh" data-repo="{{ repo.full_name }}"{% if not insights_refresh_available %} data-unavailable="1"{% endif %}>Refresh repository</button>
+  <span class="fetched">{{ pr_count }} PR{{ "" if pr_count == 1 else "s" }} tracked · last refreshed {{ format_stamp(last_refreshed) if last_refreshed else "never" }}</span>
+</div>
+
+{# Three frames on the same stored timeline. Switching recomputes and fetches
+   nothing, which is why these are plain links. #}
+<div class="rulebar">
+  <span>Response rule:</span>
+  <span class="seg" id="insights-rule">
+    <a href="?{{ insights_set_query(view, 'rule', None) }}" aria-pressed="{{ 'true' if view.rule == Rule.ASSIGNEE else 'false' }}">Assignees</a>
+    <a href="?{{ insights_set_query(view, 'rule', Rule.WRITE.value) }}" aria-pressed="{{ 'true' if view.rule == Rule.WRITE else 'false' }}">Write access</a>
+    <a href="?{{ insights_set_query(view, 'rule', Rule.REVIEWS.value) }}" aria-pressed="{{ 'true' if view.rule == Rule.REVIEWS else 'false' }}">Reviews only</a>
+  </span>
+  <span>recomputed locally — no fetch</span>
+</div>
+
+{% if no_push_access %}
+<div class="notice warn" id="insights-no-push">
+  This token has no push access to {{ repo.full_name }}, so write-access colours
+  rest on <code>authorAssociation</code> alone and are approximate.
+</div>
+{% endif %}
+
+{# Push access and nothing cached: the lookups have not landed yet, and the
+   colours are as approximate as they are without the access. #}
+{% if no_permissions %}
+<div class="notice warn" id="insights-no-perms">
+  No permission lookups are cached for {{ repo.full_name }} yet, so write-access
+  colours rest on <code>authorAssociation</code> alone and are approximate
+  — a refresh fills them.
+</div>
+{% endif %}
+
+{% if insights_unreadable %}
+<div class="notice quiet" id="insights-unreadable">
+  {{ insights_unreadable }} pull request{{ "" if insights_unreadable == 1 else "s" }}
+  skipped for want of a whole timeline — a refresh retries them.
+</div>
+{% endif %}
+
+{% include "partials/insights_filters.html" %}
+
+{% include "partials/insights_list.html" %}
+
+<div class="chartcard">
+  <div class="chead">
+    <h3>Waiting for a reviewer, weekly</h3>
+    <span class="sub">every ready PR waiting on a reviewer that week</span>
+    <div class="pctchips" id="pctchips">
+      {% for q in PERCENTILES %}
+      <button class="btn" type="button" data-pct="{{ q }}" style="--pc:var(--chart-p{{ q }})" aria-pressed="{{ 'true' if q in view.percentiles else 'false' }}"><span class="sw"></span>p{{ q }}</button>
+      {% endfor %}
+    </div>
+  </div>
+  {# The window the chart draws, and the way out of one week's snapshot. Both
+     are links, so the URL stays the whole state and both work without a
+     script; the script turns them into in-place changes of the window. A
+     dragged window has no chip of its own, so it gets one with a way to
+     clear it. #}
+  <div class="chrange">
+    <span class="seg" id="rangeseg">
+      {% for key, label in INSIGHTS_RANGE_WINDOWS.items() %}
+      <a data-range="{{ key }}" href="?{{ insights_set_query(view, 'range', key) }}" aria-pressed="{{ 'true' if view.chart_range == key else 'false' }}">{{ label }}</a>
+      {% endfor %}
+      <a data-range="" href="?{{ insights_set_query(view, 'range', none) }}" aria-pressed="{{ 'true' if chart_range_all else 'false' }}">All</a>
+      {% if chart_range_custom %}
+      <a class="custom" id="rangecustom" data-range="" title="{{ view.chart_range }}" href="?{{ insights_set_query(view, 'range', none) }}" aria-pressed="true">custom<span class="x">&times;</span></a>
+      {% endif %}
+    </span>
+    {# The y-axis, the same kind of control as the window beside it: a link the
+       server presses, so the chart is mounted on the scale the URL names. #}
+    <span class="seg" id="scaleseg">
+      <a data-scale="" href="?{{ insights_set_query(view, 'scale', none) }}" aria-pressed="{{ 'true' if view.chart_scale == ChartScale.ASINH else 'false' }}">Asinh</a>
+      <a data-scale="{{ ChartScale.LINEAR.value }}" href="?{{ insights_set_query(view, 'scale', ChartScale.LINEAR.value) }}" aria-pressed="{{ 'true' if view.chart_scale == ChartScale.LINEAR else 'false' }}">Linear</a>
+    </span>
+    <a class="btn weekbtn" id="insights-weekbtn" href="?{{ insights_set_query(view, 'week', none) }}"{% if not view.snapshot_week %} hidden{% endif %}>Back to now</a>
+  </div>
+  <div class="chartbox" id="chartbox">
+    <div id="insights-chart" role="img" aria-label="{{ chart_label }}"></div>
+    <div class="tooltip" id="insights-tooltip"></div>
+  </div>
+  <div class="chartfoot" id="chartfoot"></div>
+  {# The same data as the chart, and the same weeks: server-rendered, so it is
+     there when the library is not. #}
+  <details class="astable"><summary>As table</summary>
+    <table>
+      <caption>{{ chart_label }}</caption>
+      <tr>
+        <th scope="col">Week</th>
+        {% for q in PERCENTILES %}
+        <th scope="col">p{{ q }}</th>
+        {% endfor %}
+        <th scope="col">PRs waiting</th>
+      </tr>
+      {% for week in chart_table %}
+      <tr>
+        <td>{{ week.label }}</td>
+        {% for cell in week.cells %}
+        <td>{{ cell }}</td>
+        {% endfor %}
+        <td>{{ week.count }}</td>
+      </tr>
+      {% endfor %}
+    </table>
+  </details>
+</div>

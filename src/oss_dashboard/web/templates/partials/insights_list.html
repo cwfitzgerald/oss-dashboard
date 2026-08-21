@@ -1,0 +1,64 @@
+{# The list leads the page; the stat block below it is the synthesis. Both are in
+   this one fragment, because a press that lands rows moves both. #}
+<div id="insights-list">
+{% if snapshot %}
+<div class="histmark">
+  <b>History.</b> The list as the week of {{ snapshot.label }} left it — every PR
+  open at any point that week, each wearing the longest wait it reached then,
+  PRs closed since included.
+  <a class="backnow" href="?{{ insights_set_query(view, 'week', none) }}">Back to now</a>
+</div>
+<div class="list">
+  <div class="listhead">
+    <span class="cnt" aria-current="true"><b>{{ snapshot.rows|length }}</b> open that week</span>
+  </div>
+  {% for row in snapshot.rows %}{% include "partials/insights_snapshot_row.html" %}{% endfor %}
+  {% if not snapshot.rows %}<div class="empty">Nothing matches these filters.</div>{% endif %}
+</div>
+{% else %}
+<div class="list">
+  {# Numbers as doors: each count is the filter that would select it, and only
+     the one the view is standing on is bold. #}
+  <div class="listhead">
+    {% for key, number, label in [
+      ('ready', counts.open, 'ready'),
+      ('reviewer', counts.reviewer, 'waiting for reviewer'),
+      ('approved', counts.approved, 'approved'),
+      ('drafts', counts.drafts, 'drafts')] %}
+    {% set here = insights_shortcut_active(view, key) %}
+    <a class="cnt" href="?{{ insights_shortcut_query(view, key) }}"{% if here %} aria-current="true"{% endif %}>{% if here %}<b>{{ number }}</b>{% else %}<span class="num">{{ number }}</span>{% endif %} {{ label }}</a>
+    {% endfor %}
+  </div>
+  {% for row in rows %}{% include "partials/insights_row.html" %}{% endfor %}
+  {% if not rows %}<div class="empty">Nothing matches these filters.</div>{% endif %}
+</div>
+{% endif %}
+
+{# Bold numbers, no boxes. Both rows stand in fixed slots, so a moving
+   comparison changes numbers and never positions. The percentile row is
+   rendered here and rewritten in place by the chart's script while a hover
+   previews another baseline. #}
+<div class="stats" id="insights-stats">
+  <div class="statrow" id="genstats">
+    <span class="st-open"><b>{{ counts.open }}</b> open + {{ counts.drafts }} drafts</span>
+    <span class="st-rev"><b>{{ counts.reviewer }}</b> waiting for reviewer ({{ counts.reviewer_share }}%)</span>
+    <span class="st-appr"><b>{{ counts.approved }}</b> approved unmerged{% if counts.oldest_approved %}, oldest {{ format_days(counts.oldest_approved) }}{% endif %}</span>
+  </div>
+  <div class="statrow" id="pctstats">
+    {% if pct_stats %}
+    <a href="?{{ pct_stats.href }}" class="cmplabel" title="Open this week's snapshot">vs week of {{ pct_stats.label }} · {{ pct_stats.ago }}</a>
+    {% for entry in pct_stats.entries %}
+    <span><span class="sw" style="--pc:var(--chart-{{ entry.key }})"></span>{{ entry.key }} <b>{{ entry.now }}</b>{% if entry.delta %} <span class="delta {{ entry.delta_class }}">{{ entry.delta }}</span>{% endif %}</span>
+    {% endfor %}
+    {% endif %}
+  </div>
+</div>
+
+{# The chart and the percentile row read this, and both belong to the same read
+   as the counts above, so it travels inside the fragment: a press that lands
+   rows lands new weeks with them and the block is never two generations.
+
+   Raw text, never markup: a script element decodes no entities, so the payload
+   goes in as JSON with only the three closing characters escaped. #}
+<script type="application/json" id="insights-weeks">{{ weeks_json|safe }}</script>
+</div>

@@ -53,6 +53,7 @@ __all__ = [
     "reviewer_name",
     "team_mention_event",
     "team_reviewer_slug",
+    "timeline_moment",
     "unattributed_team_request",
 ]
 
@@ -366,12 +367,21 @@ def _requested(raw: object, typename: str) -> tuple[str, ...]:
     return tuple(out)
 
 
-def events_from_snapshot(snapshot: ItemSnapshot, viewer: str) -> list[Event]:
+def events_from_snapshot(
+    snapshot: ItemSnapshot, viewer: str, *, close_from_state: bool = True
+) -> list[Event]:
     """State-derived events: creation, current metadata, and close or merge.
 
     The metadata event keys off the item's `updatedAt`, so an unchanged item
     contributes nothing on the next refresh and a retitled one contributes one
     new row.
+
+    The close and merge here name no actor — the item's own fields do not say
+    who did it — and they share the natural key of the timeline events that do.
+    The first row under a key is the one that stays, so `close_from_state` is
+    False when the read behind this snapshot stopped short of the close moment:
+    the attributed event is still ahead of the next read, and an unattributed row
+    now would take that key from it for good. See `refresh.record_item`.
     """
     identity = snapshot.identity
     events: list[Event] = []
@@ -413,6 +423,9 @@ def events_from_snapshot(snapshot: ItemSnapshot, viewer: str) -> list[Event]:
                 },
             )
         )
+
+    if not close_from_state:
+        return events
 
     if snapshot.merged_at is not None:
         events.append(
@@ -495,8 +508,9 @@ def events_from_timeline(
     target me: the evaluator does not filter, so anything emitted here becomes a
     reason the item is on my list.
 
-    `windowed` says this timeline came back filtered by a `since`, which is what
-    decides when a commit happened. See `_pushed_at`.
+    `windowed` says this item has been read before, so its unrecorded history
+    starts at its own watermark. That is what decides when a commit happened.
+    See `_pushed_at`.
 
     Team-routed review requests are the hard case, because the timeline never
     says which team is mine. `review_request_attributed` — something else in
@@ -692,6 +706,17 @@ def events_from_timeline(
                 )
 
             case "ClosedEvent" | "MergedEvent" | "ReopenedEvent":
+                # Keyed on the item and the instant, not on the timeline node, so
+                # this attributed close and the state-derived one for the same
+                # close are one row.
+                #
+                # Residual, accepted: a close, a reopen and a second close inside
+                # one second give the two closes one key, and the second is
+                # dropped, so the item reads as reopened until something moves it
+                # again. GitHub timestamps are whole seconds and the keys of rows
+                # already written may not change, so nothing short of a new key
+                # fixes it and a new key would split every close in the log from
+                # its state-derived twin.
                 if at is None:
                     continue
                 kind = {
@@ -725,15 +750,21 @@ def _pushed_at(
     done I pressed on Wednesday, so the item never comes back — the trigger is
     lost silently and no later refresh recovers it.
 
-    A full read has nothing better to offer and every commit is genuinely old,
-    so the commit date stands. A windowed read is different: the window is the
-    range this tool had not read yet, so a commit in it landed inside the
-    window, and the item's `updatedAt` is the one timestamp in the response that
-    cannot be earlier than that. The commit date is kept when it is later still,
-    which is only clock skew. Over-dating a stale commit shows the item too
-    early rather than not at all, which is the safe direction; a commit already
-    in the log keeps the date it was first recorded with, because its natural
-    key is unchanged and the append is dropped.
+    A first read has nothing better to offer and every commit is genuinely old,
+    so the commit date stands. A later read is different: everything before the
+    item's own watermark is already in the log, so a commit this read is seeing
+    for the first time landed after that watermark, and the item's `updatedAt` is
+    the one timestamp in the response that cannot be earlier than that. The
+    commit date is kept when it is later still, which is only clock skew.
+    Over-dating a stale commit shows the item too early rather than not at all,
+    which is the safe direction; a commit already in the log keeps the date it
+    was first recorded with, because its natural key is unchanged and the append
+    is dropped.
+
+    That holds however far back the read reached. A batch shares one `since` and
+    can be sent further back than this item needs, but the extra stretch is
+    stretch already recorded, so the only commits this decides for are the new
+    ones — which is why `windowed` is the item's own history and not the batch's.
     """
     if not windowed or snapshot.updated_at is None:
         return committed
@@ -819,16 +850,29 @@ def unattributed_team_request(
     return oldest
 
 
+def timeline_moment(node: Mapping[str, object]) -> datetime | None:
+    """One entry's own place in the timeline.
+
+    The coordinate system `timelineItems(since:)` filters on: `createdAt` for an
+    event, the commit date for a commit. Also the order the connection returns
+    entries in, which is what lets two reads of the same window be folded back
+    into one.
+    """
+    commit = node.get("commit")
+    at = parse_timestamp(node.get("createdAt"))
+    if at is None and isinstance(commit, Mapping):
+        at = parse_timestamp(commit.get("committedDate"))
+    return at
+
+
 def newest_timeline_moment(
     nodes: Iterable[Mapping[str, object]],
 ) -> datetime | None:
     """The latest instant any entry in this window carries.
 
-    Read in the coordinate system `timelineItems(since:)` filters on, which is
-    the entry's own place in the timeline: `createdAt` for an event, the commit
-    date for a commit. That is what makes it a resume point — a walk that gave up
-    part way has read everything up to here, and asking for this instant again is
-    what the next refresh does with it.
+    That is what makes it a resume point — a walk that gave up part way has read
+    everything up to here, and asking for this instant again is what the next
+    refresh does with it.
 
     None for a window that held nothing.
     """
@@ -836,10 +880,7 @@ def newest_timeline_moment(
     for node in nodes:
         if not isinstance(node, Mapping):
             continue
-        commit = node.get("commit")
-        at = parse_timestamp(node.get("createdAt"))
-        if at is None and isinstance(commit, Mapping):
-            at = parse_timestamp(commit.get("committedDate"))
+        at = timeline_moment(node)
         if at is not None and (newest is None or at > newest):
             newest = at
     return newest

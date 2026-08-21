@@ -12,7 +12,11 @@ enums, so the two shapes are spelled out separately rather than parameterised.
 from __future__ import annotations
 
 __all__ = [
+    "FORCE_PUSHES",
+    "FORCE_PUSH_ITEM_TYPES",
+    "FORCE_PUSH_PAGE_SIZE",
     "ISSUE_TIMELINE_ITEM_TYPES",
+    "PULL_REQUEST_BATCH_ITEM_TYPES",
     "PULL_REQUEST_TIMELINE_ITEM_TYPES",
     "REPOSITORY_EXISTS",
     "REPO_ISSUES",
@@ -26,12 +30,25 @@ __all__ = [
     "VIEWER",
 ]
 
-#: Timeline entries one item's connection asks for per page. Read together with
-#: `refresh.NODES_BATCH_SIZE`: the product of the two is what one query can ask
-#: GitHub to return, and that product is what has to stay inside a budget.
+#: Timeline entries one item's connection asks for per page. `NODES_BATCH_SIZE`
+#: items share the main document, so this multiplies into the entries it asks
+#: for: 1000, inside the 2000 a document that selects no force pushes was
+#: measured whole over. Raising this without moving that bound reintroduces
+#: mid-timeline truncation; see `refresh.NODES_BATCH_SIZE`.
 TIMELINE_PAGE_SIZE = 100
 
-_RATE_LIMIT = "rateLimit { remaining limit }"
+#: Force pushes one page of the companion document carries. That document
+#: selects force pushes, so the narrow bracket bounds it — whole at 334 asked
+#: entries, short from 373 — and a whole batch of these pages is 250, inside it.
+#: See `refresh.NODES_BATCH_SIZE`.
+FORCE_PUSH_PAGE_SIZE = 25
+
+#: What the companion document asks for, alone.
+FORCE_PUSH_ITEM_TYPES = ("HEAD_REF_FORCE_PUSHED_EVENT",)
+
+#: `resetAt` rides along so the top bar can say when the budget comes back, and
+#: can return to the full limit on its own once that instant has passed.
+_RATE_LIMIT = "rateLimit { remaining limit resetAt }"
 
 _REPOSITORY = "repository { name owner { login } }"
 
@@ -75,6 +92,9 @@ _ISSUE_FIELDS = f"""
     assignees(first: 10) {{ nodes {{ login }} }}
 """
 
+#: Everything a pull request's timeline is read for. No document asks for all of
+#: it: the two below split it between them and the reader folds them back
+#: together, so this is the completeness statement they are checked against.
 #: `totalCount` on a filtered timeline connection ignores the filters, so
 #: pagination follows `pageInfo` and nothing else.
 PULL_REQUEST_TIMELINE_ITEM_TYPES = (
@@ -92,6 +112,15 @@ PULL_REQUEST_TIMELINE_ITEM_TYPES = (
     "REOPENED_EVENT",
 )
 
+#: What the main document asks for: the same, less force pushes. Asking for
+#: those alongside anything else costs a many-node document entries it does not
+#: admit to dropping. See `refresh.NODES_BATCH_SIZE`.
+PULL_REQUEST_BATCH_ITEM_TYPES = tuple(
+    kind
+    for kind in PULL_REQUEST_TIMELINE_ITEM_TYPES
+    if kind not in FORCE_PUSH_ITEM_TYPES
+)
+
 ISSUE_TIMELINE_ITEM_TYPES = (
     "ISSUE_COMMENT",
     "ASSIGNED_EVENT",
@@ -101,7 +130,7 @@ ISSUE_TIMELINE_ITEM_TYPES = (
     "REOPENED_EVENT",
 )
 
-_PULL_REQUEST_TIMELINE_NODE = f"""
+_PULL_REQUEST_BATCH_TIMELINE_NODE = f"""
         __typename
         ... on IssueComment {{ id createdAt author {{ login }} }}
         ... on PullRequestReview {{
@@ -132,10 +161,16 @@ _PULL_REQUEST_TIMELINE_NODE = f"""
           assignee {{ __typename ... on User {{ login }} }}
         }}
         ... on MentionedEvent {{ id createdAt actor {{ login }} }}
-        ... on HeadRefForcePushedEvent {{ id createdAt actor {{ login }} }}
         ... on ClosedEvent {{ id createdAt actor {{ login }} }}
         ... on MergedEvent {{ id createdAt actor {{ login }} }}
         ... on ReopenedEvent {{ id createdAt actor {{ login }} }}
+"""
+
+#: The force-push fragment goes with the force-push item type: a document that
+#: cannot return one has no use for it, and only the companion can.
+_FORCE_PUSH_ONLY_NODE = """
+        __typename
+        ... on HeadRefForcePushedEvent { id createdAt actor { login } }
 """
 
 _ISSUE_TIMELINE_NODE = """
@@ -260,6 +295,12 @@ query($owner: String!, $name: String!, $number: Int!) {{
 """
 
 
+#: The main half of one or more pull requests' timelines, asked for by node id.
+#: Everything but the force pushes, which `FORCE_PUSHES` asks for separately;
+#: `refresh.NODES_BATCH_SIZE` says why they cannot ride along. One id or ten,
+#: this is the document — the filter a cursor was minted under is the filter it
+#: has to be spent under, and one document for every arity is what makes that
+#: true without a rule to remember.
 TIMELINE_PULL_REQUESTS = f"""
 query($ids: [ID!]!, $since: DateTime, $cursor: String) {{
   {_RATE_LIMIT}
@@ -271,10 +312,39 @@ query($ids: [ID!]!, $since: DateTime, $cursor: String) {{
         first: {TIMELINE_PAGE_SIZE}
         since: $since
         after: $cursor
-        itemTypes: [{", ".join(PULL_REQUEST_TIMELINE_ITEM_TYPES)}]
+        itemTypes: [{", ".join(PULL_REQUEST_BATCH_ITEM_TYPES)}]
       ) {{
         pageInfo {{ hasNextPage endCursor }}
-        nodes {{ {_PULL_REQUEST_TIMELINE_NODE} }}
+        nodes {{ {_PULL_REQUEST_BATCH_TIMELINE_NODE} }}
+      }}
+    }}
+  }}
+}}
+"""
+
+
+#: The other half: the force pushes of the same pull requests, over the same
+#: window, asked for by themselves. Read for every id `TIMELINE_PULL_REQUESTS`
+#: was asked for, and folded into the same timeline before anything reads it, so
+#: what is recorded does not depend on which document carried what.
+#:
+#: `id` comes back because the answer is matched to the item by node id; the
+#: item's own fields came with the main half and are not asked for twice.
+FORCE_PUSHES = f"""
+query($ids: [ID!]!, $since: DateTime, $cursor: String) {{
+  {_RATE_LIMIT}
+  nodes(ids: $ids) {{
+    __typename
+    ... on PullRequest {{
+      id
+      timelineItems(
+        first: {FORCE_PUSH_PAGE_SIZE}
+        since: $since
+        after: $cursor
+        itemTypes: [{", ".join(FORCE_PUSH_ITEM_TYPES)}]
+      ) {{
+        pageInfo {{ hasNextPage endCursor }}
+        nodes {{ {_FORCE_PUSH_ONLY_NODE} }}
       }}
     }}
   }}

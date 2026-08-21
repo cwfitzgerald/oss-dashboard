@@ -1,16 +1,12 @@
-// Everything the server cannot do on its own: the SSE stream, the modals, the
-// live "resolves to" line, and the narrow-layout measurement. No framework, no
-// build step, no polling.
+// The SSE stream, the modals, and the narrow-layout measurement. No
+// framework, no build step, no polling.
 
 (() => {
   const $ = (sel, root = document) => root.querySelector(sel);
-  // The wrapper outlives the fragment inside it, which is replaced whole when
-  // the stream reopens, so `list` is re-read rather than captured once.
   const listWrap = $('#list-wrap');
   let list = $('#list');
 
   // ---------- narrow layout -------------------------------------------------
-  // Measured from the list itself, not the viewport, so a split pane behaves.
   const NARROW_AT = 720;
   function measure() {
     if (!list) return;
@@ -23,10 +19,8 @@
   }
 
   // ---------- collapsed groups ----------------------------------------------
-  // Which sections are collapsed is the browser's, not the URL's, so a
-  // bookmarked filter stays a filter. The key is the grouping axis plus the
-  // group's own identifier, so "Triage" collapsed under priority says nothing
-  // about a repository of the same name.
+  // Key includes the grouping axis, so same-named groups under different axes
+  // don't collide.
   const COLLAPSED_KEY = 'oss-dashboard:collapsed-groups';
 
   function collapsedSet() {
@@ -78,10 +72,7 @@
 
   restoreCollapsed();
 
-  // A link from the Log names one row, and the browser scrolls to it on its
-  // own. The one case it cannot is a row inside a section this browser has
-  // folded away: open that section and scroll there instead. The stored
-  // collapsed set is left alone — this is a visit, not a choice.
+  // A visit does not persist to the collapsed-set storage.
   function revealTarget(scroll = true) {
     if (!list || !window.location.hash) return;
     const row = document.getElementById(decodeURIComponent(window.location.hash.slice(1)));
@@ -97,9 +88,8 @@
   revealTarget();
   window.addEventListener('hashchange', revealTarget);
 
-  // The list as the server has it now. The stream carries no ids and the bus
-  // keeps no history, so a connection that dropped cannot be replayed — re-read
-  // the same fragment the page was rendered with instead.
+  // The bus keeps no history, so a dropped connection re-reads this fragment
+  // instead of replaying.
   async function relist() {
     if (!listWrap) return;
     const res = await fetch('/list' + window.location.search, {
@@ -139,7 +129,6 @@
     if (action === 'dismiss') { closeModal(); return; }
     if (action === 'pick-preset') { pickPreset(trigger); return; }
     if (action === 'remove-priority') {
-      // Removing a level asks first, and says how many items point at it.
       await openModal(
         '/settings/priorities/confirm-remove?id=' + encodeURIComponent(trigger.dataset.priorityId)
       );
@@ -167,8 +156,6 @@
         await remind({ item_id: itemId, ...pickedTime(trigger) });
         break;
       case 'both':
-        // One instant, both actions: quiet until it, a guaranteed return at it.
-        // The reminder route writes the pair, so the two land together.
         await remind({ item_id: itemId, ...pickedTime(trigger), also_snooze: '1' });
         break;
       case 'cancel-reminder':
@@ -184,8 +171,6 @@
     }
   });
 
-  // A rejected snooze — a wake time already in the past, a preset that is gone —
-  // says so where the page already speaks, rather than failing silently.
   async function snooze(fields) {
     const res = await post('/items/snooze', fields);
     if (res.ok) {
@@ -198,10 +183,6 @@
   }
 
   // ---------- time menus ----------------------------------------------------
-  // In both menus a preset and the explicit date-time only pick a time; the two
-  // buttons at the bottom are what apply it. Neither can be pressed until
-  // something is picked, so there is no "apply what exactly?" case to define.
-
   function pickPreset(button) {
     const menu = button.closest('.menu');
     if (!menu) return;
@@ -213,7 +194,6 @@
     armApply(menu);
   }
 
-  // The explicit date and time is the other way to pick, so it clears a preset.
   document.addEventListener('input', (event) => {
     const at = event.target.closest('[data-pick-at]');
     if (!at) return;
@@ -265,9 +245,8 @@
       const res = await post('/add', { text: input.value });
       const data = await res.json().catch(() => ({}));
       if (res.ok) {
-        // The item is added either way. `add_error` says its fetch fell short and
-        // `add_note` that the row cannot show here, so the field clears and the
-        // remark stays under it.
+        // The item is added either way: add_error means its fetch fell short,
+        // add_note means the row can't show here.
         input.value = '';
         if (data.add_error) renderResolved({ kind: 'error', message: data.add_error });
         else if (data.add_note) renderResolved({ kind: 'note', message: data.add_note });
@@ -278,8 +257,6 @@
     }
   });
 
-  // The title opens GitHub in a new tab and the modal here at the same time, so
-  // the action is already in front of you when you come back.
   document.addEventListener('click', (event) => {
     const title = event.target.closest('[data-open-item]');
     if (!title) return;
@@ -320,14 +297,11 @@
   }, true);
 
   // ---------- dropdown menus ------------------------------------------------
-  // A row lives inside the list, and the modal scrolls its own body, so an
-  // absolutely positioned menu is clipped by one or the other. Pin the open one
-  // to the viewport instead, and clamp it so it is fully on screen either way.
+  // Absolute positioning is clipped by the list or the modal's own scroll
+  // container; pin the open menu to the viewport instead.
   const MENU_GAP = 4;
   const MENU_EDGE = 8;
-  // On a short viewport a long preset list fits neither above nor below. Take
-  // the roomier side and scroll the menu rather than letting its last entry sit
-  // off screen where nothing can reach it.
+  // Minimum height to leave a scrollable menu when neither side has room.
   const MENU_MIN = 96;
 
   function pin(dd) {
@@ -394,7 +368,6 @@
     if (!resolved) return;
     if (!data || data.kind === 'empty') { resolved.textContent = ''; return; }
     if (data.kind === 'error' || data.kind === 'note') {
-      // The message already names the tied candidates; do not repeat them.
       resolved.innerHTML = '<span class="' + (data.kind === 'note' ? 'warn' : 'bad') + '"></span>';
       resolved.firstChild.textContent = data.message;
       return;
@@ -419,46 +392,665 @@
     });
   }
 
+  // ---------- insights ------------------------------------------------------
+  const insightsPage = $('#insights-page');
+  const insightsRepo = insightsPage ? insightsPage.dataset.repo : null;
+  // The column gap of the percentile row, which its own width has to pay for.
+  const STATS_GAP = 14;
+  // The mounted chart, or null while this page has no weeks.
+  let chart = null;
+  // Whether a press is in flight, which the swapped-in button has to be told.
+  let insightsBusy = false;
+
+  // The stat block cuts over at the width where the percentile row would wrap,
+  // which is what the row is wide enough for and not a fixed number: a
+  // percentile more or a longer number moves that width. Every slot holds its
+  // width in both layouts, so the answer cannot flap between them.
+  function statsWantColumns(block) {
+    const row = block.querySelector('#pctstats');
+    if (!row || !row.children.length) return false;
+    let need = -STATS_GAP;
+    for (const part of row.children) {
+      need += part.getBoundingClientRect().width + STATS_GAP;
+    }
+    return need > block.getBoundingClientRect().width;
+  }
+
+  function measureInsights() {
+    if (!insightsPage) return;
+    insightsPage.classList.toggle(
+      'is-narrow', insightsPage.getBoundingClientRect().width < NARROW_AT);
+    const stats = $('#insights-stats');
+    if (stats) stats.classList.toggle('is-cols', statsWantColumns(stats));
+  }
+  if (insightsPage) {
+    new ResizeObserver(measureInsights).observe(document.documentElement);
+    new ResizeObserver(measureInsights).observe(insightsPage);
+    measureInsights();
+  }
+
+  const RELIST_GAP = 2000;
+  let lastRelist = 0;
+  // Two quick moves are two fetches, and they can land out of order. Only the
+  // newest may write the DOM, so a slow first answer cannot bury a fast second
+  // one and leave the list saying one week and the URL another.
+  let relistGen = 0;
+
+  // The whole view is one fragment: the repository controls, the rule toggle,
+  // the notices, the filters, the list, the stat block and the chart card. The
+  // server renders every one of them from this URL, so a swap is all an
+  // in-place move has to do and no control is left behind on an older view.
+  async function insightsRelist(force) {
+    if (!insightsPage) return;
+    const when = Date.now();
+    if (!force && when - lastRelist < RELIST_GAP) return;
+    lastRelist = when;
+    const gen = ++relistGen;
+    const res = await fetch('/insights/list' + window.location.search, {
+      headers: { accept: 'text/html' },
+      cache: 'no-store',
+    });
+    if (!res.ok || gen !== relistGen) return;
+    const html = await res.text();
+    if (gen !== relistGen) return;
+    const held = holdInteraction();
+    insightsPage.innerHTML = html;
+    held();
+    setInsightsBusy(insightsBusy);
+    measureInsights();
+    mountChart();
+  }
+
+  // A swap replaces the controls along with the rows, so what the person was
+  // holding when it landed is put back: the menu that stood open, and the field
+  // being typed in with its text and its caret.
+  function holdInteraction() {
+    const open = insightsPage.querySelector('details.dd[open]');
+    const openId = open ? open.id : '';
+    const field = document.activeElement;
+    const typing = field && field.tagName === 'INPUT' && insightsPage.contains(field)
+      ? { name: field.name, value: field.value, at: field.selectionStart }
+      : null;
+    return () => {
+      const again = openId ? document.getElementById(openId) : null;
+      if (again) again.open = true;
+      if (!typing) return;
+      const back = insightsPage.querySelector('input[name="' + typing.name + '"]');
+      if (!back) return;
+      back.value = typing.value;
+      back.focus();
+      back.setSelectionRange(typing.at, typing.at);
+    };
+  }
+
+  // The button is inside the fragment, so the run it belongs to is what says
+  // whether it is busy, not the markup that happened to land.
+  function setInsightsBusy(busy) {
+    insightsBusy = busy;
+    const button = $('#insights-refresh');
+    if (!button) return;
+    button.disabled = busy;
+    button.classList.toggle('busy', busy);
+  }
+
+  async function pressInsights(button) {
+    if (button.dataset.unavailable) {
+      logLine('The insights refresh is not available: no GitHub integration is wired up.', 'err');
+      return;
+    }
+    if (button.disabled) return;
+    setInsightsBusy(true);
+    const res = await post('/insights/refresh', { repo: button.dataset.repo });
+    const data = await res.json().catch(() => ({}));
+    if (data.status === 'started') {
+      logLine('Refresh of ' + button.dataset.repo + ' started.');
+    } else {
+      logLine(data.detail || 'That refresh could not start.', 'err');
+      setInsightsBusy(false);
+    }
+  }
+
+  // ---------- insights time navigation --------------------------------------
+  // A range chip, a clicked week, the way back out of one and the baseline
+  // label are the same kind of move: they change which stretch of time is on
+  // screen, so they change it where it stands rather than reloading the page
+  // under the pointer. The URL still carries the whole state, so each one is a
+  // real link underneath and the query it names is the server's own.
+  const IN_PLACE = 'a[data-range], a[data-scale], #insights-weekbtn, a.cmplabel, a.backnow';
+
+  function searchNow() {
+    return new URL(window.location.href).searchParams;
+  }
+
+  function queryHref(params) {
+    const search = params.toString();
+    return window.location.pathname + (search ? '?' + search : '');
+  }
+
+  // Only a dragged window needs building here: every other window is a chip the
+  // server rendered, with its own href.
+  function withRange(value) {
+    const params = searchNow();
+    params.delete('range');
+    if (value) params.append('range', value);
+    return params;
+  }
+
+  function plainClick(event) {
+    return !(event.metaKey || event.ctrlKey || event.shiftKey || event.altKey ||
+      event.button);
+  }
+
+  // Parameter order is not state, so the same axes in another order is the same
+  // view.
+  function sameQuery(params) {
+    const flat = (p) => [...p.entries()].map(
+      ([key, value]) => key + '=' + value).sort().join('&');
+    return flat(params) === flat(searchNow());
+  }
+
+  function goInPlace(params) {
+    // The view already on screen is not a move: pressing the chip that is
+    // already pressed leaves the history where it is.
+    if (sameQuery(params)) return;
+    history.pushState(null, '', queryHref(params));
+    insightsRelist(true);
+  }
+
+  // Every control lives inside the fragment a swap replaces, so the listener is
+  // on the page element that stays and each link carries its own target query.
+  if (insightsPage) {
+    insightsPage.addEventListener('click', (event) => {
+      const press = event.target.closest('#insights-refresh');
+      if (press) { pressInsights(press); return; }
+      const pct = event.target.closest('[data-pct]');
+      if (pct) { if (chart) chart.toggle(pct); return; }
+      const move = event.target.closest(IN_PLACE);
+      if (!move || !plainClick(event)) return;
+      event.preventDefault();
+      goInPlace(new URL(move.href, window.location.href).searchParams);
+    });
+    window.addEventListener('popstate', () => insightsRelist(true));
+  }
+
+  // ---------- insights chart ------------------------------------------------
+  // The weekly distribution of reviewer waits, drawn with the vendored uPlot.
+  // Percentile lines never cross, so vertical order matches value order.
+  // y-axis is asinh: linear below a day, logarithmic above, to fit waits
+  // ranging from hours to years. The URL may name a plain linear axis instead.
+  const Y_LINEAR_DAYS = 1;
+  const CHART_HEIGHT = 360;
+  // Room to the right of the plot for the line-end labels.
+  const LABEL_ROOM = 78;
+  // Under this many pixels a drag is a click that wandered, not a window.
+  const DRAG_MIN = 6;
+  // 1-3-10 ladder in days; even spacing would crowd the asinh axis's linear
+  // region.
+  const Y_TICKS = [0, 0.25, 1, 3, 10, 30, 100, 300, 1000, 3000, 10000];
+
+  function readWeeks() {
+    const node = $('#insights-weeks');
+    if (!node) return null;
+    try { return JSON.parse(node.textContent); } catch (err) { return null; }
+  }
+
+  // A canvas has no stylesheet, so colours are read from CSS custom properties.
+  function token(name) {
+    return getComputedStyle(document.documentElement)
+      .getPropertyValue(name).trim();
+  }
+
+  function mountChart() {
+    if (chart) chart.destroy();
+    chart = null;
+    const weekData = readWeeks();
+    if (!insightsPage || !weekData || !weekData.weeks.length) return;
+    if (typeof uPlot === 'undefined') return;
+    const ALL = weekData.weeks;
+    const NOW_WEEK = ALL.length - 1;
+    // The scale the server read, so the mounted axis is the one the URL names.
+    const ASINH_Y = weekData.scale !== 'linear';
+    const box = $('#chartbox');
+    const holder = $('#insights-chart');
+    const tip = $('#insights-tooltip');
+    const foot = $('#chartfoot');
+    const FONT = getComputedStyle(document.body).fontFamily;
+    const ink = { muted: token('--muted'), grid: token('--border-muted') };
+    const series = weekData.percentiles.map((q) => ({
+      key: 'p' + q,
+      q,
+      colour: token('--chart-p' + q),
+      on: weekData.visible.indexOf(q) >= 0,
+    }));
+
+    // The window the server read, never the query: each week says whether the
+    // drawn window holds it, so one reading of the range axis decides what the
+    // chips, the lines, the table and the list all show.
+    const WEEKS = ALL.filter((week) => week.win);
+    const LAST = WEEKS.length - 1;
+    let plot = null, hoverIdx = null, dragged = false;
+
+    // Found in the whole history, not the drawn window, so a narrowed range
+    // doesn't move the baseline. The server clamps the baseline into the
+    // history it sent, so a miss can only be a week that is gone.
+    function baseWeek(start) {
+      const found = ALL.findIndex((week) => week.start === start);
+      return ALL[found < 0 ? 0 : found];
+    }
+    // null (not 0), so a week with nothing waiting breaks the line instead of
+    // dropping to zero.
+    function valueOf(week, s) {
+      const value = week.p[String(s.q)];
+      return typeof value === 'number' ? value : null;
+    }
+    function valueAt(i, s) {
+      return valueOf(WEEKS[i], s);
+    }
+    function nowValue(s) {
+      return valueOf(ALL[NOW_WEEK], s);
+    }
+    function lastWithValue(s) {
+      for (let i = LAST; i >= 0; i--) if (valueAt(i, s) !== null) return i;
+      return -1;
+    }
+    function fmtDays(v) {
+      if (v < 1) return Math.round(v * 24) + 'h';
+      if (v >= 10) return Math.round(v) + 'd';
+      const tenths = Math.round(v * 10);
+      const tenth = tenths % 10;
+      return Math.floor(tenths / 10) + (tenth ? '.' + tenth : '') + 'd';
+    }
+    const visible = () => series.filter((s) => s.on);
+
+    let cmpWeek = baseWeek(weekData.cmp);
+
+    function replaceParams(edit) {
+      const url = new URL(window.location.href);
+      edit(url.searchParams);
+      history.replaceState(null, '', url.pathname + (
+        url.searchParams.toString() ? '?' + url.searchParams.toString() : ''));
+    }
+
+    function snapshotHref(week) {
+      const url = new URL(window.location.href);
+      url.searchParams.set('week', week.start);
+      return url.pathname + '?' + url.searchParams.toString();
+    }
+
+    function agoLabel(week) {
+      const ago = Math.round(
+        (Date.parse(ALL[NOW_WEEK].start) - Date.parse(week.start)) / 6048e5);
+      return ago === 0 ? 'this week' : ago + 'w ago';
+    }
+
+    function drawMarks(u) {
+      const dpr = window.devicePixelRatio || 1;
+      const ctx = u.ctx;
+      const top = u.bbox.top, bottom = top + u.bbox.height;
+      ctx.save();
+      ctx.lineWidth = 1;
+      const at = WEEKS.indexOf(cmpWeek);
+      if (at >= 0) {
+        ctx.strokeStyle = ink.muted;
+        ctx.setLineDash([4 * dpr, 3 * dpr]);
+        const cx = Math.round(u.valToPos(u.data[0][at], 'x', true)) + 0.5;
+        ctx.beginPath();
+        ctx.moveTo(cx, top);
+        ctx.lineTo(cx, bottom);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+      ctx.font = '600 ' + (11 * dpr) + 'px ' + FONT;
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      const labels = [];
+      for (const s of visible()) {
+        const i = lastWithValue(s);
+        if (i >= 0) labels.push({ s, i, y: u.valToPos(valueAt(i, s), 'y', true) });
+      }
+      labels.sort((a, b) => b.y - a.y);
+      const gap = 13 * dpr;
+      for (let i = 1; i < labels.length; i++) {
+        labels[i].y = Math.min(labels[i].y, labels[i - 1].y - gap);
+      }
+      const over = labels.length ? top + gap / 2 - labels[labels.length - 1].y : 0;
+      const x = u.bbox.left + u.bbox.width + 6 * dpr;
+      for (const label of labels) {
+        ctx.fillStyle = label.s.colour;
+        ctx.fillText(
+          label.s.key + ' ' + fmtDays(valueAt(label.i, label.s)),
+          x, label.y + Math.max(0, over));
+      }
+      ctx.restore();
+    }
+
+    function hideHover() {
+      tip.style.display = 'none';
+    }
+
+    function refreshCmp() {
+      updateStats(hoverIdx === null ? cmpWeek : WEEKS[hoverIdx]);
+      updateFoot();
+    }
+
+    function deltaSpan(s, base) {
+      const now = nowValue(s), then = valueOf(base, s);
+      const swatch = '<span class="sw" style="--pc:var(--chart-' + s.key + ')"></span>';
+      if (now === null) return '<span>' + swatch + s.key + ' <b>—</b></span>';
+      let delta = '', cls = '';
+      if (then === null) {
+        delta = '(new)';
+      } else {
+        const change = now - then;
+        const up = change > 0.05, down = change < -0.05;
+        cls = up ? 'up' : (down ? 'down' : '');
+        delta = up || down
+          ? '(' + (up ? '+' : '−') + fmtDays(Math.abs(change)) + ')'
+          : '(±0d)';
+      }
+      return '<span>' + swatch + s.key + ' <b>' + fmtDays(now) + '</b> ' +
+        '<span class="delta ' + cls + '">' + delta + '</span></span>';
+    }
+
+    // setCursor fires on every mouse frame, and the row only depends on the
+    // week it names, so it is rewritten when that week changes and not before.
+    let statsBase = null;
+
+    function updateStats(base) {
+      const target = $('#pctstats');
+      if (!target || base === statsBase) return;
+      statsBase = base;
+      const parts = ['<a href="' + snapshotHref(base) + '" class="cmplabel" ' +
+        'title="Open this week\'s snapshot">vs week of ' + base.label +
+        ' · ' + agoLabel(base) + '</a>'];
+      for (const s of series) parts.push(deltaSpan(s, base));
+      target.innerHTML = parts.join('');
+    }
+
+    function updateFoot() {
+      if (!foot) return;
+      if (hoverIdx !== null && WEEKS[hoverIdx] !== cmpWeek) {
+        foot.innerHTML = 'Previewing <span class="pin">week of ' +
+          WEEKS[hoverIdx].label + '</span> as the comparison — click to set it.';
+        return;
+      }
+      // No dashed line to name when the baseline falls outside the drawn
+      // window: the deltas still compare against it, and drawMarks skips it.
+      const drawn = WEEKS.indexOf(cmpWeek) >= 0;
+      foot.innerHTML = 'Deltas compare now with ' +
+        (drawn ? 'the dashed line — ' : 'a week outside this window — ') +
+        '<span class="pin">week of ' + cmpWeek.label + ' · ' +
+        agoLabel(cmpWeek) + '</span>. Hover to preview, click to move it.';
+    }
+
+    function showAt(i, left) {
+      if (!plot) return;
+      const week = WEEKS[i];
+      const parts = [];
+      for (const s of visible()) {
+        const v = valueAt(i, s);
+        if (v !== null) parts.push(s.key + ' <b>' + fmtDays(v) + '</b>');
+      }
+      tip.innerHTML = '<div class="tt-date">Week of ' + week.label + '</div>' +
+        '<div class="tt-line">' + (parts.join(' · ') || 'nothing waiting') + '</div>' +
+        '<div class="tt-line"><b>' + week.count + '</b> PRs waiting for a reviewer</div>';
+      tip.style.display = 'block';
+      const bounds = box.getBoundingClientRect();
+      const width = tip.getBoundingClientRect().width;
+      const px = left + plot.over.getBoundingClientRect().left - bounds.left;
+      tip.style.left = Math.min(Math.max(px + 14, 0), bounds.width - width - 4) + 'px';
+      tip.style.top = '18px';
+    }
+
+    function toggle(button) {
+      const s = series.find((entry) => String(entry.q) === button.dataset.pct);
+      if (!s || (s.on && visible().length === 1)) return;
+      s.on = !s.on;
+      button.setAttribute('aria-pressed', String(s.on));
+      replaceParams((params) => {
+        params.delete('pct');
+        const on = visible().map((entry) => entry.q);
+        const isDefault = on.length === 3 && on[0] === 25 && on[1] === 50 && on[2] === 95;
+        if (!isDefault) for (const q of on) params.append('pct', q);
+      });
+      plot.setSeries(series.indexOf(s) + 1, { show: s.on });
+    }
+
+    function syncChips() {
+      const chips = $('#pctchips');
+      if (!chips) return;
+      for (const button of chips.querySelectorAll('[data-pct]')) {
+        const s = series.find((entry) => String(entry.q) === button.dataset.pct);
+        if (s) button.setAttribute('aria-pressed', String(s.on));
+      }
+    }
+
+    // Asinh keeps a floor under the lowest line so the log region has room; a
+    // linear axis starts at zero, where the eye already expects it.
+    function yRange(u, min, max) {
+      if (max === null || !isFinite(max) || max <= 0) return [0, 1];
+      if (!ASINH_Y) return [0, max * 1.15];
+      const low = min === null || !isFinite(min) ? 0 : min;
+      return [low < Y_LINEAR_DAYS ? 0 : low / 1.3, max * 1.15];
+    }
+
+    // Days, on either scale.
+    const dayValues = (u, splits) =>
+      splits.map((v) => (v === 0 ? '0' : fmtDays(v)));
+
+    // uPlot writes its defaults into the options object given, so each axis
+    // needs its own.
+    function axis(extra) {
+      return Object.assign({
+        stroke: ink.muted,
+        font: '11px ' + FONT,
+        grid: { stroke: ink.grid, width: 1 },
+        ticks: { stroke: ink.grid, width: 1, size: 4 },
+      }, extra);
+    }
+    const opts = {
+      width: Math.max(320, holder.clientWidth),
+      height: CHART_HEIGHT,
+      padding: [12, LABEL_ROOM, 0, 0],
+      // Weeks are Mondays in UTC; a local clock would name the Sunday.
+      tzDate: (ts) => uPlot.tzDate(new Date(ts * 1000), 'Etc/UTC'),
+      legend: { show: false },
+      // Dragging across the chart picks a window; uPlot only draws the band,
+      // because the window the URL names is what decides the scale.
+      cursor: { y: false, drag: { x: true, y: false, setScale: false, dist: DRAG_MIN } },
+      select: { show: true },
+      scales: {
+        y: ASINH_Y
+          ? { distr: 4, asinh: Y_LINEAR_DAYS, range: yRange }
+          : { range: yRange },
+      },
+      axes: [
+        axis(),
+        // The ladder is for the asinh axis alone; a linear one is evenly spaced
+        // already, so the library's own ticks are the right ones.
+        axis(ASINH_Y ? {
+          splits: (u, ai, min, max) => {
+            const kept = Y_TICKS.filter((v) => v >= min && v <= max);
+            return kept.length ? kept : [min, max];
+          },
+          filter: (u, splits) => splits,
+          values: dayValues,
+        } : { values: dayValues }),
+      ],
+      series: [{}].concat(series.map((s) => ({
+        label: s.key,
+        stroke: s.colour,
+        width: 2,
+        spanGaps: false,
+        points: { show: false },
+        show: s.on,
+      }))),
+      hooks: {
+        draw: [drawMarks],
+        setCursor: [(u) => {
+          const at = u.cursor.idx;
+          hoverIdx = at === null || at === undefined ? null : at;
+          if (hoverIdx === null) hideHover(); else showAt(hoverIdx, u.cursor.left);
+          refreshCmp();
+        }],
+      },
+    };
+    const data = [WEEKS.map((week) => Date.parse(week.start + 'T00:00:00Z') / 1000)]
+      .concat(series.map((s) => WEEKS.map((week, i) => valueAt(i, s))));
+
+    syncChips();
+    plot = new uPlot(opts, data, holder);
+
+    // A click is one week: it becomes the baseline and the list becomes that
+    // week's snapshot in the same move.
+    plot.over.addEventListener('click', () => {
+      const at = plot.cursor.idx;
+      if (dragged || at === null || at === undefined) return;
+      cmpWeek = WEEKS[at];
+      plot.redraw(false);
+      refreshCmp();
+      const params = searchNow();
+      params.set('cmp', cmpWeek.start);
+      params.set('week', cmpWeek.start);
+      goInPlace(params);
+    });
+
+    // A drag is a window. Both ends fall back to the Monday of the week they
+    // land in, so the window covers every week the band touched.
+    function monday(value) {
+      const day = new Date(value * 1000);
+      day.setUTCDate(day.getUTCDate() - ((day.getUTCDay() + 6) % 7));
+      return day.toISOString().slice(0, 10);
+    }
+    function clearBand() {
+      plot.setSelect({ left: 0, top: 0, width: 0, height: 0 }, false);
+    }
+    plot.over.addEventListener('mousedown', (event) => {
+      if (plainClick(event)) dragged = false;
+    });
+    function onUp() {
+      const band = plot.select;
+      if (!band || band.width < DRAG_MIN) {
+        if (band && band.width) clearBand();
+        return;
+      }
+      dragged = true;
+      const from = monday(plot.posToVal(band.left, 'x'));
+      const to = monday(plot.posToVal(band.left + band.width, 'x'));
+      clearBand();
+      goInPlace(withRange(from + '..' + to));
+    }
+    window.addEventListener('mouseup', onUp);
+    let drawn = opts.width;
+    const watcher = new ResizeObserver(() => {
+      const width = Math.max(320, holder.clientWidth);
+      if (width === drawn) return;
+      drawn = width;
+      plot.setSize({ width, height: CHART_HEIGHT });
+    });
+    watcher.observe(holder);
+    refreshCmp();
+    chart = {
+      toggle,
+      destroy: () => {
+        window.removeEventListener('mouseup', onUp);
+        watcher.disconnect();
+        plot.destroy();
+      },
+    };
+  }
+
+  // Only follow-system theme changes without a reload; repaint the canvas then.
+  if (insightsPage && window.matchMedia) {
+    window.matchMedia('(prefers-color-scheme: dark)')
+      .addEventListener('change', () => { if (chart) mountChart(); });
+  }
+  mountChart();
+
   // ---------- refresh -------------------------------------------------------
   const refreshBtn = $('#refresh');
   const log = $('#log');
   const logBody = $('#log-body');
+  const logRest = $('#log-rest');
+  const logDot = log ? log.querySelector('.live-dot') : null;
+  const logWhat = log ? log.querySelector('.what') : null;
   const rateLimit = $('#ratelimit');
 
-  // ---------- log page ------------------------------------------------------
-  // The run you are watching streams into a card of its own; when it ends, the
-  // durable entry replaces the feed beneath it. One fetch of the fragment the
-  // page already rendered — no polling, and no second SSE topic.
-  const feed = $('#log-feed');
-  const liveWrap = $('#live-wrap');
-  const liveStream = $('#live-stream');
-  const liveRest = $('#live-rest');
+  // ---------- rate limit ----------------------------------------------------
+  // Reset time is computed locally from the stored reading; never polled from
+  // GitHub.
+  let rateLimitTimer = null;
 
-  function measureFeed() {
-    if (!feed) return;
-    const narrow = feed.getBoundingClientRect().width < NARROW_AT;
-    feed.classList.toggle('is-narrow', narrow);
-    if (liveWrap) liveWrap.classList.toggle('is-narrow', narrow);
+  function paintRateLimit(remaining, limit, resetAt) {
+    if (!rateLimit) return;
+    if (rateLimitTimer) {
+      clearTimeout(rateLimitTimer);
+      rateLimitTimer = null;
+    }
+    const reset = resetAt ? new Date(resetAt) : null;
+    const known = reset && !isNaN(reset);
+    if (known && Date.now() >= reset.getTime()) {
+      rateLimit.textContent = 'rate limit ' + count(limit) + '/' + count(limit);
+      return;
+    }
+    let text = 'rate limit ' + count(remaining) + '/' + count(limit);
+    if (known) {
+      text += ' · resets ' + clockOf(resetAt);
+      rateLimitTimer = setTimeout(
+        () => paintRateLimit(remaining, limit, resetAt),
+        Math.max(0, reset.getTime() - Date.now()) + 1000,
+      );
+    }
+    rateLimit.textContent = text;
   }
-  if (feed) {
-    new ResizeObserver(measureFeed).observe(document.documentElement);
-    new ResizeObserver(measureFeed).observe(feed);
-    measureFeed();
+
+  function count(value) {
+    return Number(value).toLocaleString('en-US');
+  }
+
+  if (rateLimit && rateLimit.dataset.limit) {
+    paintRateLimit(
+      rateLimit.dataset.remaining,
+      rateLimit.dataset.limit,
+      rateLimit.dataset.resetAt || null,
+    );
+  }
+
+  function panelWhat(repo) {
+    if (logWhat) logWhat.textContent = repo ? 'Refresh ' + repo : 'Refresh';
+  }
+
+  // Dashboard refresh and insights press can run at once and share this panel.
+  const liveScopes = new Set();
+  let insightsRunRepo = null;
+
+  function panelSubject() {
+    // Both live: the page-wide refresh names the panel.
+    if (liveScopes.has('dashboard')) return null;
+    return liveScopes.has('insights') ? insightsRunRepo : null;
+  }
+
+  function liveMark(running, failed) {
+    if (!log) return;
+    log.classList.toggle('live', running);
+    log.classList.toggle('failed', !running && failed);
+    if (logDot) logDot.hidden = !running;
   }
 
   function liveStart(msg) {
-    if (!liveWrap) return;
-    liveStream.textContent = '';
-    if (liveRest) liveRest.textContent = '· running · started ' + clockOf(msg.at);
-    liveWrap.hidden = false;
+    if (!log) return;
+    logBody.textContent = '';
+    liveMark(true, false);
+    if (logRest) logRest.textContent = '· running · started ' + clockOf(msg.at);
+    log.hidden = false;
   }
 
-  // A tab that connected mid-run never saw `refresh_started`, so it opens the
-  // card without claiming a start time it does not know.
+  // A tab that joined mid-run has no start time to show.
   function liveJoin() {
-    if (!liveWrap || !liveWrap.hidden) return;
-    if (liveRest) liveRest.textContent = '· running';
-    liveWrap.hidden = false;
+    if (!log) return;
+    liveMark(true, false);
+    if (logRest && !logRest.textContent) logRest.textContent = '· running';
+    log.hidden = false;
   }
 
   function clockOf(iso) {
@@ -466,9 +1058,34 @@
     return isNaN(when) ? '' : when.toTimeString().slice(0, 5);
   }
 
+  function logLine(text, cls) {
+    if (!logBody) return;
+    if (log) log.hidden = false;
+    const line = document.createElement('div');
+    line.className = 'line' + (cls ? ' ' + cls : '');
+    line.textContent = text;
+    logBody.appendChild(line);
+    logBody.scrollTop = logBody.scrollHeight;
+  }
+  if ($('#log-dismiss')) $('#log-dismiss').addEventListener('click', () => { log.hidden = true; });
+
+  // ---------- log page ------------------------------------------------------
+  // Replaces the feed with one fetch; no polling, no second SSE topic.
+  const feed = $('#log-feed');
+
+  function measureFeed() {
+    if (!feed) return;
+    feed.classList.toggle('is-narrow', feed.getBoundingClientRect().width < NARROW_AT);
+  }
+  if (feed) {
+    new ResizeObserver(measureFeed).observe(document.documentElement);
+    new ResizeObserver(measureFeed).observe(feed);
+    measureFeed();
+  }
+
   async function liveEnd() {
     if (!feed) return;
-    if (liveWrap) liveWrap.hidden = true;
+    if (log) log.hidden = true;
     const res = await fetch('/log/feed' + window.location.search, {
       headers: { accept: 'text/html' },
       cache: 'no-store',
@@ -478,22 +1095,6 @@
     measureFeed();
   }
 
-  function logLine(text, cls) {
-    // The log page's live card, or the dismissible panel every page carries.
-    const body = liveStream || logBody;
-    if (!body) return;
-    if (body === liveStream) liveJoin();
-    else if (log) log.hidden = false;
-    const line = document.createElement('div');
-    line.className = 'line' + (cls ? ' ' + cls : '');
-    line.textContent = text;
-    body.appendChild(line);
-    body.scrollTop = body.scrollHeight;
-  }
-  if ($('#log-dismiss')) $('#log-dismiss').addEventListener('click', () => { log.hidden = true; });
-
-  // Disabled for as long as a refresh is running, so a second click cannot ask
-  // for one the server is bound to refuse.
   function setRefreshBusy(busy) {
     if (!refreshBtn) return;
     refreshBtn.disabled = busy;
@@ -523,7 +1124,15 @@
     const isError = msg.type === 'source_error' || msg.type === 'refresh_error';
     const isDone = msg.type === 'refresh_done';
     const isEnd = isDone || msg.type === 'refresh_error';
-    if (msg.type === 'refresh_started') liveStart(msg);
+    const insights = msg.scope === 'insights';
+    const scope = insights ? 'insights' : 'dashboard';
+    if (insights) insightsRunRepo = msg.repo || null;
+    const joining = !isEnd && !liveScopes.has(scope);
+    if (isEnd) liveScopes.delete(scope);
+    else liveScopes.add(scope);
+    if (joining || (isEnd && liveScopes.size === 1)) panelWhat(panelSubject());
+    if (msg.type === 'refresh_started' && liveScopes.size === 1) liveStart(msg);
+    else if (!isEnd) liveJoin();
 
     const parts = [];
     if (msg.source) parts.push(msg.source);
@@ -531,27 +1140,32 @@
     if (msg.count !== null && msg.count !== undefined) parts.push('(' + msg.count + ')');
     logLine(parts.join(' · '), isError ? 'err' : (isDone ? 'ok' : ''));
     if (msg.rate_limit && rateLimit) {
-      rateLimit.textContent = 'rate limit ' + msg.rate_limit.remaining + '/' + msg.rate_limit.limit;
+      paintRateLimit(
+        msg.rate_limit.remaining,
+        msg.rate_limit.limit,
+        msg.rate_limit.reset_at || null,
+      );
     }
 
-    // Any frame that is not the last one means a run is in flight, whether or
-    // not this tab was here when it started.
-    setRefreshBusy(!isEnd);
-    if (isEnd) {
-      // The run is over and its record is written; show the durable entry.
+    if (insights) setInsightsBusy(!isEnd);
+    else setRefreshBusy(!isEnd);
+    if (insights && insightsRepo && msg.repo === insightsRepo &&
+        (msg.type === 'source_done' || isDone)) insightsRelist(isDone);
+    if (isEnd && liveScopes.size === 0) {
+      liveMark(false, isError);
+      if (logRest) logRest.textContent = '';
       liveEnd();
     }
   }
 
   // ---------- SSE -----------------------------------------------------------
-  // Every message means "re-render this item", never "add one to a count", so a
-  // dropped message costs freshness and not correctness.
+  // Every message re-renders one item; none of them increment a count. A
+  // dropped message costs freshness, not correctness.
   function rowFor(itemId) {
     return list ? list.querySelector('[data-item-id="' + CSS.escape(itemId) + '"]') : null;
   }
 
-  // A section built here matches the server's markup, collapse control included,
-  // and starts in whatever state this browser last left that group in.
+  // Must match the server's markup, including the collapse control.
   function chevron() {
     const chev = list && list.querySelector('.grp .chev');
     return chev ? chev.innerHTML : '';
@@ -618,23 +1232,24 @@
     measure();
   }
 
-  // A back/forward restore from bfcache brings back whatever the page looked
-  // like when it was cached, and the old EventSource with it: dead, and blind
-  // to everything that happened while cached. Start from a fresh render.
+  // bfcache restores the page with its old, dead EventSource; reload instead
+  // of resuming it.
   window.addEventListener('pageshow', (event) => {
     if (event.persisted) window.location.reload();
   });
 
   const source = new EventSource('/events' + window.location.search);
 
-  // The browser reconnects on its own, on a fresh subscription that knows
-  // nothing of the gap. Re-read both fragments; the next frame says whether a
-  // refresh is still running, so the button starts from unlocked.
+  // EventSource reconnects on its own with no memory of the gap; re-read both
+  // fragments and reset button state.
   let opened = false;
   source.addEventListener('open', () => {
     if (!opened) { opened = true; return; }
+    liveScopes.clear();
     setRefreshBusy(false);
+    setInsightsBusy(false);
     relist();
+    insightsRelist(true);
     liveEnd();
   });
   source.addEventListener('item', (event) => {
@@ -643,7 +1258,7 @@
   source.addEventListener('refresh', (event) => {
     try { onRefreshMessage(JSON.parse(event.data)); } catch (err) { /* malformed frame */ }
   });
-  // The server dropped a message meant for this connection, so at least one row
-  // is wrong and nothing later will correct it. Start from a fresh render.
+  // Server sends this when it dropped a message for this connection; nothing
+  // later corrects it.
   source.addEventListener('stale', () => { window.location.reload(); });
 })();

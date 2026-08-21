@@ -119,7 +119,10 @@ def test_authoring_counts_as_participation(config: Config) -> None:
         ev(item, EventKind.ITEM_CREATED, at(hours=0), by_me=True, actor="me"),
         ev(item, EventKind.COMMENT, at(hours=1), actor="bob"),
     ]
-    assert project(item, events, config).reasons == (AttentionReason.THREAD_REPLY,)
+    assert project(item, events, config).reasons == (
+        AttentionReason.THREAD_REPLY,
+        AttentionReason.AUTHORED,
+    )
 
 
 def test_assignment_rearms_when_the_author_pushes(config: Config) -> None:
@@ -406,6 +409,79 @@ def test_a_reopen_in_a_shared_repo_arms_nothing(config: Config) -> None:
     result = project(item, events, config)
     assert result.reasons == ()
     assert result.state is ItemState.DONE
+
+
+# --- authored ----------------------------------------------------------------
+
+
+def test_my_open_pr_is_active_because_i_authored_it(config: Config) -> None:
+    item = pr(25)  # gfx-rs/wgpu is shared
+    events = [ev(item, EventKind.ITEM_CREATED, at(hours=0), by_me=True, actor="me")]
+    result = project(item, events, config)
+    assert result.state is ItemState.ACTIVE
+    assert result.reasons == (AttentionReason.AUTHORED,)
+    assert result.waiting_since == at(hours=0)
+
+
+def test_authored_is_not_answered_by_my_own_pushes(config: Config) -> None:
+    item = pr(26)
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), by_me=True, actor="me"),
+        ev(item, EventKind.PUSHED, at(hours=2), by_me=True, actor="me"),
+    ]
+    result = project(item, events, config)
+    assert result.reasons == (AttentionReason.AUTHORED,)
+    assert result.waiting_since == at(hours=0)
+
+
+def test_authored_does_not_apply_to_issues(config: Config) -> None:
+    item = ItemIdentity.for_github("gfx-rs", "wgpu", 27, ItemType.ISSUE)
+    events = [ev(item, EventKind.ITEM_CREATED, at(hours=0), by_me=True, actor="me")]
+    result = project(item, events, config)
+    assert result.reasons == ()
+    assert result.state is ItemState.DONE
+
+
+def test_marking_an_authored_pr_done_sticks(config: Config) -> None:
+    item = pr(27)
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), by_me=True, actor="me"),
+        ev(item, EventKind.MARKED_DONE, at(hours=5)),
+        ev(item, EventKind.PUSHED, at(hours=6), by_me=True, actor="me"),
+    ]
+    result = project(item, events, config)
+    assert result.state is ItemState.DONE
+    assert result.reasons == ()
+
+
+def test_authored_is_answered_by_merging(config: Config) -> None:
+    item = pr(28)
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), by_me=True, actor="me"),
+        ev(item, EventKind.MERGED, at(days=1), by_me=True, actor="me"),
+    ]
+    result = project(item, events, config)
+    assert result.state is ItemState.DONE
+    assert result.reasons == ()
+
+
+def test_a_reopen_rearms_authored_and_moves_its_clock(config: Config) -> None:
+    item = pr(29)
+    events = [
+        ev(item, EventKind.ITEM_CREATED, at(hours=0), by_me=True, actor="me"),
+        ev(item, EventKind.CLOSED, at(days=1), by_me=True, actor="me"),
+        ev(item, EventKind.REOPENED, at(days=3), by_me=True, actor="me"),
+    ]
+    result = project(item, events, config)
+    assert result.state is ItemState.ACTIVE
+    assert result.reasons == (AttentionReason.AUTHORED,)
+    assert result.waiting_since == at(days=3)
+
+
+def test_my_own_pr_in_an_exclusive_repo_is_authored_not_swept(config: Config) -> None:
+    item = pr(30, "connorf", "solo")
+    events = [ev(item, EventKind.ITEM_CREATED, at(hours=0), by_me=True, actor="me")]
+    assert project(item, events, config).reasons == (AttentionReason.AUTHORED,)
 
 
 # --- waiting clock -----------------------------------------------------------

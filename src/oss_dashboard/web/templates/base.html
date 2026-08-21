@@ -17,10 +17,21 @@
     <h1>Maintainership</h1>
     <nav class="nav">
       <a href="/"{% if nav == "dashboard" %} aria-current="page"{% endif %}>Dashboard</a>
+      <a href="/insights"{% if nav == "insights" %} aria-current="page"{% endif %}>Insights</a>
       <a href="/log"{% if nav == "log" %} aria-current="page"{% endif %}>Log</a>
       <a href="/settings"{% if nav == "settings" %} aria-current="page"{% endif %}>Settings</a>
     </nav>
-    <span class="wait" id="ratelimit"></span>
+    {# The last reading any fetch saw, rendered as the page loads. The data
+       attributes let the script redo the same sum when the reset passes. #}
+    <span class="wait" id="ratelimit"
+{% if rate_limit %}
+      data-remaining="{{ rate_limit.remaining }}"
+      data-limit="{{ rate_limit.limit }}"
+{% if rate_limit.reset_at %}
+      data-reset-at="{{ rate_limit.reset_at.isoformat() }}"
+{% endif %}
+{% endif %}
+    >{{ rate_limit_text }}</span>
     <button class="btn primary" id="refresh"{% if not refresh_available %} data-unavailable="1"{% endif %}>Refresh</button>
   </div>
 </div>

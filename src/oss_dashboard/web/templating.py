@@ -9,6 +9,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from markupsafe import Markup
+from starlette.requests import Request
 from starlette.templating import Jinja2Templates
 
 from ..config import DEFAULT_PRIORITY_SCHEME, is_hex_colour
@@ -18,6 +19,8 @@ from ..events import (
     RepoKind,
 )
 from ..evaluate import REASON_ORDER, Projection
+from ..insights.engine import PERCENTILES, Side
+from ..insights.models import PrState, Rule
 from ..logbook import ClusterClass
 from ..service import (
     EXTERNAL_REPOSITORY_BUCKET,
@@ -28,7 +31,8 @@ from ..service import (
     SnoozeFilter,
     SortKey,
 )
-from . import display, urlstate
+from . import display, insights_urlstate, urlstate
+from .insights_urlstate import InsightsView
 from .urlstate import View
 
 __all__ = ["TEMPLATES_DIR", "build_templates", "render_row"]
@@ -56,8 +60,41 @@ def _hidden_inputs(view: View, exclude: tuple[str, ...] = ()) -> Markup:
     return Markup("").join(out)
 
 
+def _insights_hidden_inputs(
+    view: InsightsView, exclude: tuple[str, ...] = ()
+) -> Markup:
+    """The insights view as hidden form fields, so its GET form keeps the rest."""
+    out = []
+    for name, value in insights_urlstate.insights_to_params(view):
+        if name in exclude:
+            continue
+        out.append(
+            Markup('<input type="hidden" name="{}" value="{}">').format(name, value)
+        )
+    return Markup("").join(out)
+
+
+def _shared_chrome(request: Request) -> dict[str, object]:
+    """What the top bar needs, on every page, without any page passing it.
+
+    The stored rate-limit reading is one of those things: it has to be on the
+    page as it loads and not only while a stream is running. Reading it is a
+    local `SELECT`; nothing here contacts GitHub.
+    """
+    service = getattr(request.app.state, "service", None)
+    if service is None:
+        return {}
+    observation = service.store.rate_limit_observation()
+    return {
+        "rate_limit": observation,
+        "rate_limit_text": display.rate_limit_label(observation, service.now()),
+    }
+
+
 def build_templates() -> Jinja2Templates:
-    templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
+    templates = Jinja2Templates(
+        directory=str(TEMPLATES_DIR), context_processors=[_shared_chrome]
+    )
     env = templates.env
     env.trim_blocks = True
     env.lstrip_blocks = True
@@ -67,6 +104,7 @@ def build_templates() -> Jinja2Templates:
         format_waiting=display.format_waiting,
         waiting_tier=display.waiting_tier,
         format_when=display.format_when,
+        format_stamp=display.format_stamp,
         local_form_value=display.local_form_value,
         reason_label=display.reason_label,
         reason_class=display.reason_class,
@@ -100,10 +138,22 @@ def build_templates() -> Jinja2Templates:
         cluster_when=display.cluster_when,
         cluster_summary=display.cluster_summary,
         cluster_verb=display.cluster_verb,
+        # the insights page
+        format_days=display.format_days,
+        insights_state_label=display.insights_state_label,
+        insights_states_label=display.insights_states_label,
+        insights_wait_tier=display.insights_wait_tier,
+        write_class=display.write_class,
+        avatar_url=display.avatar_url,
         # url state
         toggle_query=urlstate.toggle_query,
         set_query=urlstate.set_query,
         hidden_inputs=_hidden_inputs,
+        insights_set_query=insights_urlstate.insights_set_query,
+        insights_toggle_query=insights_urlstate.insights_toggle_query,
+        insights_shortcut_query=insights_urlstate.insights_shortcut_query,
+        insights_shortcut_active=insights_urlstate.insights_shortcut_active,
+        insights_hidden_inputs=_insights_hidden_inputs,
         # domain vocabulary
         ItemState=ItemState,
         ItemType=ItemType,
@@ -113,6 +163,18 @@ def build_templates() -> Jinja2Templates:
         SortKey=SortKey,
         GroupKey=GroupKey,
         ClusterClass=ClusterClass,
+        Rule=Rule,
+        Side=Side,
+        PrState=PrState,
+        StateFilter=insights_urlstate.StateFilter,
+        WriteFilter=insights_urlstate.WriteFilter,
+        InsightsSort=insights_urlstate.InsightsSort,
+        ChartScale=insights_urlstate.ChartScale,
+        UNASSIGNED=insights_urlstate.UNASSIGNED,
+        PERCENTILES=PERCENTILES,
+        INSIGHTS_STATES=insights_urlstate.INSIGHTS_STATES,
+        INSIGHTS_WAITING_THRESHOLDS=insights_urlstate.INSIGHTS_WAITING_THRESHOLDS,
+        INSIGHTS_RANGE_WINDOWS=insights_urlstate.INSIGHTS_RANGE_WINDOWS,
         REASON_ORDER=REASON_ORDER,
         WAITING_THRESHOLDS=WAITING_THRESHOLDS,
         EXTERNAL_REPOSITORY_BUCKET=EXTERNAL_REPOSITORY_BUCKET,

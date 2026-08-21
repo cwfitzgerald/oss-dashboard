@@ -18,6 +18,7 @@ A source names items for evaluation. Naming an item does not intrinsically do an
 - Every issue and PR on an exclusive repo that changed since the last refresh, closed and merged ones included. The first sweep of a newly added repo takes its open items only (see Repositories)
 - All items assigned to me
 - All PRs where review is requested from me
+- All open PRs I authored
 
 The coverage rule comes first because notifications only arrive for threads I am subscribed to; an item I added by hand in a repo I have no involvement with generates none, and a refresh would otherwise never see that item merge. The app recomputes the set of tracked open items from the event log on every refresh, and contacts nothing to build it. A per-run page budget may defer part of a source's fetch, however large that budget is; successive refreshes always make forward progress from where the last one stopped, so no item is permanently unreachable. The budget is the only thing that may keep a refresh from visiting a tracked open item.
 
@@ -46,7 +47,8 @@ The evaluation determines whether the item actually needs my attention. The gene
 - **Watched activity**: someone has commented or reviewed in a tracked item I did not participate in. Nothing has to name me; the item reached my list, so later activity by others returns it.
 - **Manually added**: I added the item by hand, or I made it active again and nothing else was left unanswered. One reason value covers both acts. Standing.
 - A reminder I set has fired. Standing.
-- **Exclusive sweep**: it is open in an exclusive repo, where I am the only one who can move anything. This is the one reason that needs no activity at all. Standing. A reopen re-arms it, and so does the repo becoming exclusive.
+- **Exclusive sweep**: it is open in an exclusive repo, where I am the only one who can move anything. It needs no activity at all. Standing. A reopen re-arms it, and so does the repo becoming exclusive.
+- **Authored**: it is an open PR I authored. It needs no activity at all. Standing. A reopen re-arms it.
 
 A reason is either **answerable** or **standing**, and it is answerable unless the list above marks it standing. My activity answers an answerable reason. Activity never answers a standing reason: its pill and clock hold until a new dismissal watermark is written, which means I mark the item done or it closes or merges. Marking done sticks. A snooze writes no watermark, so a standing reason survives a snooze and comes back at the wake.
 
@@ -54,7 +56,7 @@ A reason is either **answerable** or **standing**, and it is answerable unless t
 
 A PR or issue that becomes merged or closed marks itself done, with its own watermark at the merge/close time. This is one-shot, not permanent suppression: later activity past that watermark can bring it back like any other item, and so can I. A reopen raises no reason of its own outside an exclusive repo: it reopens the item without returning it to the list.
 
-This also computes how long it has been **waiting on me**. The clock runs from the oldest still-unanswered triggering event across the item's current attention reasons — the moment they started waiting, not the moment I last touched it. For an exclusive sweep that event is the item's creation, or its most recent reopen if it has been closed and reopened. A repo becoming exclusive arms the sweep but does not move that clock. Nothing I do in this tool answers or advances the clock: marking done, snoozing, and changing priority all leave it running, and later activity on an already-waiting item does not reset it. Two of my actions start a new clock, because each raises a new reason: making an item active again, and a reminder fire. The number answers "how long has someone been waiting on me", not "how long has it been in my list".
+This also computes how long it has been **waiting on me**. The clock runs from the oldest still-unanswered triggering event across the item's current attention reasons — the moment they started waiting, not the moment I last touched it. For an exclusive sweep and for authored, that event is the item's creation, or its most recent reopen if it has been closed and reopened. A repo becoming exclusive arms the sweep but does not move that clock. Nothing I do in this tool answers or advances the clock: marking done, snoozing, and changing priority all leave it running, and later activity on an already-waiting item does not reset it. Two of my actions start a new clock, because each raises a new reason: making an item active again, and a reminder fire. The number answers "how long has someone been waiting on me", not "how long has it been in my list".
 
 Items can be github based, but they can also be plain TODOs tracked the same way.
 
@@ -82,7 +84,7 @@ This main screen shows only active items by default.
 
 ### Refresh
 
-The top bar and the **refresh panel** are shared chrome: identical on every page, the Log page and Settings included. The top bar carries the refresh button, which is the only thing in the UI that bulk-fetches from GitHub. Every source fans out in parallel. While it runs, the panel streams what it is doing — per-source start, completion, item counts, errors, and rate-limit state — over the same SSE channel as everything else. The panel closes on request and the page stays interactive throughout. Items update as their results land, not in one batch at the end. The panel is transient; the Log page keeps the durable record of every run.
+The top bar and the **refresh panel** are shared chrome: identical on every page, the Log page and Settings included. The top bar carries the refresh button, which is the only thing in the UI that bulk-fetches from GitHub. Every source fans out in parallel. While it runs, the panel streams what it is doing — per-source start, completion, item counts, errors, and rate-limit state — over the same SSE channel as everything else. The panel closes on request and the page stays interactive throughout. Items update as their results land, not in one batch at the end. The panel is transient; the Log page keeps the durable record of every run. The top bar also shows the last rate limit any fetch observed — remaining of limit and its reset time, persisted across restarts; when the reset time passes, the display returns to the full limit on its own, without contacting GitHub.
 
 ### Log page
 
@@ -175,6 +177,10 @@ A preset resolves to an absolute instant at the moment I pick it, in either menu
 
 Both menus also always offer picking an explicit date and time, which is not a preset and is not configurable away. Both refuse a time that is not in the future, a preset and an explicit date-time alike.
 
+### Data management
+
+Two erase buttons, each behind a confirmation that requires typing what it erases. **Erase insights data** drops the insights store; it is a rebuildable cache, so the only cost is the backfill that restores it. **Erase dashboard data** deletes the event log, the run records, and everything derived from them — items, states, clocks, watermarks. That log is the record of my actions and cannot be rebuilt: dones, snoozes, reminders, and history go with it, and the next refresh starts over as a first refresh does. The settings file survives both.
+
 ## Implementation
 
 Use Python and uv for package management. Don't roll stuff yourself, use packages for GitHub and other things you need.
@@ -214,7 +220,7 @@ There should be a doctor flag. There should not be subcommands yet. Doctor check
 
 These hold everywhere and outrank any section above that appears to say otherwise.
 
-- Nothing is ever deleted. Items move between states; the event log is append-only. Settings can remove a repository, a priority level, or a preset; that removes a setting, never an item and never an event.
+- Nothing is ever deleted by the tool. Items move between states; the event log is append-only. Settings can remove a repository, a priority level, or a preset; that removes a setting, never an item and never an event. The Data management erasures are the one exception: whole, deliberate, pressed by me — never partial, never automatic.
 - This tool never writes to GitHub. No closing, merging, commenting, or marking notifications read.
 - GitHub is contacted only in direct response to an action I just took, never on a timer, on startup, or in the background. Bulk fetching — sweeping repos, notifications, batches of timelines — happens only in a refresh I pressed; single deliberate actions (adding an item, adding a repository, the doctor check) make only the small targeted queries they need. Local background work — snooze wakes, reminder fires, SSE pushes — is unrestricted.
 - The event log is the only source of truth. Every state, history entry, clock, and reason is derived from it. Run records are the one exception: they are observations of fetch mechanics, recorded beside the event log. They derive no item state, they are append-only, and they reconstruct nothing from before the feature existed.

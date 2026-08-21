@@ -1,11 +1,9 @@
 """SQLite event log.
 
-Append-only. There is no `DELETE` statement anywhere in this module and there
-must never be one: items move between states, nothing is removed.
+Append-only: no `DELETE` here, ever.
 
-The API is synchronous and backed by a single connection. It is called from the
-async server on the loop thread, so every write must stay small — append a row,
-return. Anything that would take real time belongs outside this module.
+Synchronous, single connection, called from the loop thread; every write must
+stay small.
 """
 
 from __future__ import annotations
@@ -14,6 +12,7 @@ import json
 import sqlite3
 from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from types import TracebackType
@@ -23,11 +22,31 @@ from .config import database_path
 from .events import Event, EventKind, ItemIdentity, ItemType, utcnow
 from .runs import RunKind, RunOutcome, RunRecord
 
-__all__ = ["MIGRATIONS", "SCHEMA", "Migration", "Store", "StoreError"]
+__all__ = [
+    "MIGRATIONS",
+    "SCHEMA",
+    "Migration",
+    "RateLimitObservation",
+    "Store",
+    "StoreError",
+]
 
 
 class StoreError(Exception):
     """The database cannot be used as it stands."""
+
+
+@dataclass(frozen=True, slots=True)
+class RateLimitObservation:
+    """The last rate-limit reading a fetch saw, as stored.
+
+    `reset_at` is None where GitHub did not say when the budget comes back.
+    """
+
+    remaining: int
+    limit: int
+    reset_at: datetime | None
+    observed_at: datetime
 
 
 class Migration(NamedTuple):
@@ -77,11 +96,8 @@ _0001 = (
     "CREATE INDEX events_by_kind ON events (kind, occurred_at)",
 )
 
-# Operational fetch state: notification watermarks and ETags, per-repo
-# `updated_at` watermarks, per-item node ids and timeline watermarks. This is a
-# cache of where the last fetch got to, not item history, so overwriting a key
-# is fine. Rows are never deleted; the event log above is still the only source
-# of truth for anything the UI shows.
+# Cache of fetch progress (watermarks, ETags, node ids), not item history.
+# Overwriting a key is fine; the event log remains the only source of truth.
 _0002 = (
     """
     CREATE TABLE fetch_state (
@@ -92,11 +108,8 @@ _0002 = (
     """,
 )
 
-# Fetch runs: one row per refresh and per single-item fetch, written when the
-# fetch ends. Append-only like the log beside it — this module holds no `UPDATE`
-# and no `DELETE` against this table, and must never grow one. The row records
-# what the run did and which events of the log it wrote; what those events did
-# to any item is derived from the log, never stored here.
+# Fetch runs: one row per refresh/single-item fetch, written when it ends.
+# Append-only like the log; this table must never gain an UPDATE or DELETE.
 _0003 = (
     """
     CREATE TABLE refresh_runs (
@@ -113,21 +126,185 @@ _0003 = (
     "CREATE INDEX refresh_runs_by_time ON refresh_runs (started_at, run_id)",
 )
 
-# The exact events a run wrote, as a JSON list of `seq`. A column rather than a
-# key in `outcome`, because `outcome` is the run's own report on itself — what
-# the fetch said it did — and this is the log's account of what was written,
-# which is what `seq_from` and `seq_to` beside it already are.
+# The exact events a run wrote, as a JSON list of `seq`.
 #
-# NULL is not an empty list. A row written before this column existed cannot say
-# which events were its own, and the span is all it has; a run recorded since
-# always writes a list, empty when it wrote nothing.
+# NULL is not an empty list: a row written before this column existed cannot
+# say which events were its own; a run recorded since always writes a list,
+# empty when it wrote nothing.
 _0004 = ("ALTER TABLE refresh_runs ADD COLUMN event_seqs TEXT",)
+
+# Insights: per-repository PR snapshots, timeline events, fetch bookkeeping,
+# and the permission cache. Unlike the event log, this is a rebuildable cache
+# of GitHub — a refetch may correct a row, and dropping these tables loses
+# nothing a backfill cannot restore. `repo` is `owner/name`, lowercased.
+# Nothing in the dashboard reads these tables.
+_0005 = (
+    """
+    CREATE TABLE insights_prs (
+        repo               TEXT NOT NULL,
+        number             INTEGER NOT NULL,
+        node_id            TEXT NOT NULL,
+        title              TEXT NOT NULL,
+        author             TEXT NOT NULL,
+        author_association TEXT NOT NULL,
+        state              TEXT NOT NULL,
+        is_draft           INTEGER NOT NULL,
+        created_at         TEXT NOT NULL,
+        updated_at         TEXT NOT NULL,
+        closed_at          TEXT,
+        merged_at          TEXT,
+        assignees          TEXT NOT NULL DEFAULT '[]',
+        PRIMARY KEY (repo, number)
+    )
+    """,
+    """
+    CREATE TABLE insights_timeline (
+        repo              TEXT NOT NULL,
+        key               TEXT NOT NULL,
+        number            INTEGER NOT NULL,
+        kind              TEXT NOT NULL,
+        actor             TEXT NOT NULL,
+        actor_association TEXT NOT NULL,
+        review_state      TEXT,
+        subject           TEXT,
+        occurred_at       TEXT NOT NULL,
+        PRIMARY KEY (repo, key)
+    )
+    """,
+    "CREATE INDEX insights_timeline_by_pr ON insights_timeline (repo, number)",
+    """
+    CREATE TABLE insights_repo_state (
+        repo              TEXT PRIMARY KEY,
+        last_refreshed_at TEXT,
+        watermark         TEXT,
+        backfill_cursor   TEXT,
+        backfill_done     INTEGER NOT NULL DEFAULT 0,
+        has_push_access   INTEGER
+    )
+    """,
+    """
+    CREATE TABLE insights_permissions (
+        repo       TEXT NOT NULL,
+        login      TEXT NOT NULL,
+        permission TEXT NOT NULL,
+        fetched_at TEXT NOT NULL,
+        PRIMARY KEY (repo, login)
+    )
+    """,
+)
+
+# The last rate-limit reading any fetch saw. One row, because the budget
+# belongs to the token, not to a run. Overwriting it is the point.
+_0006 = (
+    """
+    CREATE TABLE rate_limit_observation (
+        id          INTEGER PRIMARY KEY CHECK (id = 1),
+        remaining   INTEGER NOT NULL,
+        "limit"     INTEGER NOT NULL,
+        reset_at    TEXT,
+        observed_at TEXT NOT NULL
+    )
+    """,
+)
+
+# `pending_watermark`: the mark a resumed walk's first press took, held until
+# the walk finishes.
+_0007 = (
+    """
+    ALTER TABLE insights_repo_state
+    RENAME COLUMN backfill_cursor TO resume_cursor
+    """,
+    "ALTER TABLE insights_repo_state ADD COLUMN pending_watermark TEXT",
+)
+
+# `(repo, key)` doesn't serve time-ordered reads; the read path needs one.
+_0008 = (
+    """
+    CREATE INDEX insights_timeline_by_time
+        ON insights_timeline (repo, occurred_at, key)
+    """,
+)
+
+# `unreadable`: GitHub would not answer for this pull request's timeline whole.
+# The fetch marks it and walks on; the read path leaves it out until a later
+# press lands a whole timeline. A mark records nothing about GitHub, so a
+# rebuild is free to reach a different answer.
+_0009 = (
+    "ALTER TABLE insights_prs ADD COLUMN unreadable INTEGER NOT NULL DEFAULT 0",
+)
+
+# The page reads whole rows in time order, so the 0008 index still sent every
+# row to the table. Covering every column keeps the read off it.
+_0010 = (
+    "DROP INDEX insights_timeline_by_time",
+    """
+    CREATE INDEX insights_timeline_covering ON insights_timeline (
+        repo, occurred_at, key, number, kind, actor, actor_association,
+        review_state, subject
+    )
+    """,
+)
+
+# `state_suspect`: this pull request's stored timeline was read with a document
+# that asked GitHub for force pushes alongside everything else, which GitHub
+# answers by silently dropping whole event types. Every row that predates the
+# split is therefore suspect, stored timeline rows or none: a pull request whose
+# whole timeline was droppable types — readied from draft, no comments — holds no
+# rows at all and still needs reading again. A repair is idempotent and resumes
+# from a floor, so re-reading a pull request that lost nothing is the accepted
+# cost. A row written since the split is not suspect and defaults to 0.
+_0011 = (
+    "ALTER TABLE insights_prs ADD COLUMN state_suspect INTEGER NOT NULL DEFAULT 0",
+    "UPDATE insights_prs SET state_suspect = 1",
+)
+
+# The repair 0011 asked for read the state events again and left the assignment
+# events alone, and the document that predates the split dropped those too. A
+# row 0011 cleared may therefore hold no assignee history at all, which the
+# default response rule and the snapshot assignee column both read. Every row
+# that predates this migration is flagged again, cleared or not: the repair is
+# idempotent and resumes from a floor, so re-reading a pull request that lost
+# nothing is the accepted cost. A row written since is not suspect.
+_0012 = ("UPDATE insights_prs SET state_suspect = 1",)
+
+# `timeline_pending`: the store holds this pull request's snapshot and owes it a
+# timeline read. A press upserts a page's snapshots before it fetches their
+# timelines, so a floor stop between the two used to leave a snapshot with no
+# events and no mark, from which the page derived a whole fabricated lifetime.
+# The flag holds those rows out of every derivation until a whole timeline lands,
+# and lets a press re-walking an unfinished page tell what it already stored.
+#
+# A row that predates the flag and holds no timeline event at all is one of those
+# stops. It is marked unreadable, which is the store's existing word for "no
+# whole timeline here": the page skips it and every press retries it until one
+# lands. A row that holds events is left alone.
+_0013 = (
+    "ALTER TABLE insights_prs ADD COLUMN timeline_pending INTEGER NOT NULL"
+    " DEFAULT 0",
+    """
+    UPDATE insights_prs SET unreadable = 1
+    WHERE NOT EXISTS (
+        SELECT 1 FROM insights_timeline
+        WHERE insights_timeline.repo = insights_prs.repo
+          AND insights_timeline.number = insights_prs.number
+    )
+    """,
+)
 
 MIGRATIONS: tuple[Migration, ...] = (
     Migration("0001_initial", _0001),
     Migration("0002_fetch_state", _0002),
     Migration("0003_refresh_runs", _0003),
     Migration("0004_run_event_seqs", _0004),
+    Migration("0005_insights", _0005),
+    Migration("0006_rate_limit_observation", _0006),
+    Migration("0007_insights_resume_cursor", _0007),
+    Migration("0008_insights_timeline_by_time", _0008),
+    Migration("0009_insights_unreadable", _0009),
+    Migration("0010_insights_timeline_covering", _0010),
+    Migration("0011_insights_state_suspect", _0011),
+    Migration("0012_insights_assignment_repair", _0012),
+    Migration("0013_insights_timeline_pending", _0013),
 )
 
 #: Every DDL statement the current schema is made of, in order.
@@ -208,6 +385,10 @@ class Store:
         Re-entrant: an inner block joins the transaction already open rather
         than starting a second one, so a caller can wrap several appends that
         each know how to write on their own. Reads inside see the writes.
+
+        Never `await` inside a block: the transaction is one shared connection,
+        so another task that resumes on the loop writes into it and commits or
+        rolls back with it.
         """
         if self._depth:
             self._depth += 1
@@ -288,12 +469,11 @@ class Store:
     def update_item_type(self, item_id: str, item_type: ItemType) -> ItemIdentity | None:
         """Set an item's type from what GitHub said it is.
 
-        `ensure_item` only ever fills a blank, because the type it is handed may
-        be a guess: `/issues/5` is the URL GitHub redirects a pull request to, so
-        an add through that URL claims `issue` for something that is not one.
-        Only the path recording an observation calls this — a routing guess must
-        never reach it. Nothing is removed; the identity row is a cache of what
-        the log already says, and this is it catching up.
+        `ensure_item` only fills a blank, because the type it is handed may be
+        a guess: `/issues/5` redirects a pull request, so an add through that
+        URL claims `issue` for something that is not one. Only the path
+        recording an observation may call this; a routing guess must never
+        reach it.
         """
         self._conn.execute(
             "UPDATE items SET item_type = ? WHERE item_id = ?",
@@ -327,9 +507,8 @@ class Store:
         """Append one event.
 
         Returns the stored event (with `seq` and `recorded_at` filled in), or
-        None when an event with the same natural key is already present. A
-        duplicate is a silent no-op: refresh is repeatable, and overlapping
-        sources see the same activity twice.
+        None when an event with the same natural key is already present: a
+        silent no-op, since refresh is repeatable.
         """
         recorded_at = utcnow()
         cursor = self._conn.execute(
@@ -394,8 +573,8 @@ class Store:
     def max_event_seq(self) -> int:
         """The highest `seq` in the log, or 0 when it is empty.
 
-        What a run's span is measured with. A count would do the same job only
-        while `seq` has no gaps; this asks the column the span is expressed in.
+        A count would work only while `seq` has no gaps; a skipped duplicate
+        creates one.
         """
         row = self._conn.execute(
             "SELECT COALESCE(MAX(seq), 0) AS seq FROM events"
@@ -405,8 +584,8 @@ class Store:
     def events_in_span(self, seq_from: int, seq_to: int) -> list[Event]:
         """Every event in a range: `seq_from` exclusive, `seq_to` inclusive.
 
-        What a run wrote is named event by event; this is only for a run row
-        recorded before that was so, which has nothing better to offer.
+        For a run row recorded before `event_seqs` existed, which has nothing
+        better to offer.
         """
         rows = self._conn.execute(
             "SELECT * FROM events WHERE seq > ? AND seq <= ? ORDER BY seq",
@@ -433,10 +612,8 @@ class Store:
         return out
 
     # -- fetch runs -----------------------------------------------------------
-    #
-    # Written once, at the end of the run they describe. There is no statement
-    # here that updates or removes one, and there must never be: a run record is
-    # the proof that a fetch happened, and a rewritten one proves nothing.
+    # Written once, at the end of the run. Never updated or deleted: a run
+    # record is the proof that a fetch happened.
 
     def record_run(self, record: RunRecord) -> RunRecord:
         """Append one finished run."""
@@ -466,9 +643,8 @@ class Store:
     def runs(self, limit: int | None = None, offset: int = 0) -> list[RunRecord]:
         """Recorded runs, newest first.
 
-        A row this build cannot read — one a newer version wrote, or one that
-        got corrupted — is skipped rather than allowed to fail the whole page.
-        Nothing is rewritten; the row stays where it is.
+        A row this build cannot read — written by a newer version, or
+        corrupted — is skipped rather than failing the whole page.
         """
         sql = "SELECT * FROM refresh_runs ORDER BY started_at DESC, run_id DESC"
         params: tuple[int, ...] = ()
@@ -492,9 +668,7 @@ class Store:
         )
 
     # -- fetch state ----------------------------------------------------------
-    #
-    # A string-keyed cache beside the log: how far a fetch has read, and what
-    # the tool last saw of the configuration. Overwriting a key is fine; nothing
+    # A string-keyed cache beside the log. Overwriting a key is fine; nothing
     # the UI shows is derived from it.
 
     def get_fetch_state(self, key: str) -> str | None:
@@ -512,6 +686,47 @@ class Store:
                 SET value = excluded.value, updated_at = excluded.updated_at
             """,
             (key, value, _format_ts(utcnow())),
+        )
+
+    # -- rate limit -----------------------------------------------------------
+    # One reading, the last one any fetch saw. Belongs to the token, so every
+    # fetch path writes the same row.
+
+    def record_rate_limit(
+        self, remaining: int, limit: int, reset_at: datetime | None = None
+    ) -> None:
+        self._conn.execute(
+            """
+            INSERT INTO rate_limit_observation
+                (id, remaining, "limit", reset_at, observed_at)
+            VALUES (1, ?, ?, ?, ?)
+            ON CONFLICT (id) DO UPDATE SET
+                remaining = excluded.remaining,
+                "limit" = excluded."limit",
+                reset_at = excluded.reset_at,
+                observed_at = excluded.observed_at
+            """,
+            (
+                int(remaining),
+                int(limit),
+                None if reset_at is None else _format_ts(reset_at),
+                _format_ts(utcnow()),
+            ),
+        )
+
+    def rate_limit_observation(self) -> RateLimitObservation | None:
+        row = self._conn.execute(
+            'SELECT remaining, "limit", reset_at, observed_at'
+            " FROM rate_limit_observation WHERE id = 1"
+        ).fetchone()
+        if row is None:
+            return None
+        raw_reset = row["reset_at"]
+        return RateLimitObservation(
+            remaining=int(row["remaining"]),
+            limit=int(row["limit"]),
+            reset_at=None if raw_reset is None else _parse_ts(raw_reset),
+            observed_at=_parse_ts(row["observed_at"]),
         )
 
 

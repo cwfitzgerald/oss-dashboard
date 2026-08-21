@@ -124,6 +124,50 @@ async def test_index_and_settings_render(web: Harness) -> None:
 
 
 @pytest.mark.anyio
+async def test_the_stored_rate_limit_is_on_every_page_as_it_loads(
+    web: Harness,
+) -> None:
+    """The top bar says what the last fetch saw whether or not one is running."""
+    reset = web.service.now() + timedelta(minutes=20)
+    web.service.store.record_rate_limit(3214, 5000, reset)
+    local = reset.astimezone(local_timezone()).strftime("%H:%M")
+
+    async with client(web) as http:
+        for path in ("/", "/insights", "/log", "/settings"):
+            page = (await http.get(path)).text
+            assert f"rate limit 3,214/5,000 · resets {local}" in page
+            assert f'data-reset-at="{reset.isoformat()}"' in page
+            assert 'data-limit="5000"' in page
+
+
+@pytest.mark.anyio
+async def test_a_page_loaded_after_the_reset_shows_the_full_limit(
+    web: Harness,
+) -> None:
+    """Clock arithmetic, not a fetch: the budget comes back on its own."""
+    web.service.store.record_rate_limit(
+        12, 5000, web.service.now() - timedelta(minutes=1)
+    )
+
+    async with client(web) as http:
+        page = (await http.get("/")).text
+
+    assert "rate limit 5,000/5,000" in page
+    assert "· resets" not in page
+
+
+@pytest.mark.anyio
+async def test_a_page_says_nothing_about_a_limit_no_fetch_has_seen(
+    web: Harness,
+) -> None:
+    async with client(web) as http:
+        page = (await http.get("/")).text
+
+    assert "rate limit" not in page
+    assert "data-limit" not in page
+
+
+@pytest.mark.anyio
 async def test_pages_are_never_cached(web: Harness) -> None:
     """Back/forward must refetch: a bfcache snapshot goes stale the moment the
     event log changes underneath it."""
@@ -162,6 +206,7 @@ async def test_fragments_are_never_cached(web: Harness) -> None:
     async with client(web) as http:
         for path, params in (
             ("/list", {}),
+            ("/insights/list", {}),
             ("/log/feed", {}),
             ("/items/modal", {"id": item.item_id}),
             ("/items/history", {"id": item.item_id}),
@@ -177,16 +222,21 @@ async def test_fragments_are_never_cached(web: Harness) -> None:
 async def test_the_refresh_control_is_the_same_on_every_page(web: Harness) -> None:
     """One button and one panel, shared chrome rather than a per-page override."""
     async with client(web) as http:
-        for path in ("/", "/log", "/settings"):
+        for path in ("/", "/insights", "/log", "/settings"):
             page = (await http.get(path)).text
             for marker in (
                 'id="refresh"',
                 'id="ratelimit"',
+                # The panel is the run card, the same one on every page. It ships
+                # plain; the script marks it live while a fetch runs.
+                '<div class="entry run refresh-panel" id="log" hidden>',
+                'id="log-rest"',
                 'id="log-body"',
                 'id="log-dismiss"',
                 'data-unavailable="1"',  # no integration is wired up here
             ):
                 assert marker in page, f"{marker} missing from {path}"
+            assert page.count('id="log-body"') == 1, path
 
 
 @pytest.mark.anyio
@@ -2213,7 +2263,7 @@ def test_the_topbar_spans_the_window_but_its_contents_share_the_column() -> None
 @pytest.mark.anyio
 async def test_the_topbar_wraps_its_contents(web: Harness) -> None:
     async with client(web) as http:
-        for path in ("/", "/settings"):
+        for path in ("/", "/insights", "/settings"):
             assert '<div class="topbar-inner">' in (await http.get(path)).text
 
 
@@ -2231,7 +2281,10 @@ def test_the_refresh_button_locks_itself_while_a_refresh_runs() -> None:
     assert "setRefreshBusy(true);" in js
     # Any frame but the last one means a run is in flight, so a tab that joined
     # one already running locks its button too, and the last frame frees it.
-    assert "setRefreshBusy(!isEnd);" in js
+    # Only a dashboard frame speaks for this button: an insights press shares
+    # the stream and must not unlock it.
+    assert "if (insights) setInsightsBusy(!isEnd);" in js
+    assert "else setRefreshBusy(!isEnd);" in js
     assert "function liveJoin()" in js
 
 
@@ -2614,9 +2667,291 @@ async def test_a_bad_cluster_window_is_refused(web: Harness) -> None:
     assert "error=" in response.headers["location"]
 
 
+@pytest.mark.anyio
+async def test_the_rate_limit_floor_is_editable_from_the_settings_page(
+    web: Harness,
+) -> None:
+    async with client(web) as http:
+        page = (await http.get("/settings")).text
+        assert 'name="rate_limit_floor" value="1000"' in page
+        response = await http.post(
+            "/settings/insights", data={"rate_limit_floor": "250"}
+        )
+        assert response.status_code == 303
+        assert (
+            'name="rate_limit_floor" value="250"' in (await http.get("/settings")).text
+        )
+
+    written = web.path.read_text(encoding="utf-8")
+    assert "rate_limit_floor = 250" in written
+    assert "# Kept by hand. This comment must survive every settings write." in written
+
+
+@pytest.mark.anyio
+async def test_a_bad_rate_limit_floor_is_refused(web: Harness) -> None:
+    async with client(web) as http:
+        response = await http.post(
+            "/settings/insights", data={"rate_limit_floor": "-4"}
+        )
+        assert response.status_code == 303
+        assert "error=" in response.headers["location"]
+        assert 'name="rate_limit_floor" value="1000"' in (
+            await http.get("/settings")
+        ).text
+
+    assert "rate_limit_floor" not in web.path.read_text(encoding="utf-8")
+
+
 def test_the_log_page_replaces_its_feed_when_a_run_ends() -> None:
     """No polling and no second SSE topic: one fetch of the fragment."""
     js = _app_js()
     assert "fetch('/log/feed'" in js
     assert "liveEnd();" in js
     assert "setInterval" not in js
+
+
+# --- data management ----------------------------------------------------------
+# The two erasures. Each is whole, each is behind a phrase I have to type, and
+# neither may reach the other's tables or the settings file.
+
+
+def _seed_insights(web: Harness) -> object:
+    """One pull request with a timeline, a fetch record and a permission row."""
+    from oss_dashboard.insights.models import (
+        EventKind as TimelineKind,
+    )
+    from oss_dashboard.insights.models import (
+        PrSnapshot,
+        PrState,
+        RepoFetchState,
+        TimelineEvent,
+    )
+    from oss_dashboard.insights.store import InsightsStore
+
+    now = utcnow()
+    store = InsightsStore(web.service.store)
+    store.upsert_pr(
+        "gfx-rs/wgpu",
+        PrSnapshot(
+            number=11,
+            node_id="PR_11",
+            title="mipmap generation",
+            author="quartzvale",
+            author_association="CONTRIBUTOR",
+            state=PrState.OPEN,
+            is_draft=False,
+            created_at=now - timedelta(days=9),
+            updated_at=now - timedelta(days=1),
+            closed_at=None,
+            merged_at=None,
+            assignees=("cwfitzgerald",),
+        ),
+    )
+    store.replace_events(
+        "gfx-rs/wgpu",
+        11,
+        [
+            TimelineEvent(
+                key="c11",
+                number=11,
+                kind=TimelineKind.COMMENT,
+                actor="cwfitzgerald",
+                actor_association="MEMBER",
+                review_state=None,
+                subject=None,
+                occurred_at=now - timedelta(days=4),
+            )
+        ],
+    )
+    store.set_repo_state(
+        "gfx-rs/wgpu",
+        RepoFetchState(last_refreshed_at=now, watermark=now, backfill_done=True),
+    )
+    store.set_permissions("gfx-rs/wgpu", {"cwfitzgerald": "admin"}, now)
+    return store
+
+
+@pytest.mark.anyio
+async def test_the_settings_page_says_what_each_erasure_takes_and_what_to_type(
+    web: Harness,
+) -> None:
+    web.service.add_manual_item("something to lose")
+    _seed_insights(web)
+    async with client(web) as http:
+        page = (await http.get("/settings")).text
+
+    assert "Data management" in page
+    assert 'action="/settings/erase/insights"' in page
+    assert 'action="/settings/erase/dashboard"' in page
+    # The phrase is printed, so there is nothing to guess, and the field carries
+    # it as a pattern as well — the server is still the gate.
+    assert "<code>insights data</code>" in page
+    assert "<code>dashboard data</code>" in page
+    assert 'pattern="insights data"' in page
+    assert 'pattern="dashboard data"' in page
+    assert '<button class="btn danger" type="submit">Erase insights data' in page
+    assert '<button class="btn danger" type="submit">Erase dashboard data' in page
+    # Counted, so pressing is an informed act and the aftermath is visible.
+    assert "1 pull request for 1 repository" in page
+    assert "1 event over 1 item" in page
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "path", ["/settings/erase/insights", "/settings/erase/dashboard"]
+)
+@pytest.mark.parametrize(
+    "typed", [None, "", "  ", "insights", "dashboard", "erase", "INSIGHTS DATA"]
+)
+async def test_an_erase_without_the_phrase_deletes_nothing(
+    web: Harness, path: str, typed: str | None
+) -> None:
+    web.service.add_manual_item("keep me")
+    _seed_insights(web)
+    store = web.service.store
+    before = (store.event_count(), store.item_count())
+
+    async with client(web) as http:
+        response = await http.post(
+            path, data={} if typed is None else {"confirm": typed}
+        )
+
+    assert response.status_code == 303
+    assert "error=" in response.headers["location"]
+    assert (store.event_count(), store.item_count()) == before
+    assert store.connection.execute(
+        "SELECT COUNT(*) AS n FROM insights_prs"
+    ).fetchone()["n"] == 1
+
+
+@pytest.mark.anyio
+async def test_erasing_the_insights_data_leaves_the_log_and_the_settings(
+    web: Harness,
+) -> None:
+    item = web.service.add_manual_item("keep me")
+    _seed_insights(web)
+    store = web.service.store
+    settings_before = web.path.read_text(encoding="utf-8")
+
+    async with client(web) as http:
+        response = await http.post(
+            "/settings/erase/insights", data={"confirm": "insights data"}
+        )
+        assert response.status_code == 303
+        assert "notice=" in response.headers["location"]
+        page = (await http.get("/insights")).text
+
+    for table in ("insights_prs", "insights_timeline", "insights_repo_state",
+                  "insights_permissions"):
+        assert store.connection.execute(
+            f"SELECT COUNT(*) AS n FROM {table}"
+        ).fetchone()["n"] == 0
+    # Out of scope: my log, my item, and the file this page writes.
+    assert store.event_count() == 1
+    assert web.service.projection(item.item_id) is not None
+    assert web.path.read_text(encoding="utf-8") == settings_before
+    # The page reads as a repository with nothing stored.
+    assert "mipmap generation" not in page
+    assert "0 PRs tracked \u00b7 last refreshed never" in page
+
+
+@pytest.mark.anyio
+async def test_erasing_the_dashboard_data_leaves_the_insights_store_and_the_settings(
+    web: Harness,
+) -> None:
+    item = web.service.add_manual_item("lose me")
+    web.service.mark_done(item.item_id)
+    _seed_insights(web)
+    from oss_dashboard.runs import RunKind, RunRecord
+
+    store = web.service.store
+    store.set_fetch_state("notifications:since", utcnow().isoformat())
+    store.record_run(
+        RunRecord(
+            run_id="run-1",
+            kind=RunKind.REFRESH,
+            started_at=utcnow(),
+            finished_at=utcnow(),
+            seq_from=0,
+            seq_to=store.max_event_seq(),
+            event_seqs=(),
+        )
+    )
+
+    async with client(web) as http:
+        response = await http.post(
+            "/settings/erase/dashboard", data={"confirm": "dashboard data"}
+        )
+        assert response.status_code == 303
+        assert "notice=" in response.headers["location"]
+        index = (await http.get("/?state=all")).text
+        log = (await http.get("/log")).text
+        insights = (await http.get("/insights")).text
+
+    assert store.event_count() == 0
+    assert store.item_count() == 0
+    assert store.run_count() == 0
+    # A first refresh from here: no watermark and no cursor is left.
+    assert store.get_fetch_state("notifications:since") is None
+    assert "lose me" not in rendered_list(index)
+    assert "run-1" not in log
+    # Out of scope: the insights store and the settings file.
+    assert "mipmap generation" in insights
+    assert (
+        "# Kept by hand. This comment must survive every settings write."
+        in web.path.read_text(encoding="utf-8")
+    )
+    assert [repo.full_name for repo in Config.load(web.path).repositories] == [
+        "gfx-rs/wgpu",
+        "connorf/solo",
+    ]
+
+
+@pytest.mark.anyio
+async def test_an_erase_tells_every_connected_page_to_start_over(
+    web: Harness,
+) -> None:
+    """No per-row message can carry a page to a store with nothing in it, so the
+    erasures send the one event that already means "start over"."""
+    from oss_dashboard.service import TOPIC_ITEM, TOPIC_STALE
+    from oss_dashboard.web.sse import event_stream
+    from oss_dashboard.web.templating import build_templates
+    from oss_dashboard.web.urlstate import parse_view
+    from starlette.datastructures import QueryParams
+
+    subscription = web.service.bus.subscribe([TOPIC_ITEM, TOPIC_STALE])
+    async with client(web) as http:
+        await http.post(
+            "/settings/erase/dashboard", data={"confirm": "dashboard data"}
+        )
+        await http.post(
+            "/settings/erase/insights", data={"confirm": "insights data"}
+        )
+        # A refused erase changes nothing, so it says nothing.
+        await http.post("/settings/erase/insights", data={"confirm": "nope"})
+
+    stream = event_stream(
+        build_templates(), web.service, subscription, parse_view(QueryParams(""))
+    )
+    subscription.close()
+    frames = [frame async for frame in stream]
+    assert [frame["event"] for frame in frames] == ["stale", "stale"]
+
+
+@pytest.mark.anyio
+async def test_an_insights_erase_retires_the_derivations_held_in_this_process(
+    web: Harness,
+) -> None:
+    """A trace cached under the version the rows were read at must not outlive
+    them: the page would draw pull requests the store no longer holds."""
+    _seed_insights(web)
+    async with client(web) as http:
+        assert "mipmap generation" in (await http.get("/insights")).text
+        assert web.app.state.insights_derivations._entries
+        await http.post(
+            "/settings/erase/insights", data={"confirm": "insights data"}
+        )
+        assert not web.app.state.insights_derivations._entries
+        page = (await http.get("/insights")).text
+
+    assert "mipmap generation" not in page

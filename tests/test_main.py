@@ -12,8 +12,10 @@ from oss_dashboard import main as entry
 from oss_dashboard.config import (
     CONFIG_FILENAME,
     DATABASE_FILENAME,
+    DEFAULT_INSIGHTS_RATE_LIMIT_FLOOR,
     SCHEMA_VERSION,
     Config,
+    ConfigError,
 )
 from oss_dashboard.events import (
     EventKind,
@@ -294,6 +296,73 @@ def test_fetch_item_fn_is_the_only_route_to_a_single_item_fetch(
     ref = GitHubRef("gfx-rs", "wgpu", 7412)
     asyncio.run(app.state.fetch_item_fn(ref))
     assert fetched == [ref]
+
+
+def test_insights_refresh_fn_passes_the_configured_rate_limit_floor(
+    data_home: Path, served: list, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Read at press time, so a settings change holds without a restart."""
+    floors: list = []
+
+    async def fake_refresh_repository(store, owner, name, **kwargs: object):
+        floors.append(kwargs["rate_limit_floor"])
+        return None
+
+    monkeypatch.setattr(entry, "refresh_repository", fake_refresh_repository)
+    monkeypatch.setattr(entry, "_stored_assignees", lambda store, repo: ())
+
+    data_home.mkdir(parents=True)
+    path = data_home / CONFIG_FILENAME
+    path.write_text(
+        f"schema_version = {SCHEMA_VERSION}\n\n[insights]\nrate_limit_floor = 250\n",
+        encoding="utf-8",
+    )
+
+    assert entry.main([]) == 0
+    app = served[0][0]
+    assert floors == []  # nothing fetched on the way up
+
+    asyncio.run(app.state.insights_refresh_fn("gfx-rs", "wgpu"))
+    assert floors == [250]
+
+    app.state.service.config.set_insights_rate_limit_floor(400)
+    asyncio.run(app.state.insights_refresh_fn("gfx-rs", "wgpu"))
+    assert floors == [250, 400]
+
+
+def test_insights_refresh_fn_presses_with_the_default_on_an_unreadable_floor(
+    data_home: Path, served: list, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A value edited in by hand must not leave the button spinning."""
+    floors: list = []
+
+    async def fake_refresh_repository(store, owner, name, **kwargs: object):
+        floors.append(kwargs["rate_limit_floor"])
+        return None
+
+    monkeypatch.setattr(entry, "refresh_repository", fake_refresh_repository)
+    monkeypatch.setattr(entry, "_stored_assignees", lambda store, repo: ())
+
+    data_home.mkdir(parents=True)
+    path = data_home / CONFIG_FILENAME
+    path.write_text(
+        f"schema_version = {SCHEMA_VERSION}\n\n[insights]\nrate_limit_floor = 250\n",
+        encoding="utf-8",
+    )
+
+    assert entry.main([]) == 0
+    app = served[0][0]
+
+    # Unreadable only once the server is up, which is what a hand edit to the
+    # file does: startup validation is behind us and the press is the first
+    # thing to read the value.
+    def unreadable(self: Config) -> int:
+        raise ConfigError("insights.rate_limit_floor: got 'lots'")
+
+    monkeypatch.setattr(Config, "insights_rate_limit_floor", property(unreadable))
+
+    asyncio.run(app.state.insights_refresh_fn("gfx-rs", "wgpu"))
+    assert floors == [DEFAULT_INSIGHTS_RATE_LIMIT_FLOOR]
 
 
 # --- startup reconciliation ---------------------------------------------------

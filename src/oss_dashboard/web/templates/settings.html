@@ -9,6 +9,7 @@
   </div>
   {% endif %}
   {% if error %}<div class="notice bad">{{ error }}</div>{% endif %}
+  {% if notice %}<div class="notice quiet" id="notice">{{ notice }}</div>{% endif %}
   <p class="note">Written to <code>{{ config_path }}</code>. Hand edits, comments and unknown keys survive everything on this page.</p>
 
   <h2>Theme</h2>
@@ -25,6 +26,16 @@
     <label class="opt">Log cluster window
       <input type="number" name="cluster_window_minutes" value="{{ cluster_window_minutes }}" min="0" step="1" class="num" aria-label="Log cluster window in minutes">
       minutes
+    </label>
+    <button class="btn primary" type="submit">Save</button>
+  </form>
+
+  <h2>Insights</h2>
+  <p class="note">A repository refresh stops when the GitHub rate limit falls this low, and the next press continues where it stopped. Zero spends the whole limit.</p>
+  <form method="post" action="/settings/insights" class="inline">
+    <label class="opt">Refresh stops when the rate limit falls to this floor
+      <input type="number" name="rate_limit_floor" value="{{ rate_limit_floor }}" min="0" step="1" class="num" aria-label="Insights rate limit floor in points">
+      points
     </label>
     <button class="btn primary" type="submit">Save</button>
   </form>
@@ -210,4 +221,24 @@
     <input type="hidden" name="count" value="{{ presets|length + 1 }}">
     <button class="btn primary" type="submit">Save presets</button>
   </form>
+
+  <h2>Data management</h2>
+  <p class="note">The only two things in this tool that delete. Each erases everything it names, never part of it, and only when you have typed what it erases. Nothing here contacts GitHub. The settings file survives both, so the repositories, priority levels and time presets above stay where they are.</p>
+  <div class="zone danger">
+    <p class="note">Insights holds {{ insights_totals.prs }} pull request{{ "" if insights_totals.prs == 1 else "s" }} for {{ insights_totals.repos }} repositor{{ "y" if insights_totals.repos == 1 else "ies" }}. It is a rebuildable cache of GitHub, so the only cost is the backfill that restores it: the next <strong>Refresh repository</strong> press starts one.</p>
+    <form method="post" action="/settings/erase/insights" class="inline">
+      <label class="opt">Type <code>{{ erase_phrases.insights }}</code>
+        <input type="text" name="confirm" pattern="{{ erase_phrases.insights }}" autocomplete="off" required aria-label="Type {{ erase_phrases.insights }} to confirm">
+      </label>
+      <button class="btn danger" type="submit">Erase insights data</button>
+    </form>
+    <hr>
+    <p class="note">The dashboard holds {{ event_count }} event{{ "" if event_count == 1 else "s" }} over {{ item_count }} item{{ "" if item_count == 1 else "s" }}, and {{ run_count }} recorded run{{ "" if run_count == 1 else "s" }}. That log is the record of your actions and cannot be rebuilt: the dones, snoozes, reminders and history go with it, and the next refresh starts over as a first refresh does.</p>
+    <form method="post" action="/settings/erase/dashboard" class="inline">
+      <label class="opt">Type <code>{{ erase_phrases.dashboard }}</code>
+        <input type="text" name="confirm" pattern="{{ erase_phrases.dashboard }}" autocomplete="off" required aria-label="Type {{ erase_phrases.dashboard }} to confirm">
+      </label>
+      <button class="btn danger" type="submit">Erase dashboard data</button>
+    </form>
+  </div>
 {% endblock %}

@@ -140,6 +140,26 @@ def test_a_single_item_fetch_is_recorded_as_a_run(
     assert record.outcome.item_id == item.item_id
 
 
+def test_a_stored_count_reads_back_as_a_number() -> None:
+    """A payload may hold a count as text; the instant stays the text it was
+    written as."""
+    outcome = RunOutcome.from_payload(
+        {
+            "rate_limit": {
+                "remaining": "4990",
+                "limit": 5000,
+                "reset_at": "2026-08-20T12:00:00+00:00",
+            }
+        }
+    )
+
+    assert outcome.rate_limit == {
+        "remaining": 4990,
+        "limit": 5000,
+        "reset_at": "2026-08-20T12:00:00+00:00",
+    }
+
+
 def test_a_run_that_wrote_nothing_is_still_a_row(store: Store) -> None:
     """A gap in the Log would be indistinguishable from a refresh nobody pressed."""
     record = run(store, lambda _collector: None, outcome=RunOutcome(items_recorded=44))

@@ -10,7 +10,14 @@ from oss_dashboard.config import Config
 from oss_dashboard.evaluate import Projection, evaluate
 from oss_dashboard.events import Event, EventKind, ItemIdentity, ItemState
 from oss_dashboard.service import Service, SortKey
-from oss_dashboard.web.display import icon_for, item_anchor, item_list_href
+from oss_dashboard.snooze import local_timezone
+from oss_dashboard.store import RateLimitObservation
+from oss_dashboard.web.display import (
+    icon_for,
+    item_anchor,
+    item_list_href,
+    rate_limit_label,
+)
 from oss_dashboard.web.templating import build_templates, render_row
 from oss_dashboard.web.urlstate import View
 
@@ -236,3 +243,37 @@ def test_an_answered_active_row_renders_bare(config: Config) -> None:
     html = row(answered)
     assert 'class="sep"' not in html
     assert 'class="reason' not in html
+
+
+# --- the rate-limit line ------------------------------------------------------
+
+
+def observed(remaining: int, reset_at) -> RateLimitObservation:
+    return RateLimitObservation(
+        remaining=remaining, limit=5000, reset_at=reset_at, observed_at=at()
+    )
+
+
+def test_no_reading_is_no_line() -> None:
+    assert rate_limit_label(None, NOW) == ""
+
+
+def test_a_reading_names_the_budget_and_when_it_comes_back() -> None:
+    reset = at(days=30, minutes=32)
+    local = reset.astimezone(local_timezone()).strftime("%H:%M")
+    assert (
+        rate_limit_label(observed(3214, reset), NOW)
+        == f"rate limit 3,214/5,000 · resets {local}"
+    )
+
+
+def test_a_reading_without_a_reset_says_only_the_budget() -> None:
+    assert rate_limit_label(observed(3214, None), NOW) == "rate limit 3,214/5,000"
+
+
+def test_past_the_reset_the_budget_reads_full() -> None:
+    """No fetch confirms this: the reading named the moment it comes back."""
+    assert (
+        rate_limit_label(observed(12, at(days=30, minutes=-1)), NOW)
+        == "rate limit 5,000/5,000"
+    )
