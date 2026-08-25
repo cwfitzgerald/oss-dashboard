@@ -24,6 +24,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import FormData, QueryParams
 from starlette.requests import Request
 from starlette.responses import (
+    HTMLResponse,
     JSONResponse,
     RedirectResponse,
     Response,
@@ -278,7 +279,17 @@ async def list_fragment(request: Request) -> Response:
     )
 
 
-async def settings_page(request: Request) -> Response:
+def _settings_context(
+    request: Request, params: Mapping[str, str] | None = None
+) -> dict[str, object]:
+    """Everything the settings page and every one of its sections reads.
+
+    One builder for both, so a section redrawn on its own says exactly what a
+    fresh page load would say. `params` carries the messages a redirect would
+    have put in the URL.
+    """
+    if params is None:
+        params = request.query_params
     service = _service(request)
     config = service.config
     try:
@@ -290,10 +301,7 @@ async def settings_page(request: Request) -> Response:
     except ConfigError:
         wake_time = DEFAULT_WAKE_TIME
     store = service.store
-    return _templates(request).TemplateResponse(
-        request,
-        "settings.html",
-        {
+    return {
             "nav": "settings",
             "dashboard_tiers": service.wait_tiers,
             "insights_tiers": service.insights_wait_tiers,
@@ -322,14 +330,21 @@ async def settings_page(request: Request) -> Response:
             "weekdays": list(Weekday),
             "config_path": config.path or "(unsaved)",
             "problems": config.validate(),
-            "error": request.query_params.get("error"),
-            "notice": request.query_params.get("notice"),
-            "repo_error": request.query_params.get("repo_error"),
-            "repo_warning": request.query_params.get("repo_warning"),
-            "add_name": request.query_params.get("add_name", ""),
-            "add_kind": _add_kind(request.query_params.get("add_kind", "")),
-            "add_default": request.query_params.get("add_default") == "1",
-        },
+            "error": params.get("error"),
+            "notice": params.get("notice"),
+            "repo_error": params.get("repo_error"),
+            "repo_warning": params.get("repo_warning"),
+            "add_name": params.get("add_name", ""),
+            "add_kind": _add_kind(params.get("add_kind", "")),
+            "add_default": params.get("add_default") == "1",
+    }
+
+
+async def settings_page(request: Request) -> Response:
+    return _templates(request).TemplateResponse(
+        request,
+        "settings.html",
+        _settings_context(request),
         headers=NO_STORE_HEADERS,
     )
 
@@ -2345,6 +2360,86 @@ async def settings_erase_dashboard(request: Request) -> Response:
     )
 
 
+# --- settings sections --------------------------------------------------------
+# The page is a run of sections, and a settings write redraws one of them rather
+# than the page. The browser names the section it is editing; the same context
+# builds it either way, so a redrawn section and a fresh page load agree.
+
+#: Section name to the partial that draws it. The name is also the DOM handle.
+SETTINGS_SECTIONS: dict[str, str] = {
+    "theme": "partials/settings_theme.html",
+    "log": "partials/settings_log.html",
+    "insights": "partials/settings_insights.html",
+    "repositories": "partials/settings_repositories.html",
+    "priorities": "partials/settings_priorities.html",
+    "presets": "partials/settings_presets.html",
+    "tiers-dashboard": "partials/settings_tiers.html",
+    "tiers-insights": "partials/settings_tiers.html",
+    "data": "partials/settings_data.html",
+}
+
+#: The header the browser names the section in. It rides outside the body
+#: because the handlers read the body strictly and an extra field would reach
+#: them; the redirect path must stay byte-identical to what a form posts.
+SETTINGS_SECTION_HEADER = "x-settings-section"
+
+
+def _render_settings_section(request: Request, section: str, params) -> str:
+    context = _settings_context(request, params)
+    if section.startswith("tiers-"):
+        page = section.removeprefix("tiers-")
+        insights = page == "insights"
+        context["page"] = page
+        context["tiers"] = context["insights_tiers" if insights else "dashboard_tiers"]
+        context["clock"] = display.format_days if insights else display.format_waiting
+    context["request"] = request
+    return _templates(request).get_template(SETTINGS_SECTIONS[section]).render(context)
+
+
+async def settings_section(request: Request) -> Response:
+    """One section on its own, for the page to redraw it without reloading."""
+    name = request.query_params.get("name", "")
+    if name not in SETTINGS_SECTIONS:
+        return Response(status_code=404)
+    return HTMLResponse(
+        _render_settings_section(request, name, request.query_params),
+        headers=NO_STORE_HEADERS,
+    )
+
+
+def _settings_json(handler):
+    """Answer a settings write with the redrawn section when the page asks for it.
+
+    The handler is untouched: it still answers a form post with the redirect,
+    which is what a browser without scripting follows. This reads the messages
+    back out of that redirect, so the two answers cannot say different things.
+    """
+
+    async def wrapped(request: Request) -> Response:
+        response = await handler(request)
+        section = request.headers.get(SETTINGS_SECTION_HEADER, "")
+        location = response.headers.get("location", "")
+        if section not in SETTINGS_SECTIONS or not location.startswith("/settings"):
+            return response
+        params = dict(parse_qsl(urlsplit(location).query))
+        error = params.get("error")
+        return JSONResponse(
+            {
+                "ok": error is None,
+                "error": error,
+                "notice": params.get("notice"),
+                "theme": _theme_attr(_config(request)),
+                "section": section,
+                "html": _render_settings_section(request, section, params),
+            },
+            headers=NO_STORE_HEADERS,
+        )
+
+    wrapped.__name__ = handler.__name__
+    wrapped.__doc__ = handler.__doc__
+    return wrapped
+
+
 # --- table --------------------------------------------------------------------
 
 
@@ -2362,6 +2457,7 @@ def build_routes() -> list:
         Route("/insights/export", insights_export),
         Route("/insights/import", insights_import, methods=["POST"]),
         Route("/settings", settings_page),
+        Route("/settings/section", settings_section),
         Route("/events", events_endpoint),
         Route("/api/resolve", api_resolve),
         Route("/add", add_item, methods=["POST"]),
@@ -2376,25 +2472,25 @@ def build_routes() -> list:
         Route("/items/remind", item_remind, methods=["POST"]),
         Route("/items/remind/cancel", item_cancel_reminder, methods=["POST"]),
         Route("/refresh", start_refresh, methods=["POST"]),
-        Route("/settings/theme", set_theme, methods=["POST"]),
-        Route("/settings/repositories/add", add_repository, methods=["POST"]),
-        Route("/settings/repositories/remove", remove_repository, methods=["POST"]),
-        Route("/settings/repositories/kind", set_repository_kind, methods=["POST"]),
+        Route("/settings/theme", _settings_json(set_theme), methods=["POST"]),
+        Route("/settings/repositories/add", _settings_json(add_repository), methods=["POST"]),
+        Route("/settings/repositories/remove", _settings_json(remove_repository), methods=["POST"]),
+        Route("/settings/repositories/kind", _settings_json(set_repository_kind), methods=["POST"]),
         Route(
-            "/settings/repositories/default", set_default_repository, methods=["POST"]
+            "/settings/repositories/default", _settings_json(set_default_repository), methods=["POST"]
         ),
-        Route("/settings/snooze", save_snooze_settings, methods=["POST"]),
-        Route("/settings/log", set_log_settings, methods=["POST"]),
-        Route("/settings/insights", set_insights_settings, methods=["POST"]),
-        Route("/settings/priorities", save_priority_levels, methods=["POST"]),
-        Route("/settings/priorities/add", add_priority_level, methods=["POST"]),
-        Route("/settings/priorities/move", move_priority_level, methods=["POST"]),
+        Route("/settings/snooze", _settings_json(save_snooze_settings), methods=["POST"]),
+        Route("/settings/log", _settings_json(set_log_settings), methods=["POST"]),
+        Route("/settings/insights", _settings_json(set_insights_settings), methods=["POST"]),
+        Route("/settings/priorities", _settings_json(save_priority_levels), methods=["POST"]),
+        Route("/settings/priorities/add", _settings_json(add_priority_level), methods=["POST"]),
+        Route("/settings/priorities/move", _settings_json(move_priority_level), methods=["POST"]),
         Route("/settings/priorities/confirm-remove", confirm_remove_priority_level),
-        Route("/settings/priorities/remove", remove_priority_level, methods=["POST"]),
-        Route("/settings/tiers", save_wait_tiers, methods=["POST"]),
-        Route("/settings/tiers/add", add_wait_tier, methods=["POST"]),
-        Route("/settings/tiers/remove", remove_wait_tier, methods=["POST"]),
-        Route("/settings/erase/insights", settings_erase_insights, methods=["POST"]),
-        Route("/settings/erase/dashboard", settings_erase_dashboard, methods=["POST"]),
+        Route("/settings/priorities/remove", _settings_json(remove_priority_level), methods=["POST"]),
+        Route("/settings/tiers", _settings_json(save_wait_tiers), methods=["POST"]),
+        Route("/settings/tiers/add", _settings_json(add_wait_tier), methods=["POST"]),
+        Route("/settings/tiers/remove", _settings_json(remove_wait_tier), methods=["POST"]),
+        Route("/settings/erase/insights", _settings_json(settings_erase_insights), methods=["POST"]),
+        Route("/settings/erase/dashboard", _settings_json(settings_erase_dashboard), methods=["POST"]),
         Mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static"),
     ]

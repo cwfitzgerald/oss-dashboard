@@ -40,6 +40,7 @@ from oss_dashboard.snooze import local_timezone
 from oss_dashboard.store import Store
 from oss_dashboard.web import create_app
 from oss_dashboard.web.display import ICONS
+from oss_dashboard.web.routes import SETTINGS_SECTIONS
 
 CONFIG_WITH_COMMENTS = """\
 # Kept by hand. This comment must survive every settings write.
@@ -3521,3 +3522,123 @@ async def test_the_settings_screen_draws_a_clock_in_each_tier_colour(
     assert "Wait clock tiers" in page
     assert '<span class="wait" style="color:color-mix(in srgb,#9a6700 65%,var(--fg))"' in page
     assert 'name="threshold_0" value="3d"' in page
+
+
+# --- settings sections --------------------------------------------------------
+# A settings write answers a form post with the redirect a browser follows, and
+# the same write answers a page that named its section with that section redrawn.
+# The two must never say different things.
+
+SECTION = {"x-settings-section": "theme"}
+
+
+@pytest.mark.anyio
+async def test_a_named_section_comes_back_redrawn(web: Harness) -> None:
+    async with client(web) as http:
+        response = await http.post(
+            "/settings/theme", data={"theme": "dark"}, headers=SECTION
+        )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["ok"] is True
+    assert body["error"] is None
+    assert body["section"] == "theme"
+    assert body["theme"] == "dark"
+    assert 'data-section="theme"' in body["html"]
+    assert 'value="dark" checked' in body["html"]
+    assert Config.load(web.path).theme.value == "dark"
+
+
+@pytest.mark.anyio
+async def test_an_unnamed_section_still_gets_the_redirect(web: Harness) -> None:
+    """A browser without scripting posts the same form and must be redirected."""
+    async with client(web) as http:
+        response = await http.post("/settings/theme", data={"theme": "dark"})
+    assert response.status_code == 303
+    assert response.headers["location"] == "/settings"
+
+
+@pytest.mark.anyio
+async def test_a_refused_write_says_so_in_the_section_answer(web: Harness) -> None:
+    async with client(web) as http:
+        response = await http.post(
+            "/settings/theme", data={"theme": "chartreuse"}, headers=SECTION
+        )
+    body = response.json()
+    assert body["ok"] is False
+    assert body["error"] == "unknown theme"
+    assert 'value="system" checked' in body["html"]
+
+
+@pytest.mark.anyio
+async def test_a_section_redraw_reads_the_written_value(web: Harness) -> None:
+    async with client(web) as http:
+        await http.post(
+            "/settings/log",
+            data={"cluster_window_minutes": "45"},
+            headers={"x-settings-section": "log"},
+        )
+        fragment = await http.get("/settings/section", params={"name": "log"})
+    assert fragment.status_code == 200
+    assert 'value="45"' in fragment.text
+    assert 'data-section="log"' in fragment.text
+
+
+@pytest.mark.anyio
+async def test_an_unknown_section_is_not_a_section(web: Harness) -> None:
+    async with client(web) as http:
+        assert (
+            await http.get("/settings/section", params={"name": "nope"})
+        ).status_code == 404
+        response = await http.post(
+            "/settings/theme",
+            data={"theme": "dark"},
+            headers={"x-settings-section": "nope"},
+        )
+    assert response.status_code == 303
+
+
+@pytest.mark.anyio
+async def test_every_section_the_page_draws_can_be_drawn_alone(web: Harness) -> None:
+    """The page is its sections. One that only the whole page can draw would be
+    a section a write cannot redraw."""
+    async with client(web) as http:
+        page = (await http.get("/settings")).text
+        for name in SETTINGS_SECTIONS:
+            assert f'data-section="{name}"' in page
+            fragment = await http.get("/settings/section", params={"name": name})
+            assert fragment.status_code == 200
+            assert f'data-section="{name}"' in fragment.text
+
+
+@pytest.mark.anyio
+async def test_a_preset_is_removed_by_the_press_and_not_by_an_edit(
+    web: Harness,
+) -> None:
+    """The remove field rides on the button, so redrawing after a rename cannot
+    drop a preset."""
+    async with client(web) as http:
+        before = web.service.snooze_presets
+        assert len(before) > 1
+        form = {"count": str(len(before) + 1), "default_wake_time": "09:00"}
+        for index, preset in enumerate(before):
+            form[f"p{index}_order"] = str(index + 1)
+            form[f"p{index}_label"] = preset.label
+            form[f"p{index}_kind"] = preset.kind.value
+            form[f"p{index}_amount"] = "1"
+            form[f"p{index}_unit"] = "days"
+            form[f"p{index}_weekday"] = "monday"
+            form[f"p{index}_time"] = ""
+        form["p0_label"] = "renamed"
+
+        await http.post("/settings/snooze", data=form)
+        assert [p.label for p in web.service.snooze_presets][0] == "renamed"
+        assert len(web.service.snooze_presets) == len(before)
+
+        removed = await http.post(
+            "/settings/snooze",
+            data={**form, "p0_remove": "1"},
+            headers={"x-settings-section": "presets"},
+        )
+        assert removed.json()["ok"] is True
+        assert len(web.service.snooze_presets) == len(before) - 1

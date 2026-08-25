@@ -445,11 +445,237 @@
   window.addEventListener('resize', repin);
   window.addEventListener('scroll', repin, true);
 
-  // ---------- settings: selects that save themselves ------------------------
+  // ---------- settings ------------------------------------------------------
+  // A setting is written when I leave the field, and the section it lives in is
+  // redrawn from the answer. Nothing else on the page moves, and the page never
+  // reloads. The Save buttons stay in the markup for a browser without
+  // scripting, which posts the same form and follows the same redirect.
+  const settingsPage = $('#settings-page');
+
   document.addEventListener('change', (event) => {
     const select = event.target.closest('[data-submit-on-change]');
     if (select && select.form) select.form.requestSubmit();
   });
+
+  function sectionOf(form) {
+    const holder = form.closest('[data-section]');
+    if (holder) return holder.dataset.section;
+    // The priority remove form lives in the modal, outside every section.
+    return form.dataset.section || '';
+  }
+
+  // What a landed write reads as, beside the control that carried it.
+  const SAVED_MARK = '✓';
+
+  // A control's name is not unique on its own: a radio group shares one across
+  // its options, so the value tells them apart.
+  const KEY_SPLIT = ' ';
+
+  function keyOf(el) {
+    if (!el || !el.name) return null;
+    return el.type === 'radio' ? el.name + KEY_SPLIT + el.value : el.name;
+  }
+
+  function findByKey(root, key) {
+    if (!key) return null;
+    const [name, value] = key.split(KEY_SPLIT);
+    const found = root.querySelectorAll('[name="' + CSS.escape(name) + '"]');
+    if (value === undefined) return found[0] || null;
+    for (const el of found) if (el.value === value) return el;
+    return null;
+  }
+
+  // The mark is positioned in the page's own coordinates rather than laid out,
+  // so it scrolls with the control it belongs to and moves nothing.
+  let markTimer = null;
+
+  // What the mark is placed after. A control usually sits inside its own
+  // wording, and the mark belongs after that rather than in the middle of it.
+  // One radio is not the setting either: the setting is the row of options, so
+  // the mark clears the whole row. Only the options on that line count — the
+  // default and bot columns are a radio group running down a table, and the
+  // mark must not jump the width of one.
+  function markBox(el) {
+    return el.closest('label') || el;
+  }
+
+  function anchorFor(control) {
+    const own = markBox(control);
+    if (control.type !== 'radio' || !control.form) return own;
+    const rect = own.getBoundingClientRect();
+    const middle = rect.top + rect.height / 2;
+    let widest = own;
+    for (const peer of control.form.elements) {
+      if (peer.type !== 'radio' || peer.name !== control.name) continue;
+      const box = markBox(peer);
+      const other = box.getBoundingClientRect();
+      if (middle < other.top || middle > other.bottom) continue;
+      if (other.right > widest.getBoundingClientRect().right) widest = box;
+    }
+    return widest;
+  }
+
+  function showMark(anchor, text, bad) {
+    if (!settingsPage || !anchor) return;
+    let mark = $('#settings-mark');
+    if (!mark) {
+      mark = document.createElement('span');
+      mark.id = 'settings-mark';
+      settingsPage.appendChild(mark);
+    }
+    const base = settingsPage.getBoundingClientRect();
+    const rect = anchorFor(anchor).getBoundingClientRect();
+    mark.className = 'settings-mark' + (bad ? ' bad' : ' ok');
+    mark.textContent = text;
+    mark.style.top = (rect.top - base.top + rect.height / 2) + 'px';
+    // A refusal can be a sentence. It is pulled back inside the page rather
+    // than pushing the page wider, which would be a scrollbar for a message.
+    mark.style.left = '0px';
+    const room = base.width - mark.offsetWidth;
+    mark.style.left = Math.max(0, Math.min(rect.right - base.left + 8, room)) + 'px';
+    clearTimeout(markTimer);
+    // An error stands until the next write; a tick has said what it came to say.
+    if (!bad) markTimer = setTimeout(() => mark.classList.add('fade'), 1400);
+  }
+
+  function sectionNode(name) {
+    return settingsPage
+      ? settingsPage.querySelector('[data-section="' + name + '"]')
+      : null;
+  }
+
+  function applyTheme(theme) {
+    if (theme) document.documentElement.dataset.theme = theme;
+    else delete document.documentElement.dataset.theme;
+  }
+
+  function showNotice(text) {
+    const notice = $('#notice');
+    if (!notice) return;
+    notice.textContent = text || '';
+    notice.hidden = !text;
+  }
+
+  // Redraw one section in place, keeping the focus and the caret where they
+  // ended up: a save on blur usually lands the caret in the next field, and
+  // swapping the markup under it must not take it away.
+  function swapSection(name, html) {
+    const holder = sectionNode(name);
+    if (!holder) return null;
+    const active = document.activeElement;
+    const inside = active && holder.contains(active) ? active : null;
+    const activeKey = keyOf(inside);
+    let caret = null;
+    if (inside) {
+      try { caret = [inside.selectionStart, inside.selectionEnd]; } catch (err) { caret = null; }
+    }
+    holder.outerHTML = html;
+    const fresh = sectionNode(name);
+    if (fresh && activeKey) {
+      const again = findByKey(fresh, activeKey);
+      if (again) {
+        again.focus();
+        if (caret && again.setSelectionRange) {
+          try { again.setSelectionRange(caret[0], caret[1]); } catch (err) { /* not a text field */ }
+        }
+      }
+    }
+    return fresh;
+  }
+
+  // A press begins by blurring whatever I was editing, so the write it triggers
+  // races the press itself. The write wins that race, and a redraw would take
+  // the button out from under the finger already on it. So while the pointer is
+  // down the redraw waits: the press lands on the markup it was aimed at, and
+  // its own answer redraws the section a moment later.
+  let pressing = false;
+  let held = null;
+
+  function releaseHeld() {
+    pressing = false;
+    const queued = held;
+    held = null;
+    if (queued) queued();
+  }
+
+  document.addEventListener('pointerdown', () => { pressing = true; }, true);
+  // The click this press produces is dispatched before a task queued here runs,
+  // so by now the press has been handled.
+  document.addEventListener('pointerup', () => setTimeout(releaseHeld, 0), true);
+  document.addEventListener('pointercancel', releaseHeld, true);
+
+  function whenPressDone(apply) {
+    if (!pressing) { apply(); return; }
+    held = apply;
+  }
+
+  async function saveSettings(form, control, submitter) {
+    const name = sectionOf(form);
+    if (!name) return;
+    const body = new URLSearchParams(new FormData(form));
+    // A press carries its own field: this is how Remove says which row it is,
+    // without that field riding along on every autosave.
+    if (submitter && submitter.name) body.set(submitter.name, submitter.value);
+    const key = keyOf(control);
+    let data = null;
+    try {
+      const res = await fetch(form.action, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/x-www-form-urlencoded',
+          accept: 'application/json',
+          'x-settings-section': name,
+        },
+        body,
+      });
+      data = await res.json();
+    } catch (err) {
+      data = null;
+    }
+    if (!data || typeof data.html !== 'string') {
+      // The write may still have landed, so re-read rather than guess.
+      window.location.reload();
+      return;
+    }
+    applyTheme(data.theme);
+    showNotice(data.notice);
+    whenPressDone(() => {
+      const fresh = swapSection(data.section, data.html);
+      if (!fresh) return;
+      const anchor = findByKey(fresh, key) || fresh.querySelector('h2, h3');
+      showMark(anchor, data.error || SAVED_MARK, Boolean(data.error));
+    });
+  }
+
+  async function refreshSection(name) {
+    if (!sectionNode(name)) return;
+    const res = await fetch('/settings/section?name=' + encodeURIComponent(name), {
+      headers: { accept: 'text/html' },
+      cache: 'no-store',
+    });
+    if (res.ok) swapSection(name, await res.text());
+  }
+
+  if (settingsPage) {
+    document.addEventListener('change', (event) => {
+      const control = event.target;
+      const form = control.form;
+      if (!form || !form.matches('[data-autosave]')) return;
+      if (!settingsPage.contains(control)) return;
+      saveSettings(form, control, null);
+    });
+
+    document.addEventListener('submit', (event) => {
+      const form = event.target;
+      if (!(form instanceof HTMLFormElement) || !sectionOf(form)) return;
+      event.preventDefault();
+      const submitter = event.submitter;
+      const inModal = Boolean(form.closest('#modal'));
+      saveSettings(form, submitter, submitter).then(() => {
+        if (inModal) closeModal();
+      });
+    });
+  }
 
   // ---------- add field: live resolution ------------------------------------
   const addInput = $('#add-input');
@@ -1449,6 +1675,10 @@
     try { onRefreshMessage(JSON.parse(event.data)); } catch (err) { /* malformed frame */ }
   });
   // Server sends this when it dropped a message for this connection; nothing
-  // later corrects it.
-  source.addEventListener('stale', () => { window.location.reload(); });
+  // later corrects it. Settings draws no items, so only its data section can
+  // have gone stale, and redrawing that keeps the page where it is.
+  source.addEventListener('stale', () => {
+    if (settingsPage) { refreshSection('data'); return; }
+    window.location.reload();
+  });
 })();

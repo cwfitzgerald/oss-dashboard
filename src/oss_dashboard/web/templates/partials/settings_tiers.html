@@ -1,0 +1,45 @@
+<section class="sect" data-section="tiers-{{ page }}">
+  <h3 class="sub">{{ 'Dashboard' if page == 'dashboard' else 'Insights' }}</h3>
+  <form method="post" action="/settings/tiers" class="levels" data-autosave>
+    <input type="hidden" name="page" value="{{ page }}">
+    <table class="tbl">
+      <thead><tr><th>Longer than</th><th>Colour</th><th>Clock</th><th></th></tr></thead>
+      <tbody>
+        {% for tier in tiers %}
+        <tr>
+          <td><input type="text" name="threshold_{{ loop.index0 }}" value="{{ length_text(tier.threshold) }}" pattern="{{ LENGTH_PATTERN }}" title="A whole number and one of m, h, d, w, y — 2h, 10d, 3w" aria-label="Length"></td>
+          {# A colour input only speaks `#rrggbb`; anything it cannot hold gets
+             a text field, the way a priority level's colour does. #}
+          <td>
+            {% if is_hex_colour(tier.color) %}
+            <input type="color" name="color_{{ loop.index0 }}" value="{{ tier.color }}" aria-label="Colour">
+            {% else %}
+            <input type="text" name="color_{{ loop.index0 }}" value="{{ tier.color }}" class="colour" aria-label="Colour">
+            {% endif %}
+          </td>
+          <td><span class="wait" style="{{ wait_style(tier.threshold, tiers) }}">{{ clock(tier.threshold) }}</span></td>
+          <td><button class="btn" type="submit" form="tier-remove-{{ page }}-{{ loop.index0 }}">Remove</button></td>
+        </tr>
+        {% else %}
+        <tr><td colspan="4" class="note">No tiers, so this clock is never coloured.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    <button class="btn primary nojs" type="submit">Save tiers</button>
+  </form>
+
+  {# Outside the table, so a removal is its own submission and never carries the
+     edits above it. #}
+  {% for tier in tiers %}
+  <form method="post" action="/settings/tiers/remove" id="tier-remove-{{ page }}-{{ loop.index0 }}" hidden>
+    <input type="hidden" name="page" value="{{ page }}"><input type="hidden" name="index" value="{{ loop.index0 }}">
+  </form>
+  {% endfor %}
+
+  <form method="post" action="/settings/tiers/add" class="inline">
+    <input type="hidden" name="page" value="{{ page }}">
+    <input type="text" name="threshold" placeholder="10d" pattern="{{ LENGTH_PATTERN }}" title="A whole number and one of m, h, d, w, y — 2h, 10d, 3w" aria-label="New tier length" required>
+    <label class="opt">colour <input type="color" name="color" value="#9a6700" aria-label="New tier colour"></label>
+    <button class="btn primary" type="submit">Add tier</button>
+  </form>
+</section>

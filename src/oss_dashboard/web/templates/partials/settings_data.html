@@ -1,0 +1,39 @@
+<section class="sect" data-section="data">
+  <h2>Data management</h2>
+  <p class="note">The only two things in this tool that delete. Each erases everything it names, never part of it, and only when you have typed what it erases. Nothing here contacts GitHub. The settings file survives both, so the repositories, priority levels and time presets above stay where they are.</p>
+  <div class="zone danger">
+    <p class="note">Insights holds {{ insights_totals.prs }} pull request{{ "" if insights_totals.prs == 1 else "s" }} for {{ insights_totals.repos }} repositor{{ "y" if insights_totals.repos == 1 else "ies" }}. It is a rebuildable cache of GitHub, so the only cost is the backfill that restores it: the next <strong>Refresh repository</strong> press starts one.</p>
+    <form method="post" action="/settings/erase/insights" class="inline">
+      <label class="opt">Type <code>{{ erase_phrases.insights }}</code>
+        <input type="text" name="confirm" pattern="{{ erase_phrases.insights }}" autocomplete="off" required aria-label="Type {{ erase_phrases.insights }} to confirm">
+      </label>
+      <button class="btn danger" type="submit">Erase insights data</button>
+    </form>
+    <hr>
+    <p class="note">The dashboard holds {{ event_count }} event{{ "" if event_count == 1 else "s" }} over {{ item_count }} item{{ "" if item_count == 1 else "s" }}, and {{ run_count }} recorded run{{ "" if run_count == 1 else "s" }}. That log is the record of your actions and cannot be rebuilt: the dones, snoozes, reminders and history go with it, and the next refresh starts over as a first refresh does.</p>
+    <form method="post" action="/settings/erase/dashboard" class="inline">
+      <label class="opt">Type <code>{{ erase_phrases.dashboard }}</code>
+        <input type="text" name="confirm" pattern="{{ erase_phrases.dashboard }}" autocomplete="off" required aria-label="Type {{ erase_phrases.dashboard }} to confirm">
+      </label>
+      <button class="btn danger" type="submit">Erase dashboard data</button>
+    </form>
+  </div>
+
+  <h3 class="sub">What the file holds</h3>
+  <p class="note">The database is <code>{{ format_size(storage.total) }}</code> on disk. Its rows hold {{ format_size(storage.dashboard) }} of dashboard data and {{ format_size(storage.insights) }} of insights data &mdash; the two shares the buttons above erase. Measured from the stored rows as this page loaded, so the shares are approximate and fall short of the size on disk, which counts indexes and free space too. Nothing here contacted GitHub.</p>
+  <table class="tbl">
+    <thead><tr><th>Repository</th><th class="size">Dashboard</th><th class="size">Insights</th><th class="size">Total</th></tr></thead>
+    <tbody>
+      {% for share in storage.repos %}
+      <tr>
+        <td>{% if share.repo == NO_REPOSITORY_LABEL %}<span class="note">{{ share.repo }}</span>{% else %}<code>{{ share.repo }}</code>{% endif %}</td>
+        <td class="size">{{ format_size(share.dashboard) }}</td>
+        <td class="size">{{ format_size(share.insights) }}</td>
+        <td class="size">{{ format_size(share.total) }}</td>
+      </tr>
+      {% else %}
+      <tr><td colspan="4" class="note">Nothing stored yet. The first refresh fills this in.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</section>

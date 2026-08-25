@@ -293,6 +293,15 @@ input.colour { width:160px; font:inherit; font-size:12px; }
 .tbl th.size, .tbl td.size { text-align:right; white-space:nowrap;
   font-variant-numeric:tabular-nums; }
 
+/* What a landed write reads as. Positioned in the page rather than laid out in
+   it, so it scrolls with the control it belongs to and moves nothing. */
+#settings-page { position:relative; }
+.settings-mark { position:absolute; transform:translateY(-50%); pointer-events:none;
+  font-size:12px; font-weight:500; white-space:nowrap; color:var(--success);
+  opacity:1; transition:opacity .4s ease; }
+.settings-mark.bad { color:var(--danger); white-space:normal; max-width:320px; }
+.settings-mark.fade { opacity:0; }
+
 /* ---------- log feed ------------------------------------------------------ */
 /* Every rule here is scoped under .feed or .entry: the log page and the list
    page share a stylesheet, and `.item`, `.act` and `.head` all mean something

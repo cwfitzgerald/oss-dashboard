@@ -1,0 +1,53 @@
+<section class="sect" data-section="repositories">
+  <h2>Repositories</h2>
+  <p class="note">Adding a repository asks GitHub once whether it exists, and nothing else. An exclusive repo imports on the next refresh you press.</p>
+  {% if repo_error %}<div class="notice bad" id="repo-error">{{ repo_error }}</div>{% endif %}
+  {% if repo_warning %}<div class="notice warn" id="repo-warning">{{ repo_warning }}</div>{% endif %}
+  <table class="tbl">
+    <thead><tr><th>Repository</th><th>Kind</th><th>Default</th><th></th></tr></thead>
+    <tbody>
+      {% for repo in repositories %}
+      <tr>
+        <td><code>{{ repo.full_name }}</code></td>
+        <td>
+          <form method="post" action="/settings/repositories/kind" class="inline">
+            <input type="hidden" name="full_name" value="{{ repo.full_name }}">
+            <input type="hidden" name="add_kind" value="{{ add_kind.value }}">
+            <select name="kind" data-submit-on-change>
+              <option value="exclusive"{% if repo.kind == RepoKind.EXCLUSIVE %} selected{% endif %}>exclusive</option>
+              <option value="shared"{% if repo.kind == RepoKind.SHARED %} selected{% endif %}>shared</option>
+            </select>
+            <button class="btn nojs" type="submit">Set</button>
+          </form>
+        </td>
+        <td>
+          <form method="post" action="/settings/repositories/default" class="inline">
+            <input type="hidden" name="full_name" value="{{ repo.full_name }}">
+            <input type="hidden" name="add_kind" value="{{ add_kind.value }}">
+            <button class="btn{% if repo.is_default %} primary{% endif %}" type="submit">{{ "default" if repo.is_default else "make default" }}</button>
+          </form>
+        </td>
+        <td>
+          <form method="post" action="/settings/repositories/remove" class="inline">
+            <input type="hidden" name="full_name" value="{{ repo.full_name }}">
+            <input type="hidden" name="add_kind" value="{{ add_kind.value }}">
+            <button class="btn" type="submit">Remove</button>
+          </form>
+        </td>
+      </tr>
+      {% else %}
+      <tr><td colspan="4" class="note">No repositories configured. A bare <code>#2345</code> needs one marked default.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+
+  <form method="post" action="/settings/repositories/add" class="inline">
+    <input type="text" name="full_name" value="{{ add_name }}" placeholder="owner/name" aria-label="owner/name" required>
+    <select name="kind">
+      <option value="exclusive"{% if add_kind == RepoKind.EXCLUSIVE %} selected{% endif %}>exclusive</option>
+      <option value="shared"{% if add_kind == RepoKind.SHARED %} selected{% endif %}>shared</option>
+    </select>
+    <label class="opt"><input type="checkbox" name="make_default" value="1"{% if add_default %} checked{% endif %}> make default</label>
+    <button class="btn primary" type="submit">Add repository</button>
+  </form>
+</section>

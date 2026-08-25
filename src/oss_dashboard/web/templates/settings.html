@@ -2,6 +2,9 @@
 {% block title %}Settings{% endblock %}
 
 {% block body %}
+{# Each section redraws on its own when something in it is written, so nothing
+   here may depend on another section having been redrawn too. #}
+<div id="settings-page">
   {% if problems %}
   <div class="notice bad">
     <strong>The configuration file has problems.</strong>
@@ -9,303 +12,22 @@
   </div>
   {% endif %}
   {% if error %}<div class="notice bad">{{ error }}</div>{% endif %}
-  {% if notice %}<div class="notice quiet" id="notice">{{ notice }}</div>{% endif %}
+  <div class="notice quiet" id="notice"{% if not notice %} hidden{% endif %}>{{ notice or "" }}</div>
   <p class="note">Written to <code>{{ config_path }}</code>. Hand edits, comments and unknown keys survive everything on this page.</p>
 
-  <h2>Theme</h2>
-  <form method="post" action="/settings/theme" class="inline">
-    {% for option in ["light", "dark", "system"] %}
-    <label class="opt"><input type="radio" name="theme" value="{{ option }}"{% if theme.value == option %} checked{% endif %}> {{ option }}</label>
-    {% endfor %}
-    <button class="btn primary" type="submit">Save</button>
-  </form>
-
-  <h2>Log</h2>
-  <p class="note">Actions that fall this close together show as one entry on the Log page. Zero gives every action its own entry.</p>
-  <form method="post" action="/settings/log" class="inline">
-    <label class="opt">Log cluster window
-      <input type="number" name="cluster_window_minutes" value="{{ cluster_window_minutes }}" min="0" step="1" class="num" aria-label="Log cluster window in minutes">
-      minutes
-    </label>
-    <button class="btn primary" type="submit">Save</button>
-  </form>
-
-  <h2>Insights</h2>
-  <p class="note">A repository refresh stops when the GitHub rate limit falls this low, and the next press continues where it stopped. Zero spends the whole limit.</p>
-  <form method="post" action="/settings/insights" class="inline">
-    <label class="opt">Refresh stops when the rate limit falls to this floor
-      <input type="number" name="rate_limit_floor" value="{{ rate_limit_floor }}" min="0" step="1" class="num" aria-label="Insights rate limit floor in points">
-      points
-    </label>
-    <button class="btn primary" type="submit">Save</button>
-  </form>
-
-  <h2>Repositories</h2>
-  <p class="note">Adding a repository asks GitHub once whether it exists, and nothing else. An exclusive repo imports on the next refresh you press.</p>
-  {% if repo_error %}<div class="notice bad" id="repo-error">{{ repo_error }}</div>{% endif %}
-  {% if repo_warning %}<div class="notice warn" id="repo-warning">{{ repo_warning }}</div>{% endif %}
-  <table class="tbl">
-    <thead><tr><th>Repository</th><th>Kind</th><th>Default</th><th></th></tr></thead>
-    <tbody>
-      {% for repo in repositories %}
-      <tr>
-        <td><code>{{ repo.full_name }}</code></td>
-        <td>
-          <form method="post" action="/settings/repositories/kind" class="inline">
-            <input type="hidden" name="full_name" value="{{ repo.full_name }}">
-            <input type="hidden" name="add_kind" value="{{ add_kind.value }}">
-            <select name="kind" data-submit-on-change>
-              <option value="exclusive"{% if repo.kind == RepoKind.EXCLUSIVE %} selected{% endif %}>exclusive</option>
-              <option value="shared"{% if repo.kind == RepoKind.SHARED %} selected{% endif %}>shared</option>
-            </select>
-            <button class="btn nojs" type="submit">Set</button>
-          </form>
-        </td>
-        <td>
-          <form method="post" action="/settings/repositories/default" class="inline">
-            <input type="hidden" name="full_name" value="{{ repo.full_name }}">
-            <input type="hidden" name="add_kind" value="{{ add_kind.value }}">
-            <button class="btn{% if repo.is_default %} primary{% endif %}" type="submit">{{ "default" if repo.is_default else "make default" }}</button>
-          </form>
-        </td>
-        <td>
-          <form method="post" action="/settings/repositories/remove" class="inline">
-            <input type="hidden" name="full_name" value="{{ repo.full_name }}">
-            <input type="hidden" name="add_kind" value="{{ add_kind.value }}">
-            <button class="btn" type="submit">Remove</button>
-          </form>
-        </td>
-      </tr>
-      {% else %}
-      <tr><td colspan="4" class="note">No repositories configured. A bare <code>#2345</code> needs one marked default.</td></tr>
-      {% endfor %}
-    </tbody>
-  </table>
-
-  <form method="post" action="/settings/repositories/add" class="inline">
-    <input type="text" name="full_name" value="{{ add_name }}" placeholder="owner/name" aria-label="owner/name" required>
-    <select name="kind">
-      <option value="exclusive"{% if add_kind == RepoKind.EXCLUSIVE %} selected{% endif %}>exclusive</option>
-      <option value="shared"{% if add_kind == RepoKind.SHARED %} selected{% endif %}>shared</option>
-    </select>
-    <label class="opt"><input type="checkbox" name="make_default" value="1"{% if add_default %} checked{% endif %}> make default</label>
-    <button class="btn primary" type="submit">Add repository</button>
-  </form>
-
-  <h2>Priority levels</h2>
-  <p class="note">The order here is the sort order everywhere. Renaming a level renames it on every past item too, because the log stores the identifier. Removing one leaves those items where they are; they read as the default until you move them.</p>
-  <form method="post" action="/settings/priorities" class="levels">
-    <table class="tbl">
-      <thead><tr><th>Order</th><th>Name</th><th>Colour</th><th>Pill</th><th>Default</th><th>Bot</th><th></th></tr></thead>
-      <tbody>
-        {% for level in priorities.levels %}
-        <tr>
-          <td class="nowrap">
-            <button class="btn" type="submit" form="prio-up-{{ level.id }}" aria-label="Move {{ level.name }} up"{% if loop.first %} disabled{% endif %}>↑</button>
-            <button class="btn" type="submit" form="prio-down-{{ level.id }}" aria-label="Move {{ level.name }} down"{% if loop.last %} disabled{% endif %}>↓</button>
-          </td>
-          <td><input type="text" name="name_{{ level.id }}" value="{{ level.name }}" aria-label="Name"></td>
-          {# A colour input only speaks `#rrggbb`: handed `var(--fgColor-accent)`
-             it shows black and posts black back, destroying a hand-written value
-             on the next save. Anything it cannot hold gets a text field. #}
-          <td>
-            {% if is_hex_colour(level.color) %}
-            <input type="color" name="color_{{ level.id }}" value="{{ level.color }}" aria-label="Colour">
-            {% else %}
-            <input type="text" name="color_{{ level.id }}" value="{{ level.color }}" class="colour" aria-label="Colour">
-            {% endif %}
-          </td>
-          <td><span class="prio" style="{{ priority_style(level) }}"><span class="dot"></span>{{ level.name }}</span></td>
-          <td><label class="opt"><input type="radio" name="default" value="{{ level.id }}"{% if level.id == priorities.default_id %} checked{% endif %}> default</label></td>
-          <td><label class="opt"><input type="radio" name="bot" value="{{ level.id }}"{% if level.id == priorities.bot_id %} checked{% endif %}> bot</label></td>
-          <td>
-            <button class="btn" type="button" data-action="remove-priority" data-priority-id="{{ level.id }}"{% if priorities.levels|length <= 1 %} disabled{% endif %}>Remove</button>
-          </td>
-        </tr>
-        {% endfor %}
-        <tr>
-          <td colspan="6" class="note">Leave the bot column unset for no bot level.</td>
-          <td><label class="opt"><input type="radio" name="bot" value=""{% if not priorities.bot_id %} checked{% endif %}> none</label></td>
-        </tr>
-      </tbody>
-    </table>
-    <label class="opt block">Bot logins
-      <input type="text" name="bot_logins" value="{{ bot_logins_text }}" placeholder="dependabot, renovate" aria-label="Bot logins">
-    </label>
-    <p class="note">Accounts GitHub marks as apps are already bots. List here only the ones that run as plain user accounts, separated by commas.</p>
-    <button class="btn primary" type="submit">Save levels</button>
-  </form>
-
-  {# Outside the table, so a reorder is its own submission and never carries the
-     edits above it. Referenced by `form=` from the buttons in each row. #}
-  {% for level in priorities.levels %}
-  <form method="post" action="/settings/priorities/move" id="prio-up-{{ level.id }}" hidden>
-    <input type="hidden" name="id" value="{{ level.id }}"><input type="hidden" name="direction" value="up">
-  </form>
-  <form method="post" action="/settings/priorities/move" id="prio-down-{{ level.id }}" hidden>
-    <input type="hidden" name="id" value="{{ level.id }}"><input type="hidden" name="direction" value="down">
-  </form>
-  {% endfor %}
-
-  <form method="post" action="/settings/priorities/add" class="inline">
-    <input type="text" name="name" placeholder="new level" aria-label="New level name" required>
-    <label class="opt">colour <input type="color" name="color" value="#6e7781" aria-label="New level colour"></label>
-    <button class="btn primary" type="submit">Add level</button>
-  </form>
-
-  <h2>Time presets</h2>
-  <p class="note">The snooze and remind-me menus offer these in order, and always an explicit date and time as well. A preset resolves when you press the button; editing one never moves anything already scheduled.</p>
-  <form method="post" action="/settings/snooze" class="presets">
-    <label class="opt">Default wake time
-      <input type="time" name="default_wake_time" value="{{ default_wake_time.strftime('%H:%M') }}">
-    </label>
-    <table class="tbl">
-      <thead><tr><th>Order</th><th>Label</th><th>Kind</th><th>Offset</th><th>Weekday</th><th>Time</th><th>Remove</th></tr></thead>
-      <tbody>
-        {% for preset in presets %}
-        {% set i = loop.index0 %}
-        <tr>
-          <td><input type="number" name="p{{ i }}_order" value="{{ loop.index }}" min="1" step="1" class="num"></td>
-          <td><input type="text" name="p{{ i }}_label" value="{{ preset.label }}"></td>
-          <td>
-            <select name="p{{ i }}_kind">
-              <option value="offset"{% if preset.kind.value == 'offset' %} selected{% endif %}>offset</option>
-              <option value="named_day"{% if preset.kind.value == 'named_day' %} selected{% endif %}>named day</option>
-            </select>
-          </td>
-          <td>
-            <input type="number" name="p{{ i }}_amount" value="{{ preset.amount if preset.kind.value == 'offset' else 1 }}" min="1" step="1" class="num">
-            <select name="p{{ i }}_unit">
-              {% for unit in ["minutes", "hours", "days", "weeks"] %}
-              <option value="{{ unit }}"{% if preset.kind.value == 'offset' and preset.unit.value == unit %} selected{% endif %}>{{ unit }}</option>
-              {% endfor %}
-            </select>
-          </td>
-          <td>
-            <select name="p{{ i }}_weekday">
-              {% for day in weekdays %}
-              <option value="{{ day.name|lower }}"{% if preset.kind.value == 'named_day' and preset.weekday == day %} selected{% endif %}>{{ day.label }}</option>
-              {% endfor %}
-            </select>
-          </td>
-          <td><input type="time" name="p{{ i }}_time" value="{{ preset.at_time.strftime('%H:%M') if preset.kind.value == 'named_day' and preset.at_time else '' }}"></td>
-          <td><input type="checkbox" name="p{{ i }}_remove" value="1"></td>
-        </tr>
-        {% endfor %}
-        {% set n = presets|length %}
-        <tr class="new">
-          <td><input type="number" name="p{{ n }}_order" value="{{ n + 1 }}" min="1" step="1" class="num"></td>
-          <td><input type="text" name="p{{ n }}_label" placeholder="new preset"></td>
-          <td>
-            <select name="p{{ n }}_kind">
-              <option value="offset">offset</option>
-              <option value="named_day">named day</option>
-            </select>
-          </td>
-          <td>
-            <input type="number" name="p{{ n }}_amount" value="1" min="1" step="1" class="num">
-            <select name="p{{ n }}_unit">
-              {% for unit in ["minutes", "hours", "days", "weeks"] %}<option value="{{ unit }}"{% if unit == 'days' %} selected{% endif %}>{{ unit }}</option>{% endfor %}
-            </select>
-          </td>
-          <td>
-            <select name="p{{ n }}_weekday">
-              {% for day in weekdays %}<option value="{{ day.name|lower }}">{{ day.label }}</option>{% endfor %}
-            </select>
-          </td>
-          <td><input type="time" name="p{{ n }}_time" value=""></td>
-          <td></td>
-        </tr>
-      </tbody>
-    </table>
-    <input type="hidden" name="count" value="{{ presets|length + 1 }}">
-    <button class="btn primary" type="submit">Save presets</button>
-  </form>
+  {% include "partials/settings_theme.html" %}
+  {% include "partials/settings_log.html" %}
+  {% include "partials/settings_insights.html" %}
+  {% include "partials/settings_repositories.html" %}
+  {% include "partials/settings_priorities.html" %}
+  {% include "partials/settings_presets.html" %}
 
   <h2>Wait clock tiers</h2>
   <p class="note">A clock takes the colour of the highest tier it has reached, and reads muted below the lowest. The waiting filter on each page offers these lengths, and a slot to type any other. A length is a whole number and one of m, h, d, w, y — there is no month unit.</p>
-
   {% for page, tiers, clock in (('dashboard', dashboard_tiers, format_waiting), ('insights', insights_tiers, format_days)) %}
-  <h3 class="sub">{{ 'Dashboard' if page == 'dashboard' else 'Insights' }}</h3>
-  <form method="post" action="/settings/tiers" class="levels">
-    <input type="hidden" name="page" value="{{ page }}">
-    <table class="tbl">
-      <thead><tr><th>Longer than</th><th>Colour</th><th>Clock</th><th></th></tr></thead>
-      <tbody>
-        {% for tier in tiers %}
-        <tr>
-          <td><input type="text" name="threshold_{{ loop.index0 }}" value="{{ length_text(tier.threshold) }}" pattern="{{ LENGTH_PATTERN }}" title="A whole number and one of m, h, d, w, y — 2h, 10d, 3w" aria-label="Length"></td>
-          {# A colour input only speaks `#rrggbb`; anything it cannot hold gets
-             a text field, the way a priority level's colour does. #}
-          <td>
-            {% if is_hex_colour(tier.color) %}
-            <input type="color" name="color_{{ loop.index0 }}" value="{{ tier.color }}" aria-label="Colour">
-            {% else %}
-            <input type="text" name="color_{{ loop.index0 }}" value="{{ tier.color }}" class="colour" aria-label="Colour">
-            {% endif %}
-          </td>
-          <td><span class="wait" style="{{ wait_style(tier.threshold, tiers) }}">{{ clock(tier.threshold) }}</span></td>
-          <td><button class="btn" type="submit" form="tier-remove-{{ page }}-{{ loop.index0 }}">Remove</button></td>
-        </tr>
-        {% else %}
-        <tr><td colspan="4" class="note">No tiers, so this clock is never coloured.</td></tr>
-        {% endfor %}
-      </tbody>
-    </table>
-    <button class="btn primary" type="submit">Save tiers</button>
-  </form>
-
-  {# Outside the table, so a removal is its own submission and never carries the
-     edits above it. #}
-  {% for tier in tiers %}
-  <form method="post" action="/settings/tiers/remove" id="tier-remove-{{ page }}-{{ loop.index0 }}" hidden>
-    <input type="hidden" name="page" value="{{ page }}"><input type="hidden" name="index" value="{{ loop.index0 }}">
-  </form>
+  {% include "partials/settings_tiers.html" %}
   {% endfor %}
 
-  <form method="post" action="/settings/tiers/add" class="inline">
-    <input type="hidden" name="page" value="{{ page }}">
-    <input type="text" name="threshold" placeholder="10d" pattern="{{ LENGTH_PATTERN }}" title="A whole number and one of m, h, d, w, y — 2h, 10d, 3w" aria-label="New tier length" required>
-    <label class="opt">colour <input type="color" name="color" value="#9a6700" aria-label="New tier colour"></label>
-    <button class="btn primary" type="submit">Add tier</button>
-  </form>
-  {% endfor %}
-
-  <h2>Data management</h2>
-  <p class="note">The only two things in this tool that delete. Each erases everything it names, never part of it, and only when you have typed what it erases. Nothing here contacts GitHub. The settings file survives both, so the repositories, priority levels and time presets above stay where they are.</p>
-  <div class="zone danger">
-    <p class="note">Insights holds {{ insights_totals.prs }} pull request{{ "" if insights_totals.prs == 1 else "s" }} for {{ insights_totals.repos }} repositor{{ "y" if insights_totals.repos == 1 else "ies" }}. It is a rebuildable cache of GitHub, so the only cost is the backfill that restores it: the next <strong>Refresh repository</strong> press starts one.</p>
-    <form method="post" action="/settings/erase/insights" class="inline">
-      <label class="opt">Type <code>{{ erase_phrases.insights }}</code>
-        <input type="text" name="confirm" pattern="{{ erase_phrases.insights }}" autocomplete="off" required aria-label="Type {{ erase_phrases.insights }} to confirm">
-      </label>
-      <button class="btn danger" type="submit">Erase insights data</button>
-    </form>
-    <hr>
-    <p class="note">The dashboard holds {{ event_count }} event{{ "" if event_count == 1 else "s" }} over {{ item_count }} item{{ "" if item_count == 1 else "s" }}, and {{ run_count }} recorded run{{ "" if run_count == 1 else "s" }}. That log is the record of your actions and cannot be rebuilt: the dones, snoozes, reminders and history go with it, and the next refresh starts over as a first refresh does.</p>
-    <form method="post" action="/settings/erase/dashboard" class="inline">
-      <label class="opt">Type <code>{{ erase_phrases.dashboard }}</code>
-        <input type="text" name="confirm" pattern="{{ erase_phrases.dashboard }}" autocomplete="off" required aria-label="Type {{ erase_phrases.dashboard }} to confirm">
-      </label>
-      <button class="btn danger" type="submit">Erase dashboard data</button>
-    </form>
-  </div>
-
-  <h3 class="sub">What the file holds</h3>
-  <p class="note">The database is <code>{{ format_size(storage.total) }}</code> on disk. Its rows hold {{ format_size(storage.dashboard) }} of dashboard data and {{ format_size(storage.insights) }} of insights data &mdash; the two shares the buttons above erase. Measured from the stored rows as this page loaded, so the shares are approximate and fall short of the size on disk, which counts indexes and free space too. Nothing here contacted GitHub.</p>
-  <table class="tbl">
-    <thead><tr><th>Repository</th><th class="size">Dashboard</th><th class="size">Insights</th><th class="size">Total</th></tr></thead>
-    <tbody>
-      {% for share in storage.repos %}
-      <tr>
-        <td>{% if share.repo == NO_REPOSITORY_LABEL %}<span class="note">{{ share.repo }}</span>{% else %}<code>{{ share.repo }}</code>{% endif %}</td>
-        <td class="size">{{ format_size(share.dashboard) }}</td>
-        <td class="size">{{ format_size(share.insights) }}</td>
-        <td class="size">{{ format_size(share.total) }}</td>
-      </tr>
-      {% else %}
-      <tr><td colspan="4" class="note">Nothing stored yet. The first refresh fills this in.</td></tr>
-      {% endfor %}
-    </tbody>
-  </table>
+  {% include "partials/settings_data.html" %}
+</div>
 {% endblock %}

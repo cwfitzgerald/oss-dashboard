@@ -1,0 +1,9 @@
+<section class="sect" data-section="theme">
+  <h2>Theme</h2>
+  <form method="post" action="/settings/theme" class="inline" data-autosave>
+    {% for option in ["light", "dark", "system"] %}
+    <label class="opt"><input type="radio" name="theme" value="{{ option }}"{% if theme.value == option %} checked{% endif %}> {{ option }}</label>
+    {% endfor %}
+    <button class="btn primary nojs" type="submit">Save</button>
+  </form>
+</section>

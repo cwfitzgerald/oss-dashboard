@@ -1,0 +1,11 @@
+<section class="sect" data-section="log">
+  <h2>Log</h2>
+  <p class="note">Actions that fall this close together show as one entry on the Log page. Zero gives every action its own entry.</p>
+  <form method="post" action="/settings/log" class="inline" data-autosave>
+    <label class="opt">Log cluster window
+      <input type="number" name="cluster_window_minutes" value="{{ cluster_window_minutes }}" min="0" step="1" class="num" aria-label="Log cluster window in minutes">
+      minutes
+    </label>
+    <button class="btn primary nojs" type="submit">Save</button>
+  </form>
+</section>

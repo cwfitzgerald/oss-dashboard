@@ -31,7 +31,7 @@
   {% if is_last %}
   <p class="sub">This is the last level, so it cannot be removed.</p>
   {% else %}
-  <form method="post" action="/settings/priorities/remove">
+  <form method="post" action="/settings/priorities/remove" data-section="priorities">
     <input type="hidden" name="id" value="{{ level.id }}">
     <button class="act danger" type="submit">Remove {{ level.name }}</button>
   </form>
