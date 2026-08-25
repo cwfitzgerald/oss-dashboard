@@ -20,6 +20,8 @@ from ..events import (
     ReviewDecision,
 )
 from ..evaluate import REASON_ORDER, Projection
+from ..github.fetch_state import FetchState, held_search_backfills
+from ..github.sources import SEARCH_SOURCES
 from ..insights.engine import PERCENTILES, Side
 from ..insights.models import PrState, Rule
 from ..logbook import ClusterClass
@@ -80,8 +82,9 @@ def _shared_chrome(request: Request) -> dict[str, object]:
     """What the top bar needs, on every page, without any page passing it.
 
     The stored rate-limit reading is one of those things: it has to be on the
-    page as it loads and not only while a stream is running. Reading it is a
-    local `SELECT`; nothing here contacts GitHub.
+    page as it loads and not only while a stream is running. So is a search
+    that is reading older matches, because that one is a state the whole app is
+    in. Both are local `SELECT`s; nothing here contacts GitHub.
     """
     service = getattr(request.app.state, "service", None)
     if service is None:
@@ -90,6 +93,9 @@ def _shared_chrome(request: Request) -> dict[str, object]:
     return {
         "rate_limit": observation,
         "rate_limit_text": display.rate_limit_label(observation, service.now()),
+        "search_backfill_note": display.search_backfill_note(
+            held_search_backfills(FetchState(service.store), SEARCH_SOURCES)
+        ),
     }
 
 
@@ -147,6 +153,10 @@ def build_templates() -> Jinja2Templates:
         insights_state_label=display.insights_state_label,
         insights_states_label=display.insights_states_label,
         insights_wait_tier=display.insights_wait_tier,
+        legend_name=display.legend_name,
+        utc_date=display.utc_date,
+        utc_stamp=display.utc_stamp,
+        total_days=display.total_days,
         write_class=display.write_class,
         avatar_url=display.avatar_url,
         # url state

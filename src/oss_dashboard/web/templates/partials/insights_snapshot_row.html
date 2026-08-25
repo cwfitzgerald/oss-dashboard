@@ -42,5 +42,7 @@
     {% endif %}
     {% if row.side %}<span class="court {{ row.side.value }}">{{ row.side.value }}</span>{% endif %}
   </div>
-  <span class="wclock {{ insights_wait_tier(row.clock, row.side) }}">{{ format_days(row.clock) }}</span>
+  {# The clock is a control. The panel it opens names this week, because this
+     clock is the longest wait inside it and not a current wait. #}
+  <button class="wclock {{ insights_wait_tier(row.clock, row.side) }}" type="button" data-action="wait-history" data-pr="{{ pr.number }}" title="Where did the time go?">{{ format_days(row.clock) }}</button>
 </div>

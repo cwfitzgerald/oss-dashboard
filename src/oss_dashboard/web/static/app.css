@@ -51,6 +51,9 @@ code { font:12px/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
 .topbar { border-bottom:1px solid var(--border); background:var(--subtle); }
 .topbar-inner { display:flex; flex-wrap:wrap; align-items:center; gap:8px; max-width:1012px;
   margin:0 auto; padding:12px 16px; }
+/* A search reading older matches cannot see a new item, so it says so under
+   the bar until it drains. Quiet: it is a limit, not a failure. */
+.topbar-inner.behind { padding-top:0; padding-bottom:10px; }
 /* The nav takes the slack, so the page links sit beside the title and the
    actions stay at the far end. */
 .topbar h1 { font-size:14px; font-weight:600; margin:0; }
@@ -469,8 +472,10 @@ input.colour { width:160px; font:inherit; font-size:12px; }
 .changes { border:1px solid color-mix(in srgb,var(--danger) 40%,transparent);
   color:var(--danger); border-radius:2em; padding:0 7px; font-size:12px; line-height:18px;
   white-space:nowrap; flex:none; }
-.wclock { font-size:12px; font-variant-numeric:tabular-nums; color:var(--muted);
-  white-space:nowrap; flex:none; width:38px; text-align:right; }
+.wclock { font:inherit; font-size:12px; font-variant-numeric:tabular-nums;
+  color:var(--muted); white-space:nowrap; flex:none; width:38px; text-align:right;
+  background:none; border:0; border-radius:4px; padding:0; cursor:pointer; }
+.wclock:hover { color:var(--fg); text-decoration:underline; }
 .wclock.warn { color:var(--attention); }
 .wclock.bad { color:var(--danger); font-weight:500; }
 .rowside { display:contents; }
@@ -572,4 +577,135 @@ details.astable th { background:var(--subtle); }
 .stats.is-cols { flex-direction:row; align-items:flex-start; gap:24px; }
 .stats.is-cols .statrow { flex:1; flex-direction:column; align-items:flex-start; gap:8px; }
 
-@media (prefers-reduced-motion:no-preference) { .row, .btn, .iconbtn { transition:background-color .1s; } }
+/* ---------- wait history panel ---------- */
+/* The panel carries its own header and scrolls as one piece with the modal,
+   so the modal's own padding is off here; only the width grows. */
+.modal:has(.whist) { width:min(760px, calc(100vw - 32px)); padding:0; }
+
+.whist .phead { display:flex; align-items:flex-start; gap:8px; padding:12px 16px 10px;
+  border-bottom:1px solid var(--border-muted); }
+.whist .phead .grow { flex:1; min-width:0; }
+.whist .phead h3 { font-size:15px; font-weight:600; margin:0; }
+.whist .phead h3 .num { color:var(--muted); font-weight:400; }
+.whist .phead .sub { font-size:12px; color:var(--muted); margin:2px 0 0; display:flex;
+  flex-wrap:wrap; align-items:center; gap:6px; }
+
+.whist .headline { padding:10px 16px; border-bottom:1px solid var(--border-muted); font-size:13px;
+  color:var(--muted); display:flex; flex-wrap:wrap; align-items:baseline; gap:6px 18px; }
+.whist .headline b { color:var(--fg); font-size:15px; font-weight:600; font-variant-numeric:tabular-nums; }
+.whist .headline b.warn { color:var(--attention); }
+.whist .headline b.bad { color:var(--danger); }
+.whist .headline .lead { flex-basis:100%; }
+
+.whist .barwrap { padding:12px 16px 10px; border-bottom:1px solid var(--border-muted); }
+.whist .bar { display:flex; height:14px; border-radius:3px; overflow:hidden; background:var(--subtle);
+  border:1px solid var(--border-muted); }
+.whist .bar > span { min-width:1px; display:block; cursor:default; }
+.whist .bar > span.reviewer { background:var(--accent); }
+.whist .bar > span.author { background:var(--muted); }
+.whist .bar > span.draft { background:repeating-linear-gradient(135deg,
+  var(--border-muted) 0 3px, transparent 3px 6px); }
+.whist .bar > span.closed { background:var(--danger); }
+.whist .bar > span.merged { background:var(--done); }
+.whist .bar > span.hot { box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--fg) 55%,transparent); }
+.whist .sit.hot { background:var(--row-hover); }
+.whist .axis { display:flex; justify-content:space-between; font-size:11px; color:var(--muted);
+  margin-top:4px; font-variant-numeric:tabular-nums; }
+.whist .legend { display:flex; flex-wrap:wrap; gap:4px 14px; font-size:11px; color:var(--muted);
+  margin-top:8px; }
+.whist .legend span.k { display:inline-flex; align-items:center; gap:5px; }
+.whist .legend i { width:10px; height:10px; border-radius:2px; display:inline-block; flex:none;
+  border:1px solid var(--border-muted); }
+.whist .legend i.reviewer { background:var(--accent); }
+.whist .legend i.author { background:var(--muted); }
+.whist .legend i.draft { background:repeating-linear-gradient(135deg,
+  var(--border-muted) 0 3px, transparent 3px 6px); }
+.whist .legend i.closed { background:var(--danger); }
+.whist .legend i.merged { background:var(--done); }
+
+.whist .phases { overflow-x:auto; }
+/* A phase is one block: its name and its length are one cell beside every row
+   that happened inside it, the way a merged cell works. The length is the
+   phase's own, so the number and the label describe the same thing. */
+.whist .phase { position:relative; display:flex; align-items:stretch;
+  border-top:1px solid var(--border); }
+.whist .phases .phase:first-child { border-top:0; }
+/* The phase's colour is a rail down the block's own edge. It keys to the bar,
+   and it holds its line whatever the label's length. */
+.whist .phase::before { content:""; position:absolute; left:0; top:0; bottom:0; width:3px; }
+.whist .phase.reviewer::before { background:var(--accent); }
+.whist .phase.author::before { background:var(--muted); }
+.whist .phase.draft::before { background:repeating-linear-gradient(180deg,
+  var(--border) 0 4px, transparent 4px 8px); }
+.whist .phase.closed::before { background:var(--danger); }
+.whist .phase.merged::before { background:var(--done); }
+.whist .phase > .head { flex:none; display:grid; grid-template-columns:36px 56px;
+  column-gap:8px; row-gap:1px; align-content:center; padding:6px 16px; }
+.whist .phase > .acts { flex:1; min-width:0; }
+.whist .phase.running { background:color-mix(in srgb,var(--accent) 6%,transparent); }
+.whist .phase.hot { background:var(--row-hover); }
+.whist .head .dur { font-size:13px; font-variant-numeric:tabular-nums; text-align:right;
+  color:var(--fg); }
+.whist .head .dur.warn { color:var(--attention); }
+.whist .head .dur.bad { color:var(--danger); font-weight:500; }
+.whist .head .side { font-size:13px; font-weight:600; }
+.whist .head .side.reviewer { color:var(--accent); }
+.whist .head .side.author, .whist .head .side.draft { color:var(--muted); }
+.whist .head .side.closed, .whist .head .side.merged { color:var(--muted); }
+.whist .head .live { grid-column:2 / -1; font-size:11px; font-style:italic; color:var(--muted); }
+
+.whist .sit { display:grid; grid-template-columns:1fr auto; column-gap:10px;
+  padding:6px 16px 6px 0; font-size:13px; align-items:baseline; }
+.whist .sit + .sit { border-top:1px solid var(--border-muted); }
+.whist .sit .cause { color:var(--muted); min-width:0; }
+.whist .sit .cause .who { font-weight:500; color:var(--fg); }
+.whist .sit .cause .who.author { color:var(--done); }
+.whist .sit .cause .who.write { color:var(--success); }
+.whist .sit .cause .who.nowrite { color:var(--attention); }
+
+/* The stamp is four fixed columns, so a year, a month, a day and a time each
+   land in the same place on every row of the panel, list rows included. Every
+   cell reads right, so a one-digit day leaves its slack in front of itself and
+   the day always meets the time one normal space away. `align-items` is what
+   puts the whole grid on the same baseline as the sentence beside it. */
+.whist .when { display:inline-grid; grid-template-columns:38px 25px 21px 34px;
+  column-gap:0; align-items:baseline; font-size:12px;
+  font-variant-numeric:tabular-nums; color:var(--muted); white-space:nowrap; }
+/* Each gap is a cell's own padding, not a shared column gap, so they can differ:
+   the day sits closer to its month than to the time. Only the month-to-day gap
+   grows for a one-digit day, and it is the gap that can carry it. */
+.whist .when > .y { text-align:right; padding-right:6px; }
+.whist .when > .mo { text-align:right; padding-right:3px; }
+.whist .when > .d { text-align:right; padding-right:5px; }
+.whist .when > .t { text-align:right; }
+
+.whist .more { grid-column:1 / -1; justify-self:start; font:inherit; font-size:12px;
+  color:var(--muted); background:none; border:0; border-radius:4px;
+  padding:1px 4px 1px 0; margin:2px 0 0; cursor:pointer; display:inline-flex;
+  align-items:center; gap:5px; white-space:nowrap; }
+.whist .more:hover { color:var(--fg); background:var(--btn-hover); }
+.whist .more::before { content:""; flex:none; border-left:4px solid currentColor;
+  border-top:3.5px solid transparent; border-bottom:3.5px solid transparent; opacity:.8; }
+.whist .more[aria-expanded=true]::before { border-left-color:transparent;
+  border-left-width:3.5px; border-right:3.5px solid transparent;
+  border-top:4px solid currentColor; border-bottom:0; }
+/* Open, the row hands its timestamp column over to the events. */
+.whist .evs { grid-column:1 / -1; margin:1px 0 2px; padding:0 0 0 17px; list-style:none;
+  color:var(--muted); font-size:12px; }
+.whist .sit.open > .when { display:none; }
+.whist .evs > li { display:flex; align-items:baseline; gap:10px; margin-top:1px; }
+.whist .evs > li > .what { flex:1; min-width:0; }
+
+@media (max-width:700px) {
+  .modal:has(.whist) { top:auto; bottom:0; left:0; right:0; margin:0; width:100%;
+    border-radius:12px 12px 0 0; max-height:85vh; }
+  .whist .phead { padding:6px 14px 10px; }
+  .whist .phase { flex-direction:column; }
+  .whist .phase > .head { grid-template-columns:auto auto; justify-content:start;
+    padding:6px 14px 2px; }
+  .whist .sit { padding:5px 14px 5px 30px; font-size:12px; }
+}
+
+@media (prefers-reduced-motion:no-preference) {
+  .row, .btn, .iconbtn, .whist .phase, .whist .sit { transition:background-color .1s; }
+}

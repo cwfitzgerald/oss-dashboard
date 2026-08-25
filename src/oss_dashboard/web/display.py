@@ -9,7 +9,8 @@ from __future__ import annotations
 
 import json
 import math
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from urllib.parse import quote
 
@@ -29,7 +30,8 @@ from ..events import (
     ItemType,
     RepoKind,
 )
-from ..insights.engine import Side
+from ..insights.engine import PhaseKind, Side
+from ..insights.history import HistoryBlock, HistoryRow, WaitHistory
 from ..logbook import ChangeOutcome, ClusterClass, ClusterEntry, ItemChange, RunEntry
 from ..runs import RunKind, SourceReport
 from ..service import (
@@ -49,6 +51,9 @@ from .urlstate import View, default_sort, view_query
 __all__ = [
     "ICONS",
     "INSIGHTS_BAD",
+    "ActView",
+    "BlockView",
+    "HistoryPanel",
     "INSIGHTS_STATE_LABELS",
     "INSIGHTS_WARN",
     "ITEM_TYPE_LABELS",
@@ -74,7 +79,10 @@ __all__ = [
     "delta_days",
     "embed_json",
     "format_count",
+    "RowView",
+    "Stamp",
     "format_days",
+    "total_days",
     "format_duration",
     "format_stamp",
     "format_waiting",
@@ -99,9 +107,14 @@ __all__ = [
     "run_label",
     "sort_descending",
     "sort_key_string",
+    "search_backfill_note",
     "source_class",
     "source_line",
     "waiting_tier",
+    "history_panel",
+    "legend_name",
+    "utc_date",
+    "utc_stamp",
     "week_label",
     "write_class",
 ]
@@ -247,11 +260,15 @@ def _js_round(value: float) -> int:
 
 
 def days_text(days: float) -> str:
-    """`4.3d`, `23d` from ten days up, or `11h` under one day.
+    """`4.3d`, `23d` from ten days up, `11h` under a day, `7m` under an hour.
 
     Must match the chart script's `fmtDays`: same arithmetic, same double.
     """
     days = max(0.0, days)
+    if days < 1 / 1440:
+        return "<1m"
+    if days < 1 / 24:
+        return f"{_js_round(days * 1440)}m"
     if days < 1:
         return f"{_js_round(days * 24)}h"
     if days >= 10:
@@ -264,6 +281,12 @@ def format_days(delta: timedelta | None) -> str:
     if delta is None:
         return "—"
     return days_text(delta.total_seconds() / 86400)
+
+
+def total_days(delta: timedelta) -> str:
+    """One of the panel's whole-life totals. No time at all reads as a dash,
+    because a side a pull request never waited on did not wait a minute."""
+    return "\u2014" if not delta else days_text(delta.total_seconds() / 86400)
 
 
 def delta_days(now: float | None, then: float | None) -> tuple[str, str]:
@@ -296,6 +319,248 @@ def insights_wait_tier(delta: timedelta | None, side: Side | None) -> str:
     if delta >= INSIGHTS_WARN:
         return "warn"
     return ""
+
+
+# -- the wait history panel ---------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class Stamp:
+    """One timestamp as four fixed columns, and its whole value for a tooltip.
+
+    An empty cell is one the row below already printed. Every cell answers for
+    the whole stamp on hover, so a bare time still says which day it was.
+    """
+
+    year: str
+    month: str
+    day: str
+    time: str
+    full: str
+
+
+class _Stamper:
+    """Prints a date once and holds it for the rows above.
+
+    The rows are already in strict order, so a timestamp is not carrying the
+    sequence: it only says roughly when, and repeating it says nothing. Called
+    oldest first, the direction the panel is read in. Each column of times
+    keeps its own memory and may start it already holding a year.
+    """
+
+    __slots__ = ("_day", "_year", "_years")
+
+    def __init__(self, years: bool, year: int | None = None) -> None:
+        self._years = years
+        self._year = year
+        self._day: tuple[int, int, int] | None = None
+
+    def __call__(self, moment: datetime) -> Stamp:
+        utc = moment.astimezone(timezone.utc)
+        day = (utc.year, utc.month, utc.day)
+        fresh_day, fresh_year = day != self._day, utc.year != self._year
+        self._day, self._year = day, utc.year
+        time = f"{utc:%H:%M}"
+        return Stamp(
+            year=str(utc.year) if self._years and fresh_year else "",
+            month=f"{utc:%b}" if fresh_day else "",
+            day=str(utc.day) if fresh_day else "",
+            time=time,
+            full=f"{utc_date(utc)}, {time}",
+        )
+
+
+def _anchor(moment: datetime, now: datetime) -> Stamp:
+    """The newest row's stamp: the whole date, and the year only when it is not
+    the current one.
+
+    The panel is read from the top, so the row at the top has to say when it is
+    on its own. It holds nothing from the row below it.
+    """
+    utc = moment.astimezone(timezone.utc)
+    time = f"{utc:%H:%M}"
+    return Stamp(
+        year="" if utc.year == now.astimezone(timezone.utc).year else str(utc.year),
+        month=f"{utc:%b}",
+        day=str(utc.day),
+        time=time,
+        full=f"{utc_date(utc)}, {time}",
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class ActView:
+    """One line of an itemised list."""
+
+    label: str
+    stamp: Stamp
+
+
+@dataclass(frozen=True, slots=True)
+class RowView:
+    """One row of the panel. `acts` runs newest first, the way it is drawn."""
+
+    actor: str
+    #: Which of the three colours the name wears.
+    name_class: str
+    phrase: str
+    stamp: Stamp
+    acts: tuple[ActView, ...]
+
+    @property
+    def count(self) -> int:
+        return len(self.acts)
+
+
+@dataclass(frozen=True, slots=True)
+class BlockView:
+    """One state as the panel draws it. `rows` runs newest first."""
+
+    #: The index the bar segment and the block share, so pointing at one lifts
+    #: the other.
+    index: int
+    #: The word the cell shows, which is also the class the rail and the bar
+    #: key on.
+    kind: str
+    #: The state's own length, empty for the closed stretch a pull request ends
+    #: in: that stretch is over, and the bar stops at the close.
+    length: str
+    tier: str
+    running: bool
+    #: The share of the bar this state takes, as a percentage.
+    share: float
+    rows: tuple[RowView, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class HistoryPanel:
+    """The whole panel. `blocks` runs newest first, `bar` oldest first."""
+
+    blocks: tuple[BlockView, ...]
+    bar: tuple[BlockView, ...]
+    #: The bar's two ends and its middle.
+    axis: tuple[str, str, str]
+    #: Which kinds the legend names, in the legend's own order.
+    legend: tuple[str, ...]
+
+
+#: What the cell calls each state.
+_BLOCK_NAMES: dict[PhaseKind, str] = {
+    PhaseKind.REVIEWER: "reviewer",
+    PhaseKind.AUTHOR: "author",
+    PhaseKind.DRAFT: "draft",
+    PhaseKind.CLOSED: "closed",
+}
+
+#: How the legend spells each kind, in the order the legend reads them.
+_LEGEND_NAMES: dict[str, str] = {
+    "reviewer": "waiting for reviewer",
+    "author": "waiting for author",
+    "draft": "draft",
+    "closed": "closed",
+    "merged": "merged",
+}
+
+
+def legend_name(kind: str) -> str:
+    return _LEGEND_NAMES.get(kind, kind)
+
+
+def _block_kind(block: HistoryBlock) -> str:
+    """The class the rail, the bar and the legend all key on."""
+    if block.kind is PhaseKind.CLOSED and block.merged:
+        return "merged"
+    return _BLOCK_NAMES[block.kind]
+
+
+def utc_date(moment: datetime) -> str:
+    """`Jun 15, 2025` — a date, year always: the data spans years."""
+    utc = moment.astimezone(timezone.utc)
+    return f"{utc:%b} {utc.day}, {utc.year}"
+
+
+def utc_stamp(moment: datetime | None) -> str:
+    """`Jun 15, 2025, 14:02`. UTC, because every stamp in the panel is.
+
+    The row stamps are UTC and a panel that read two clocks would be lying
+    about one of them.
+    """
+    if moment is None:
+        return "\u2014"
+    utc = moment.astimezone(timezone.utc)
+    return f"{utc_date(utc)}, {utc:%H:%M}"
+
+
+def history_panel(history: WaitHistory, now: datetime) -> HistoryPanel:
+    """One wait history as the template draws it, stamps and shares included.
+
+    The stamps are assigned oldest first and the blocks are drawn newest first,
+    so the held dates flow the way the panel is read.
+    """
+    stop = history.end or now
+    years = history.start.year != stop.year
+    at = _Stamper(years)
+    drawn = [
+        block.elapsed.total_seconds()
+        for block in history.blocks
+        if block.elapsed is not None
+    ]
+    span = sum(drawn) or 1.0
+    newest = len(history.blocks) - 1
+    blocks: list[BlockView] = []
+    for index, block in enumerate(history.blocks):
+        views = [_row_view(row, years, at) for row in block.rows]
+        if index == newest and views:
+            views[-1] = replace(views[-1], stamp=_anchor(block.rows[-1].when, now))
+        rows = tuple(views)
+        blocks.append(
+            BlockView(
+                index=index,
+                kind=_block_kind(block),
+                length="" if block.elapsed is None else format_days(block.elapsed),
+                tier=insights_wait_tier(
+                    block.elapsed,
+                    Side.REVIEWER if block.kind is PhaseKind.REVIEWER else None,
+                ),
+                running=block.running,
+                share=0.0
+                if block.elapsed is None
+                else block.elapsed.total_seconds() * 100 / span,
+                rows=tuple(reversed(rows)),
+            )
+        )
+    bar = tuple(block for block in blocks if block.length)
+    drawn_kinds = {block.kind for block in bar}
+    legend = tuple(kind for kind in _LEGEND_NAMES if kind in drawn_kinds)
+    middle = history.start + (stop - history.start) / 2
+    return HistoryPanel(
+        blocks=tuple(reversed(blocks)),
+        bar=bar,
+        axis=(
+            utc_date(history.start),
+            utc_date(middle),
+            "now" if history.end is None else utc_date(history.end),
+        ),
+        legend=legend,
+    )
+
+
+def _row_view(row: HistoryRow, years: bool, at: _Stamper) -> RowView:
+    """One row, its own stamp, and its itemised list with its own memory.
+
+    The list starts already holding the year the row below it stated, so a year
+    appears inside a list only where the sitting crossed one — which a sitting
+    that runs from one evening into the next morning does.
+    """
+    listed = _Stamper(years, row.when.astimezone(timezone.utc).year)
+    acts = [ActView(act.label, listed(act.when)) for act in row.acts]
+    return RowView(
+        actor=row.actor,
+        name_class="author" if row.author else write_class(row.write),
+        phrase=row.phrase,
+        stamp=at(row.when),
+        acts=tuple(reversed(acts)),
+    )
 
 
 #: How the State axis spells its values. The set itself lives in
@@ -911,14 +1176,51 @@ def run_foot(entry: RunEntry) -> str:
 def source_line(source: SourceReport) -> str:
     """One line for what a source did, as the run reported it.
 
-    A source that failed or gave up part way must not read as a quiet zero.
+    A source that failed or gave up part way must not read as a quiet zero, and
+    it must not promise a reread it will not do: a search that stored an
+    updated-time boundary reads an older range next press, not the same one.
     """
     detail = source.detail.strip() or f"{source.count} items"
     if not source.ok or source.error:
         return f"{source.name} — failed: {source.error or detail}"
     if source.incomplete:
-        return f"{source.name} — {detail} (incomplete; read again next refresh)"
+        resume = source.next_press or "read again next refresh"
+        return f"{source.name} — {detail} (incomplete; {resume})"
     return f"{source.name} — {detail}"
+
+
+#: How the top bar spells each search source.
+_SEARCH_SOURCE_NAMES = {
+    "assigned": "assigned to me",
+    "review_requested": "review requested from me",
+    "authored": "authored by me",
+}
+
+
+def search_backfill_note(held: Mapping[str, datetime]) -> str:
+    """The top bar's line while a search is reading older matches.
+
+    A search past GitHub's result cap walks backwards through the matches the
+    cap hid, and while it does the query excludes everything updated since. A
+    source that cannot see a new item is a state I have to know I am in, so it
+    is named here until it drains. Empty when nothing is behind.
+    """
+    if not held:
+        return ""
+    named = sorted(
+        (_SEARCH_SOURCE_NAMES.get(source, source), boundary)
+        for source, boundary in held.items()
+    )
+    oldest = min(boundary for _, boundary in named)
+    names = [name for name, _ in named]
+    subjects = (
+        names[0] if len(names) == 1 else ", ".join(names[:-1]) + f" and {names[-1]}"
+    )
+    verb = "is" if len(names) == 1 else "are"
+    return (
+        f"{subjects} {verb} reading older matches, back to "
+        f"{utc_date(oldest)} — new items may not appear until this finishes"
+    )
 
 
 def source_class(source: SourceReport) -> str:

@@ -38,9 +38,11 @@
   {# A closed or merged row keeps its history: `row.clock` is then the total it
      waited for a reviewer over its life, and it is uncoloured, because that
      neglect is now over. The sort reads the same clock. #}
+  {# The clock is a control: it opens where that time went. A dash opens it too
+     — a draft owes nobody, which is when the question is worth asking. #}
   {% if pr.state == PrState.MERGED or pr.state == PrState.CLOSED %}
-  <span class="wclock">{{ format_days(row.clock) }}</span>
+  <button class="wclock" type="button" data-action="wait-history" data-pr="{{ pr.number }}" title="Where did the time go?">{{ format_days(row.clock) }}</button>
   {% else %}
-  <span class="wclock {{ insights_wait_tier(row.clock, waiting.waiting_for) }}">{{ format_days(row.clock) }}</span>
+  <button class="wclock {{ insights_wait_tier(row.clock, waiting.waiting_for) }}" type="button" data-action="wait-history" data-pr="{{ pr.number }}" title="Where did the time go?">{{ format_days(row.clock) }}</button>
   {% endif %}
 </div>

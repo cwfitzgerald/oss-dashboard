@@ -266,6 +266,12 @@ def rows_of(page: str) -> list[str]:
     return re.findall(r'<div class="row" data-number="(\d+)"', body)
 
 
+def clocked(area: str, tier: str, text: str) -> bool:
+    """Whether a clock button in `area` wears `tier` and reads `text`."""
+    wanted = rf'<button class="wclock {tier}"[^>]*>{re.escape(text)}</button>'
+    return bool(re.search(wanted, area))
+
+
 def list_area(page: str) -> str:
     return page[page.index('id="insights-list"') :]
 
@@ -284,7 +290,7 @@ def clocks_of(page: str) -> dict[str, str]:
     """Each rendered row's number and the text its clock slot carries."""
     return dict(
         re.findall(
-            r'data-number="(\d+)".*?<span class="wclock[^"]*">([^<]*)</span>',
+            r'data-number="(\d+)".*?<button class="wclock[^"]*"[^>]*>([^<]*)</button>',
             list_area(page),
             re.S,
         )
@@ -795,15 +801,19 @@ INSANE_QUERIES: tuple[str, ...] = (
 @pytest.mark.anyio
 @pytest.mark.parametrize("query", INSANE_QUERIES)
 async def test_any_url_renders_a_page(web: Harness, query: str) -> None:
-    """Parsing is total, and so is everything derived from what it parsed. Both
-    routes render; neither raises, on a seeded repository or an empty one."""
+    """Parsing is total, and so is everything derived from what it parsed. Every
+    route renders; none raises, on a seeded repository or an empty one."""
+    # The panel needs something to draw, and a repeated single-valued axis takes
+    # the first value it can read, so the leading pair stands whatever follows.
+    panel_query = f"repo={quote(REPO, safe='')}&number=1&{query}"
     async with client(web) as http:
         empty_page = await http.get(f"/insights?{query}")
         empty_fragment = await http.get(f"/insights/list?{query}")
         seed(web)
         page = await http.get(f"/insights?{query}")
         fragment = await http.get(f"/insights/list?{query}")
-    for response in (empty_page, empty_fragment, page, fragment):
+        panel = await http.get(f"/insights/history?{panel_query}")
+    for response in (empty_page, empty_fragment, page, fragment, panel):
         assert response.status_code == 200, query
 
 
@@ -970,10 +980,10 @@ async def test_seeded_rows_render_their_court_clock_note_and_badge(
     assert "no review yet" in body
     assert "changes requested" in body
     # 24d on the reviewer is past the bad tier; 12d is only a warning.
-    assert '<span class="wclock bad">24d</span>' in body
-    assert '<span class="wclock warn">12d</span>' in body
+    assert clocked(body, "bad", "24d")
+    assert clocked(body, "warn", "12d")
     # An author wait is never coloured: the project does not owe that one.
-    assert '<span class="wclock ">5d</span>' in body
+    assert clocked(body, "", "5d")
     # The title links to the pull request on GitHub, and nowhere else; the
     # copy button beside it carries the same URL.
     assert 'href="https://github.com/gfx-rs/wgpu/pull/1"' in body
@@ -1003,7 +1013,7 @@ async def test_names_are_coloured_by_write_access(web: Harness) -> None:
 async def test_an_unknown_write_access_is_muted(web: Harness) -> None:
     """Approximate colours never masquerade as exact."""
     web.insights.upsert_pr(
-        REPO, snap(9, author="ghost", author_association="NONE")
+        REPO, snap(9, author="ghost", author_association="")
     )
     async with client(web) as http:
         body = list_area((await http.get("/insights")).text)
@@ -1533,8 +1543,8 @@ async def test_a_widened_axis_stands_on_no_shortcut(web: Harness) -> None:
     axis holding two values is standing on none of them."""
     seed(web)
     async with client(web) as http:
-        states = list_area((await http.get("/insights?state=ready&state=draft")).text)
-    assert 'aria-current="true"' not in states
+        both = list_area((await http.get("/insights?state=ready&state=draft")).text)
+    assert 'aria-current="true"' not in both
 
 
 @pytest.mark.anyio
@@ -1654,11 +1664,11 @@ async def test_the_rule_changes_the_derived_answer_and_fetches_nothing(
         writes = list_area((await http.get("/insights?for=any&rule=write")).text)
 
     assert '<span class="court author">author</span>' in default
-    assert '<span class="wclock ">6d</span>' in default
+    assert clocked(default, "", "6d")
     # Reviews only: the comment is not a reviewer action, so the PR still waits
     # on a reviewer, from the day it was filed.
     assert '<span class="court reviewer">reviewer</span>' in reviews
-    assert '<span class="wclock bad">24d</span>' in reviews
+    assert clocked(reviews, "bad", "24d")
     # Write-access comments: this commenter is a CONTRIBUTOR, so it reads the
     # same as reviews only.
     assert '<span class="court reviewer">reviewer</span>' in writes
@@ -2303,12 +2313,13 @@ async def test_a_week_snapshot_reads_as_history_with_a_way_back(
     body = list_area(page)
     assert "<b>History.</b>" in body
     assert "week of Jul 20, 2026" in body
-    assert "every PR" in body and "longest wait it reached then" in body
+    assert "PRs that match the filters" in body
+    assert "longest wait that week" in body
     assert 'class="backnow" href="?"' in body
     # #2 had been waiting 18 days by then and #1 half a day. #3 was not filed
     # yet, #4 is a draft, and #5 had already merged.
     assert rows_of(page) == ["2", "1"]
-    assert "<b>2</b> open that week" in body
+    assert "<b>2</b> matching" in body
     # The filter shortcuts are not what a history view offers.
     assert "waiting for reviewer</a>" not in body
 
@@ -2497,13 +2508,13 @@ async def test_a_snapshot_row_wears_the_week_it_names(web: Harness) -> None:
     rows = dict(re.findall(r'data-number="(\d+)"(.*?)\n</div>', list_area(page), re.S))
     # A draft all week: it ran no wait, so no pill, no clock, nothing to colour.
     assert 'class="court' not in rows["22"]
-    assert '<span class="wclock ">—</span>' in rows["22"]
+    assert clocked(rows["22"], "", "—")
     assert '<svg class="icon draft"' in rows["22"]
     assert "wait ended" not in rows["22"] and "still waiting" not in rows["22"]
     # The side each PR's longest wait ran on, and the reviewer tier with it.
     assert '<span class="court author">author</span>' in rows["23"]
     assert '<span class="court reviewer">reviewer</span>' in rows["20"]
-    assert '<span class="wclock bad">21d</span>' in rows["20"]
+    assert clocked(rows["20"], "bad", "21d")
     # History or not, the title keeps its copy button.
     assert 'data-copy="https://github.com/gfx-rs/wgpu/pull/20"' in rows["20"]
     # A wait that ended inside the week says when; one still running says where
@@ -2774,6 +2785,213 @@ async def test_a_snapshot_keeps_a_pr_closed_since(web: Harness) -> None:
     assert rows_of(now_view) == []
     assert rows_of(history) == ["8"]
     assert "closed since" in history
+
+
+# --- the wait history panel ---------------------------------------------------
+
+
+def panel_phases(panel: str) -> list[tuple[str, str]]:
+    """Each phase block, newest first: the phase it names and its own length."""
+    return re.findall(
+        r'<div class="phase (\w+)[^"]*"[^>]*>\s*<div class="head">\s*'
+        r'<span class="dur[^"]*">([^<]*)</span>',
+        panel,
+    )
+
+
+@pytest.mark.anyio
+async def test_the_clock_is_the_control_that_opens_the_panel(web: Harness) -> None:
+    """A dash opens it too: a draft owes nobody, which is when the question is
+    worth asking. The number rides `data-pr`, because the row already carries
+    `data-number` and neither may answer for the other."""
+    seed(web)
+    async with client(web) as http:
+        body = list_area((await http.get("/insights?state=all&for=any")).text)
+    opens = re.findall(
+        r'<button class="wclock[^"]*" type="button" data-action="wait-history"'
+        r' data-pr="(\d+)"[^>]*>([^<]*)</button>',
+        body,
+    )
+    assert dict(opens) == {"1": "24d", "2": "12d", "3": "5d", "4": "—", "5": "10d"}
+    assert not re.search(r"<button class=\"wclock[^>]*data-number", body)
+
+
+@pytest.mark.anyio
+async def test_the_panel_accounts_for_every_state_a_pull_request_reaches(
+    web: Harness,
+) -> None:
+    """The three totals add up to the age, and a finished pull request stops when
+    it finished: its age is the life the bar draws, not the time since it was
+    filed. A reviewer length is coloured the way a clock is; an author length
+    and a draft length never are."""
+    seed(web)
+    seed_history(web)
+    async with client(web) as http:
+        waiting = (await http.get("/insights/history?number=1")).text
+        draft = (await http.get("/insights/history?number=4")).text
+        closed = (await http.get("/insights/history?number=7")).text
+        merged = (await http.get("/insights/history?number=8")).text
+
+    # Never reviewed: one state, still running, and the whole age in it.
+    assert "waiting for <b>reviewer</b>" in waiting
+    assert "<span>reviewer <b>24d</b></span>" in waiting
+    assert "<span>author <b>—</b></span>" in waiting
+    assert "<span>draft <b>—</b></span>" in waiting
+    assert "<span>age <b>24d</b></span>" in waiting
+    assert panel_phases(waiting) == [("reviewer", "24d")]
+    assert '<div class="phase reviewer running"' in waiting
+    assert '<span class="live">running</span>' in waiting
+    assert '<span class="dur bad">24d</span>' in waiting
+
+    # A draft waits for no one and runs no clock, so the two sides are dashes.
+    assert "waiting for <b>nobody</b> · draft since Jul 26, 2026, 12:00" in draft
+    assert "<span>reviewer <b>—</b></span>" in draft
+    assert "<span>author <b>—</b></span>" in draft
+    assert "<span>draft <b>24d</b></span>" in draft
+    assert panel_phases(draft) == [("draft", "24d")]
+    assert '<div class="phase draft running"' in draft
+    assert '<span class="dur ">24d</span>' in draft
+
+    # Closed: both reviewer waits are kept and add up to the headline. The
+    # newest block holds the close, and the bar stops there, so it has no length.
+    # The age is 12d + 8d and stops at the close, six days before `now`.
+    assert "waiting for <b>nobody</b>" in closed
+    assert "closed Aug 9, 2026, 12:00" in closed
+    assert "<span>reviewer <b>12d</b></span>" in closed
+    assert "<span>author <b>8d</b></span>" in closed
+    assert "<span>age <b>20d</b></span>" in closed
+    assert "<span>20d old</span>" in closed
+    assert panel_phases(closed) == [
+        ("closed", ""),
+        ("reviewer", "10d"),
+        ("author", "8d"),
+        ("reviewer", "2d"),
+    ]
+    assert "closed it" in closed
+    assert '<span class="dur ">8d</span>' in closed
+    assert "running" not in closed
+
+    assert "waiting for <b>nobody</b>" in merged
+    assert "merged Aug 14, 2026, 12:00" in merged
+    assert "<span>reviewer <b>27d</b></span>" in merged
+    assert "<span>author <b>8d</b></span>" in merged
+    assert "<span>age <b>35d</b></span>" in merged
+    assert panel_phases(merged) == [
+        ("merged", ""),
+        ("reviewer", "25d"),
+        ("author", "8d"),
+        ("reviewer", "2d"),
+    ]
+    assert "merged it" in merged
+    assert "running" not in merged
+
+
+@pytest.mark.anyio
+async def test_a_panel_opened_from_a_snapshot_names_its_week(web: Harness) -> None:
+    """A snapshot clock is the longest wait inside one week and not a current
+    wait, so the panel says which week the row it came from belongs to."""
+    seed_history(web)
+    async with client(web) as http:
+        snapshot = (await http.get(f"/insights/history?number=7&{WEEK}")).text
+        live = (await http.get("/insights/history?number=7")).text
+    assert "from the week of Jul 20, 2026" in snapshot
+    assert "from the week of" not in live
+
+
+@pytest.mark.anyio
+async def test_a_pull_request_the_store_does_not_hold_is_not_found(
+    web: Harness,
+) -> None:
+    """The stored timeline is the panel's only source, so a number it cannot
+    answer for is nothing at all."""
+    seed(web)
+    async with client(web) as http:
+        for query in (
+            "number=99",
+            "number=",
+            "",
+            "number=abc",
+            "number=-1",
+            # A repository whose store is empty holds no number.
+            "repo=connorf%2Fsolo&number=1",
+        ):
+            response = await http.get(f"/insights/history?{query}")
+            assert response.status_code == 404, query
+
+
+@pytest.mark.anyio
+async def test_the_response_rule_decides_the_states_the_panel_draws(
+    web: Harness,
+) -> None:
+    """The rule says what a reviewer action is, so one stored timeline cuts into
+    different phases under each one. An assignment moves no side and is left out
+    of every panel."""
+    web.insights.upsert_pr(
+        REPO, snap(7, title="rule sensitive", assignees=("erichdg",))
+    )
+    web.insights.replace_events(
+        REPO,
+        7,
+        [
+            tev(
+                "a7",
+                7,
+                EventKind.ASSIGNED,
+                ago(days=20),
+                actor="cwfitzgerald",
+                subject="erichdg",
+            ),
+            tev(
+                "c7",
+                7,
+                EventKind.COMMENT,
+                ago(days=6),
+                actor="erichdg",
+                association="CONTRIBUTOR",
+            ),
+        ],
+    )
+    async with client(web) as http:
+        default = (await http.get("/insights/history?number=7")).text
+        reviews = (await http.get("/insights/history?number=7&rule=reviews")).text
+
+    # The assignee's comment hands the PR to its author, so the reviewer wait
+    # ended there. Reviews only does not count it, and one state holds the life.
+    assert panel_phases(default) == [("author", "6d"), ("reviewer", "18d")]
+    assert "<span>reviewer <b>18d</b></span>" in default
+    assert panel_phases(reviews) == [("reviewer", "24d")]
+    assert "<span>reviewer <b>24d</b></span>" in reviews
+    # The assignment is in neither panel, and neither is the hand that made it.
+    assert "cwfitzgerald" not in default
+    assert "cwfitzgerald" not in reviews
+
+
+@pytest.mark.anyio
+async def test_the_panel_contacts_nothing(wired: Harness) -> None:
+    """Everything it draws is derived from the stored timeline."""
+    seed(wired)
+    seed_history(wired)
+    async with client(wired) as http:
+        for query in (
+            "number=1",
+            "number=4",
+            f"number=7&{WEEK}",
+            "number=8&rule=reviews",
+        ):
+            assert (
+                await http.get(f"/insights/history?{query}")
+            ).status_code == 200, query
+    assert wired.presses == []
+
+
+@pytest.mark.anyio
+async def test_the_panel_is_never_cached(web: Harness) -> None:
+    """Every length in it is read against the clock."""
+    seed(web)
+    async with client(web) as http:
+        response = await http.get("/insights/history?number=1")
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
 
 
 # --- the warning --------------------------------------------------------------
@@ -3560,8 +3778,12 @@ async def test_a_notice_on_its_own_is_not_a_run_in_flight(web: Harness) -> None:
     ("delta", "text"),
     [
         (None, "—"),
-        (timedelta(0), "0h"),
-        (timedelta(minutes=20), "0h"),
+        (timedelta(0), "<1m"),
+        (timedelta(seconds=59), "<1m"),
+        (timedelta(seconds=60), "1m"),
+        (timedelta(minutes=20), "20m"),
+        (timedelta(seconds=3599), "60m"),
+        (timedelta(seconds=3600), "1h"),
         (timedelta(hours=11), "11h"),
         (timedelta(hours=23, minutes=40), "24h"),
         (timedelta(days=1), "1d"),
@@ -3576,7 +3798,7 @@ async def test_a_notice_on_its_own_is_not_a_run_in_flight(web: Harness) -> None:
 def test_a_wait_is_spelled_the_way_the_chart_spells_it(
     delta: timedelta | None, text: str
 ) -> None:
-    """One decimal under ten days, hours under one day, whole days from ten up.
+    """One decimal under ten days, then hours, then minutes, then `<1m`.
     Server-rendered clocks and chart labels are the same rule, so every number
     on the page compares at a glance."""
     from oss_dashboard.web.display import format_days

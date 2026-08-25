@@ -226,20 +226,13 @@ class TeamMention:
     """A mention that reached me through a team.
 
     `MentionedEvent` does not fire for team mentions, so the notification is the
-    only evidence there is, and the thread id and its `updated_at` are the only
-    stable things on it. The key is both, so a later @team mention on a thread
-    that already has one re-arms the reason instead of being read as a re-read
-    of the first.
+    only evidence. A notification's `updated_at` changes for unrelated activity,
+    so the thread id alone is the event key.
 
-    That works because notifications are fetched with a `since` watermark: a
-    thread nothing touched is not returned again, and one that is returned
-    unchanged carries the same `updated_at` and so the same key. A new key needs
-    the thread to have actually moved.
-
-    The cost of that choice, accepted: `updated_at` moves for anything happening
-    on the thread, not only for a mention, so a thread I was @team-mentioned on
-    can re-arm the reason on activity that was not a fresh mention. Occasional
-    and in the direction of showing me too much, which is the safe direction.
+    That key is the rule for anything recorded since: one thread arms this
+    reason once, because the event log drops a repeated natural key. A log
+    written before this carries the timestamp in the key as well, which this
+    key cannot match, so the refresh filters those threads out by hand.
     """
 
     thread_id: str
@@ -247,7 +240,7 @@ class TeamMention:
 
     @property
     def node_id(self) -> str:
-        return f"team_mention:{self.thread_id}:{self.occurred_at.isoformat()}"
+        return f"team_mention:{self.thread_id}"
 
 
 def team_mention_event(identity: ItemIdentity, mention: TeamMention) -> Event:

@@ -34,6 +34,11 @@
     >{{ rate_limit_text }}</span>
     <button class="btn primary" id="refresh"{% if not refresh_available %} data-unavailable="1"{% endif %}>Refresh</button>
   </div>
+  {# A search past GitHub's result cap walks backwards through what the cap hid
+     and cannot see a new item while it does. Named until it drains. #}
+  {% if search_backfill_note %}
+  <div class="topbar-inner behind"><span class="wait">{{ search_backfill_note }}</span></div>
+  {% endif %}
 </div>
 
 <div class="wrap">

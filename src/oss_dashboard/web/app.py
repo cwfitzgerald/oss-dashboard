@@ -75,6 +75,9 @@ def create_app(
             press = getattr(app.state, "insights_task", None)
             if press is not None and not press.done():
                 press.cancel()
+            pending = [work for work in (task, press) if work is not None]
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
             if service.bus is not None:
                 service.bus.close()
 

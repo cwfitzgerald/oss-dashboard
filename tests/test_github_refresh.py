@@ -12,6 +12,7 @@ from oss_dashboard.bus import Bus, Message
 from oss_dashboard.config import Config
 from oss_dashboard.events import (
     AttentionReason,
+    Event,
     EventKind,
     ItemIdentity,
     ItemState,
@@ -30,6 +31,7 @@ from oss_dashboard.github.fetch_state import (
     notifications_since_key,
     repo_backfill_cursor_key,
     repo_watermark_key,
+    search_backfill_before_key,
 )
 from oss_dashboard.github.queries import (
     FORCE_PUSH_ITEM_TYPES,
@@ -320,6 +322,43 @@ def test_a_search_stopped_by_githubs_own_limit_says_so(
     assert [t.node_id for t in result.triggers] == ["PR9"]
 
 
+def test_a_capped_search_continues_with_older_matches(
+    harness: Harness, monkeypatch
+) -> None:
+    from oss_dashboard.github.sources import SEARCH_ASSIGNED, assigned_source
+
+    monkeypatch.setattr("oss_dashboard.github.sources.SEARCH_RESULT_CAP", 50)
+    first = fake.pull_request(
+        9, node_id="PR9", updated_at="2026-03-09T12:00:00Z"
+    )
+    harness.transport.searches[SEARCH_ASSIGNED] = {
+        "issueCount": 51,
+        "nodes": [first],
+        "pageInfo": {"hasNextPage": True, "endCursor": "c1"},
+    }
+
+    result = asyncio.run(assigned_source(harness.client, harness.fetch_state))
+    key = search_backfill_before_key("assigned")
+    assert result.watermarks[key] == "2026-03-09T12:00:00+00:00"
+    for stored, value in result.watermarks.items():
+        harness.fetch_state.set(stored, value)
+
+    continued = f"{SEARCH_ASSIGNED} updated:<=2026-03-09T12:00:00Z"
+    harness.transport.searches[continued] = {
+        "issueCount": 1,
+        "nodes": [
+            fake.pull_request(
+                2, node_id="PR2", updated_at="2025-01-01T12:00:00Z"
+            )
+        ],
+    }
+    result = asyncio.run(assigned_source(harness.client, harness.fetch_state))
+
+    assert [trigger.node_id for trigger in result.triggers] == ["PR2"]
+    assert result.watermarks[key] == ""
+    assert any(call[1].get("q") == continued for call in harness.transport.graphql_calls)
+
+
 def test_items_seen_counts_items_not_sources_that_named_them(
     harness: Harness,
 ) -> None:
@@ -416,22 +455,44 @@ def test_re_reading_an_unmoved_team_mention_thread_records_nothing(
     assert mentions[0].occurred_at == datetime(2026, 3, 9, 10, 0, tzinfo=timezone.utc)
 
 
-def test_a_later_team_mention_re_arms_the_reason(harness: Harness) -> None:
-    """A thread that moved keys anew, so a second @team mention is a second
-    trigger. The accepted cost: any activity moves `updated_at`, so this can arm
-    on a reply that was not itself a mention."""
+def test_later_activity_on_a_team_mention_thread_does_not_rearm(
+    harness: Harness,
+) -> None:
     harness.transport.by_number[("connorf", "solo", 4)] = fake.issue(4, node_id="I4")
     harness.transport.nodes["I4"] = fake.issue(4, node_id="I4", timeline=())
 
     _team_mention_thread(harness, "2026-03-09T10:00:00Z")
     assert harness.refresh().ok
-    _team_mention_thread(harness, "2026-03-09T18:00:00Z")  # mentioned again
+    _team_mention_thread(harness, "2026-03-09T18:00:00Z")
     assert harness.refresh().ok
 
     assert [event.occurred_at for event in _mentions(harness)] == [
         datetime(2026, 3, 9, 10, 0, tzinfo=timezone.utc),
-        datetime(2026, 3, 9, 18, 0, tzinfo=timezone.utc),
     ]
+
+
+def test_an_old_team_mention_key_does_not_rearm_after_upgrade(
+    harness: Harness,
+) -> None:
+    identity = ItemIdentity.for_github("connorf", "solo", 4, ItemType.ISSUE)
+    harness.store.ensure_item(identity)
+    harness.store.append(
+        Event(
+            item_id=identity.item_id,
+            kind=EventKind.MENTIONED,
+            occurred_at=datetime(2026, 3, 9, 10, 0, tzinfo=timezone.utc),
+            natural_key="github.mentioned:team_mention:77:old-timestamp",
+            payload={"via": "team", "thread_id": "77"},
+        )
+    )
+    harness.transport.by_number[("connorf", "solo", 4)] = fake.issue(
+        4, node_id="I4"
+    )
+    harness.transport.nodes["I4"] = fake.issue(4, node_id="I4", timeline=())
+    _team_mention_thread(harness, "2026-03-09T18:00:00Z")
+
+    assert harness.refresh().ok
+    assert len(_mentions(harness)) == 1
 
 
 def test_a_truncated_notification_walk_advances_no_watermark(
@@ -1714,7 +1775,7 @@ def test_a_refresh_that_fell_over_stores_what_it_had_seen(
 # --- progress ----------------------------------------------------------------
 
 
-REQUIRED_KEYS = {"type", "source", "detail", "count", "rate_limit", "at"}
+REQUIRED_KEYS = {"type", "source", "detail", "count", "unread", "rate_limit", "at"}
 
 
 def test_progress_messages_have_exactly_the_agreed_shape(harness: Harness) -> None:
@@ -1737,6 +1798,9 @@ def test_progress_messages_have_exactly_the_agreed_shape(harness: Harness) -> No
         assert message.payload["count"] is None or isinstance(
             message.payload["count"], int
         )
+        assert message.payload["unread"] is None or isinstance(
+            message.payload["unread"], int
+        )
         assert datetime.fromisoformat(message.payload["at"]).tzinfo is not None
 
     with_rate_limit = [m for m in published if m.payload["rate_limit"]]
@@ -1744,6 +1808,25 @@ def test_progress_messages_have_exactly_the_agreed_shape(harness: Harness) -> No
     reading = with_rate_limit[0].payload["rate_limit"]
     assert set(reading) == {"remaining", "limit", "reset_at"}
     assert datetime.fromisoformat(reading["reset_at"]).tzinfo is not None
+
+
+def test_refresh_done_counts_only_new_unread_items(harness: Harness) -> None:
+    with_one_pull_request(harness)
+    harness.refresh()
+    first = [
+        message.payload
+        for message in harness.drain()
+        if message.topic == "refresh" and message.payload["type"] == "refresh_done"
+    ]
+    harness.refresh()
+    second = [
+        message.payload
+        for message in harness.drain()
+        if message.topic == "refresh" and message.payload["type"] == "refresh_done"
+    ]
+
+    assert first[-1]["unread"] == 1
+    assert second[-1]["unread"] == 0
 
 
 def test_a_failing_source_is_reported_on_the_bus(harness: Harness) -> None:

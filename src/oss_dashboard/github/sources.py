@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 
 from ..config import Config
 from ..events import ItemIdentity, ItemType, RepoKind, utcnow
@@ -27,6 +27,7 @@ from .fetch_state import (
     repo_backfill_cursor_key,
     repo_backfill_started_key,
     repo_watermark_key,
+    search_backfill_before_key,
 )
 from .queries import REPO_ISSUES, REPO_PULL_REQUESTS, SEARCH_ISSUES
 from .translate import (
@@ -41,6 +42,7 @@ __all__ = [
     "SEARCH_AUTHORED",
     "SEARCH_RESULT_CAP",
     "SEARCH_REVIEW_REQUESTED",
+    "SEARCH_SOURCES",
     "SOURCE_ASSIGNED",
     "SOURCE_AUTHORED",
     "SOURCE_EXCLUSIVE_ISSUES",
@@ -74,6 +76,14 @@ SOURCE_TRACKED = "tracked"
 #: runs after the sources have named their items. It reports on the same channel
 #: so the log panel shows the second half of a refresh too.
 SOURCE_ITEMS = "items"
+
+#: The three sources that reach GitHub through search, so they are the three
+#: that the 1,000-result cap can put behind (see `_search_source`).
+SEARCH_SOURCES: tuple[str, ...] = (
+    SOURCE_ASSIGNED,
+    SOURCE_REVIEW_REQUESTED,
+    SOURCE_AUTHORED,
+)
 
 SOURCE_NAMES: tuple[str, ...] = (
     SOURCE_NOTIFICATIONS,
@@ -156,6 +166,11 @@ class SourceResult:
     #: so far are still good, but a range went unread, so the source is not ok
     #: and says why in `warnings`.
     incomplete: bool = False
+    #: What the next press does about what this one did not read. Empty means
+    #: it reads the same range again, which is true of every walk that resumes
+    #: from a cursor. A search that stored an updated-time boundary reads an
+    #: older range instead, and a run line that said otherwise would be wrong.
+    next_press: str = ""
 
     @property
     def ok(self) -> bool:
@@ -497,42 +512,75 @@ async def _walk_connection(
 # --- search sources ----------------------------------------------------------
 
 
-async def assigned_source(client: GitHubClient) -> SourceResult:
-    return await _search_source(client, SOURCE_ASSIGNED, SEARCH_ASSIGNED)
+async def assigned_source(
+    client: GitHubClient, fetch_state: FetchState | None = None
+) -> SourceResult:
+    return await _search_source(
+        client, SOURCE_ASSIGNED, SEARCH_ASSIGNED, fetch_state=fetch_state
+    )
 
 
-async def review_requested_source(client: GitHubClient) -> SourceResult:
+async def review_requested_source(
+    client: GitHubClient, fetch_state: FetchState | None = None
+) -> SourceResult:
     result = await _search_source(
-        client, SOURCE_REVIEW_REQUESTED, SEARCH_REVIEW_REQUESTED
+        client,
+        SOURCE_REVIEW_REQUESTED,
+        SEARCH_REVIEW_REQUESTED,
+        fetch_state=fetch_state,
     )
     for trigger in result.triggers:
         trigger.review_requested_to_me = True
     return result
 
 
-async def authored_source(client: GitHubClient) -> SourceResult:
-    return await _search_source(client, SOURCE_AUTHORED, SEARCH_AUTHORED)
+async def authored_source(
+    client: GitHubClient, fetch_state: FetchState | None = None
+) -> SourceResult:
+    return await _search_source(
+        client, SOURCE_AUTHORED, SEARCH_AUTHORED, fetch_state=fetch_state
+    )
 
 
-async def _search_source(client: GitHubClient, name: str, query: str) -> SourceResult:
+async def _search_source(
+    client: GitHubClient,
+    name: str,
+    query: str,
+    *,
+    fetch_state: FetchState | None = None,
+) -> SourceResult:
     """Search is additive only.
 
     It lags real activity by tens of seconds and it never proves the absence of
     anything, so a missing result retires nothing: it only ever adds items to
     the refresh.
 
-    Search holds no watermark, so an abandoned walk costs nothing but the items
-    it never named. It is still reported: going quiet about a page that never
-    arrived is how a whole set of review requests disappears unnoticed.
+    A search that reaches GitHub's result cap stores its oldest update time.
+    The next refresh asks for that boundary and older results. After that walk
+    reaches its end, the source drops the boundary and starts again from the
+    newest results.
+
+    While the boundary is held the source cannot see a new item: the query
+    excludes everything updated since. That is stated on every page for as long
+    as it lasts, so the top bar and the run line agree about it.
     """
     result = SourceResult(name=name)
+    boundary_key = search_backfill_before_key(name)
+    boundary = fetch_state.get_time(boundary_key) if fetch_state is not None else None
+    search_query = query
+    if boundary is not None:
+        stamp = boundary.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+        search_query = f"{query} updated:<={stamp}"
     cursor: str | None = None
     issue_count = 0
     pages = 0
+    oldest: datetime | None = None
 
     while True:
         pages += 1
-        data = await client.graphql(SEARCH_ISSUES, {"q": query, "cursor": cursor})
+        data = await client.graphql(
+            SEARCH_ISSUES, {"q": search_query, "cursor": cursor}
+        )
         search = data.get("search")
         if not isinstance(search, Mapping):
             result.abandon(f"page {pages} carried no search results")
@@ -544,6 +592,10 @@ async def _search_source(client: GitHubClient, name: str, query: str) -> SourceR
             snapshot = parse_item_node(node if isinstance(node, Mapping) else None)
             if snapshot is None:
                 continue
+            if snapshot.updated_at is not None and (
+                oldest is None or snapshot.updated_at < oldest
+            ):
+                oldest = snapshot.updated_at
             result.triggers.append(
                 Trigger(
                     identity=snapshot.identity,
@@ -561,10 +613,23 @@ async def _search_source(client: GitHubClient, name: str, query: str) -> SourceR
             result.abandon(f"page {pages} promised a next page but named no cursor")
             break
         if pages * _SEARCH_PAGE_SIZE >= SEARCH_RESULT_CAP:
-            result.abandon(
-                f"stopped at GitHub's {SEARCH_RESULT_CAP}-result limit with more "
-                "to read"
-            )
+            if fetch_state is None or oldest is None:
+                result.abandon(
+                    f"stopped at GitHub's {SEARCH_RESULT_CAP}-result limit with "
+                    "more to read"
+                )
+            elif boundary is not None and oldest >= boundary:
+                result.abandon(
+                    f"GitHub's {SEARCH_RESULT_CAP}-result limit contains one "
+                    "updated-time boundary; the search cannot advance"
+                )
+            else:
+                result.abandon(
+                    f"stopped at GitHub's {SEARCH_RESULT_CAP}-result limit; the "
+                    "next refresh continues with older matches"
+                )
+                result.watermarks[boundary_key] = oldest.isoformat()
+                result.next_press = "next press reads older matches"
             break
         cursor = next_cursor
 
@@ -573,7 +638,11 @@ async def _search_source(client: GitHubClient, name: str, query: str) -> SourceR
             f"{name}: search matched {issue_count} items but GitHub returns at "
             f"most {SEARCH_RESULT_CAP}; some were not seen"
         )
+    if not result.incomplete and boundary is not None:
+        result.watermarks[boundary_key] = ""
     result.detail = f"{len(result.triggers)} of {issue_count} matches"
+    if boundary is not None:
+        result.detail += f" updated up to {boundary:%b %-d, %Y}"
     return result
 
 

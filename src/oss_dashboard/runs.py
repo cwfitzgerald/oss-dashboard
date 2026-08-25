@@ -93,6 +93,9 @@ class SourceReport:
     detail: str = ""
     error: str | None = None
     incomplete: bool = False
+    #: What the next press does about what this one did not read. Empty means it
+    #: reads the same range again.
+    next_press: str = ""
 
     def to_payload(self) -> dict[str, Any]:
         return {
@@ -102,6 +105,7 @@ class SourceReport:
             "detail": self.detail,
             "error": self.error,
             "incomplete": self.incomplete,
+            "next_press": self.next_press,
         }
 
     @classmethod
@@ -113,6 +117,7 @@ class SourceReport:
             detail=str(raw.get("detail", "") or ""),
             error=_text(raw.get("error")),
             incomplete=bool(raw.get("incomplete", False)),
+            next_press=str(raw.get("next_press", "") or ""),
         )
 
 

@@ -12,6 +12,7 @@ expensive refresh and nothing else.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from datetime import datetime, timedelta, timezone
 
 from ..events import ItemType, utcnow
@@ -29,6 +30,8 @@ __all__ = [
     "repo_backfill_cursor_key",
     "repo_backfill_started_key",
     "repo_watermark_key",
+    "held_search_backfills",
+    "search_backfill_before_key",
 ]
 
 #: How far short of what it read a watermark is stored. GitHub timestamps are
@@ -69,6 +72,27 @@ def repo_backfill_started_key(owner: str, name: str, kind: str) -> str:
     walk picks it up.
     """
     return f"repo:{owner.lower()}/{name.lower()}:{kind}:backfill_started"
+
+
+def search_backfill_before_key(source: str) -> str:
+    """The updated-time boundary for a search capped at 1,000 results."""
+    return f"search:{source}:before"
+
+
+def held_search_backfills(
+    state: FetchState, sources: Iterable[str]
+) -> dict[str, datetime]:
+    """Which searches are reading older matches, and how far back they have read.
+
+    A source in here cannot see a new item, so the top bar names it for as long
+    as it is behind. Local reads only.
+    """
+    held = {}
+    for source in sources:
+        boundary = state.get_time(search_backfill_before_key(source))
+        if boundary is not None:
+            held[source] = boundary
+    return held
 
 
 def item_node_id_key(item_id: str) -> str:

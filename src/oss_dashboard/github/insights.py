@@ -1344,14 +1344,21 @@ async def _resolve_permissions(
 ) -> RepoFetchState:
     """Resolve collaborator permissions for the assignees, where the token allows.
 
-    Without push access GitHub refuses the collaborator connection; the cache
-    from an earlier press is dropped rather than left stale.
+    Three answers, not two. Without push access GitHub refuses the collaborator
+    connection, so the cache from an earlier press is dropped rather than left
+    stale. With it, the cache is replaced by what this press resolved, even when
+    that is nothing: an assignee who is gone must not keep a colour. Where push
+    access could not be determined the cache is left alone, because a press that
+    learned nothing is not evidence that what it holds is wrong.
     """
     logins = _distinct([*assignees, *sorted(walk.assignees)])
     if state.has_push_access is False:
         writer.set_permissions(repo, {}, now())
         return state
-    if not state.has_push_access or not logins:
+    if state.has_push_access is None:
+        return state
+    if not logins:
+        writer.set_permissions(repo, {}, now())
         return state
     if not floor.has_held_room:
         floor.reached = True
@@ -1662,7 +1669,7 @@ def _commit_login(raw: object) -> str:
 
 
 def _association(raw: object) -> str:
-    return raw if isinstance(raw, str) and raw else "NONE"
+    return raw if isinstance(raw, str) and raw else ""
 
 
 def _logins(raw: object) -> tuple[str, ...]:

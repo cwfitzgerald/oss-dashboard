@@ -1,0 +1,93 @@
+{% macro when(stamp) %}
+<span class="when" title="{{ stamp.full }}"><span class="y">{{ stamp.year }}</span><span class="mo">{{ stamp.month }}</span><span class="d">{{ stamp.day }}</span><span class="t">{{ stamp.time }}</span></span>
+{%- endmacro %}
+<div class="modal-body whist">
+  <div class="phead">
+    <div class="grow">
+      <h3><span class="num">#{{ pr.number }}</span> {{ pr.title }}</h3>
+      <p class="sub">
+        <span>opened {{ utc_date(pr.created_at) }} by</span>
+        <span class="user {{ write_class(author_write) }}">{{ pr.author or "unknown" }}</span>
+        <span class="sep">·</span>
+        {# A finished pull request stops when it finished, so this is the life
+           the bar draws and not the time since it was filed. #}
+        <span>{{ format_days(history.age) }} old</span>
+        <span class="sep">·</span>
+        {% if assignees %}
+        <span>assigned</span>
+        {% for login, can_write in assignees %}
+        <span class="user {{ write_class(can_write) }}">{{ login }}</span>
+        {% endfor %}
+        {% else %}
+        <span class="assignee none">unassigned</span>
+        {% endif %}
+        <span class="sep">·</span>
+        <span>{% if pr.state == PrState.MERGED %}merged{% elif pr.state == PrState.CLOSED %}closed{% elif pr.is_draft %}draft{% else %}open{% endif %}</span>
+        {# A snapshot clock is the longest wait inside one week, not a current
+           wait, so the panel says which week the row came from. #}
+        {% if week %}<span class="sep">·</span><span>from the week of {{ week }}</span>{% endif %}
+      </p>
+    </div>
+    <button class="iconbtn" type="button" data-action="dismiss" aria-label="Dismiss">&times;</button>
+  </div>
+  <div class="headline">
+    <span class="lead">
+      {% if waiting.waiting_for %}
+      waiting for <b>{{ waiting.waiting_for.value }}</b> ·
+      <b class="{{ insights_wait_tier(waiting.waited, waiting.waiting_for) }}">{{ format_days(waiting.waited) }}</b>
+      · since {{ utc_stamp(waiting.waiting_since) }}
+      {% elif pr.state == PrState.MERGED or pr.state == PrState.CLOSED %}
+      waiting for <b>nobody</b> ·
+      {{ "merged" if pr.state == PrState.MERGED else "closed" }} {{ utc_stamp(history.end) }}
+      {% else %}
+      waiting for <b>nobody</b> · draft since {{ utc_stamp(history.blocks[-1].start) }}
+      {% endif %}
+    </span>
+    <span>reviewer <b>{{ total_days(history.reviewer) }}</b></span>
+    <span>author <b>{{ total_days(history.author) }}</b></span>
+    <span>draft <b>{{ total_days(history.draft) }}</b></span>
+    <span>age <b>{{ format_days(history.age) }}</b></span>
+  </div>
+  <div class="barwrap">
+    <div class="bar">
+      {% for block in panel.bar %}
+      <span class="{{ block.kind }}" data-row="{{ block.index }}" style="flex:0 0 {{ "%.3f"|format(block.share) }}%" title="{{ block.kind }} {{ block.length }}"></span>
+      {% endfor %}
+    </div>
+    <div class="axis">
+      {% for label in panel.axis %}<span>{{ label }}</span>{% endfor %}
+    </div>
+    <div class="legend">
+      {% for kind in panel.legend %}
+      <span class="k"><i class="{{ kind }}"></i>{{ legend_name(kind) }}</span>
+      {% endfor %}
+    </div>
+  </div>
+  <div class="phases">
+    {% for block in panel.blocks %}
+    <div class="phase {{ block.kind }}{{ " running" if block.running }}" data-row="{{ block.index }}">
+      <div class="head">
+        <span class="dur {{ block.tier }}">{{ block.length }}</span>
+        <span class="side {{ block.kind }}">{{ block.kind }}</span>
+        {% if block.running %}<span class="live">running</span>{% endif %}
+      </div>
+      <div class="acts">
+        {% for row in block.rows %}
+        <div class="sit">
+          <span class="cause"><span class="who {{ row.name_class }}">{{ row.actor }}</span> {{ row.phrase }}</span>
+          {{ when(row.stamp) }}
+          {% if row.count > 1 %}
+          <button class="more" type="button" data-action="wait-events" aria-expanded="false">{{ row.count }} events</button>
+          <ul class="evs" hidden>
+            {% for act in row.acts %}
+            <li><span class="what">{{ act.label }}</span>{{ when(act.stamp) }}</li>
+            {% endfor %}
+          </ul>
+          {% endif %}
+        </div>
+        {% endfor %}
+      </div>
+    </div>
+    {% endfor %}
+  </div>
+</div>

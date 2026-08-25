@@ -60,6 +60,7 @@ from ..insights.engine import (
     waiting_now,
     weekly_samples,
 )
+from ..insights.history import wait_history
 from ..insights.models import (
     FetchBound,
     PrSnapshot,
@@ -1193,6 +1194,74 @@ async def start_insights_refresh(request: Request) -> Response:
     return JSONResponse({"status": "started", "repo": repo.full_name})
 
 
+def _read_history(
+    read: _InsightsRead, number: int, view: InsightsView, now: datetime
+) -> tuple[dict[str, object] | None, tuple[PrTrace, ...]]:
+    """One pull request's wait history, off the loop: pure, no store in reach.
+
+    The traces are the whole cost of a render and nothing in one turns with the
+    clock, so this reuses the list's and leaves its own behind for the list.
+    """
+    traces = read.traces
+    if traces is None:
+        traces = derive_traces(read.prs, read.events, view.rule, read.permissions)
+    found = next(
+        (
+            (pr, trace)
+            for pr, trace in zip(read.prs, traces, strict=True)
+            if pr.number == number
+        ),
+        None,
+    )
+    if found is None:
+        return None, traces
+    pr, trace = found
+    history = wait_history(pr, trace, read.permissions, now)
+    author_write, assignees = _people(pr, read.permissions)
+    return {
+        "pr": pr,
+        "waiting": waiting_now((trace,), now)[0],
+        "history": history,
+        "panel": display.history_panel(history, now),
+        "author_write": author_write,
+        "assignees": assignees,
+        "week": None
+        if view.snapshot_week is None
+        else display.week_label(view.snapshot_week),
+    }, traces
+
+
+async def insights_history(request: Request) -> Response:
+    """Where one pull request's waiting time went. Contacts nothing.
+
+    Everything here is derived from the stored timeline: the states, their
+    lengths, and who moved inside each.
+    """
+    service = _service(request)
+    view = parse_insights_view(request.query_params)
+    repo = _insights_repository(service.config, view)
+    raw = request.query_params.get("number", "")
+    if repo is None or not raw.strip().isdigit():
+        return Response(status_code=404)
+    derivations = _derivations(request)
+    read = _read_insights(
+        InsightsStore(service.store), derivations, repo.full_name, view
+    )
+    context, traces = await run_in_threadpool(
+        _read_history, read, int(raw), view, service.now()
+    )
+    if read.traces is None:
+        derivations.put(read.key, traces)
+    if context is None:
+        return Response(status_code=404)
+    return _templates(request).TemplateResponse(
+        request,
+        "partials/insights_history_modal.html",
+        context,
+        headers=NO_STORE_HEADERS,
+    )
+
+
 async def insights_export(request: Request) -> Response:
     """One repository's insights slice as a file. Contacts nothing."""
     repo = _named_repository(request.query_params.get("repo", ""))
@@ -2126,6 +2195,11 @@ def _publish_stale(request: Request) -> None:
         bus.publish(Message(topic=TOPIC_STALE))
 
 
+def _task_is_running(request: Request, name: str) -> bool:
+    task = getattr(request.app.state, name, None)
+    return task is not None and not task.done()
+
+
 async def settings_erase_insights(request: Request) -> Response:
     """Empty the insights store, once I have typed what it erases.
 
@@ -2137,6 +2211,8 @@ async def settings_erase_insights(request: Request) -> Response:
     phrase = ERASE_PHRASES["insights"]
     if not _confirmed(form, phrase):
         return _settings_redirect(f"nothing erased: the confirmation must say {phrase}")
+    if _task_is_running(request, "insights_task"):
+        return _settings_redirect("nothing erased: wait for the insights refresh")
     erase_insights_data(_service(request).store)
     # Held in this process, keyed by a version the erase has just moved on.
     # Cleared as well, because a cache that outlived its rows is the one thing
@@ -2161,6 +2237,8 @@ async def settings_erase_dashboard(request: Request) -> Response:
     phrase = ERASE_PHRASES["dashboard"]
     if not _confirmed(form, phrase):
         return _settings_redirect(f"nothing erased: the confirmation must say {phrase}")
+    if _task_is_running(request, "refresh_task"):
+        return _settings_redirect("nothing erased: wait for the dashboard refresh")
     erase_dashboard_data(_service(request).store)
     _publish_stale(request)
     return _settings_redirect(
@@ -2181,6 +2259,7 @@ def build_routes() -> list:
         Route("/insights/list", insights_view),
         Route("/insights/refresh", start_insights_refresh, methods=["POST"]),
         Route("/insights/bound", set_insights_bound, methods=["POST"]),
+        Route("/insights/history", insights_history),
         Route("/insights/export", insights_export),
         Route("/insights/import", insights_import, methods=["POST"]),
         Route("/settings", settings_page),

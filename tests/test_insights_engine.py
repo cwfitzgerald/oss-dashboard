@@ -16,7 +16,10 @@ from oss_dashboard.insights.engine import (
     PrWaiting,
     ReviewerWait,
     Side,
+    PhaseKind,
     SnapshotEntry,
+    Span,
+    TraceInterval,
     WeekSample,
     WindowWait,
     derive_repository,
@@ -314,7 +317,7 @@ def test_access_that_is_unknown_is_not_write_access(rule: Rule) -> None:
             EventKind.REVIEW,
             at(days=4),
             actor="drifter",
-            association="NONE",
+            association="",
             review_state="CHANGES_REQUESTED",
         )
     ]
@@ -504,7 +507,7 @@ def test_has_write_prefers_the_permission_cache(
         ("FIRST_TIME_CONTRIBUTOR", False),
         ("FIRST_TIMER", False),
         ("MANNEQUIN", False),
-        ("NONE", None),
+        ("NONE", False),
         ("", None),
     ],
 )
@@ -699,7 +702,7 @@ def test_an_approval_by_an_unknown_user_confers_no_badge_either() -> None:
             EventKind.REVIEW,
             at(days=4),
             actor="ghost",
-            association="NONE",
+            association="",
             review_state="APPROVED",
         )
     ]
@@ -1492,6 +1495,216 @@ def test_derive_repository_keeps_each_prs_events_to_itself() -> None:
 
 def test_derive_repository_over_no_prs_is_empty() -> None:
     assert derive_repository([], [], Rule.REVIEWS, {}, at(days=30)) == ()
+
+
+# -- the timeline cut into phases ---------------------------------------------
+
+
+def _partitions(pr: PrSnapshot, intervals: Sequence[TraceInterval]) -> None:
+    """Every interval property the wait history rests on."""
+    assert intervals
+    assert intervals[0].start == pr.created_at
+    assert intervals[-1].end is None
+    for held, following in zip(intervals, intervals[1:], strict=False):
+        assert held.end == following.start
+        assert held.start <= held.end
+    for index, interval in enumerate(intervals):
+        for event in interval.events:
+            if interval.end is not None:
+                assert event.occurred_at <= interval.end
+            # A commit can predate the pull request it arrived in, so only a
+            # interval the filing did not open holds its events at its start.
+            if index:
+                assert interval.start <= event.occurred_at
+        if index:
+            assert interval.opener is interval.events[0]
+        else:
+            assert interval.opener is None
+
+
+def _total(
+    intervals: Sequence[TraceInterval], kind: PhaseKind, now: datetime
+) -> timedelta:
+    """How long one kind of state ran, the running one included.
+
+    Read against a clock, because a draft marked draft again splits an interval
+    without ending the state, and the two readings must still agree.
+    """
+    return sum(
+        (
+            interval.elapsed(now)
+            for interval in intervals
+            if interval.kind is kind
+        ),
+        timedelta(),
+    )
+
+
+def _spanned(spans: Sequence[Span], now: datetime) -> timedelta:
+    return sum((span.elapsed(now) for span in spans), timedelta())
+
+
+def test_the_segments_tile_a_whole_life_and_name_what_opened_each() -> None:
+    """The wait history draws one block per state, so a gap or an overlap in the
+    intervals would be time the panel could not account for."""
+    # Filed as a draft, and ready by the end: the first draft transition says so,
+    # so the snapshot adds nothing.
+    pr = snap()
+    events = [
+        tev(EventKind.READY, at(hours=2), actor=AUTHOR, association="CONTRIBUTOR"),
+        tev(EventKind.REVIEW, at(days=1), review_state="CHANGES_REQUESTED"),
+        tev(EventKind.PUSH, at(days=3), actor=AUTHOR),
+        tev(EventKind.DRAFT, at(days=4), actor=AUTHOR),
+        tev(EventKind.READY, at(days=6), actor=AUTHOR),
+    ]
+
+    intervals = trace(pr, events).intervals
+
+    _partitions(pr, intervals)
+    assert [interval.kind for interval in intervals] == [
+        PhaseKind.DRAFT,
+        PhaseKind.REVIEWER,
+        PhaseKind.AUTHOR,
+        PhaseKind.REVIEWER,
+        PhaseKind.DRAFT,
+        PhaseKind.REVIEWER,
+    ]
+    assert [interval.start for interval in intervals] == [
+        at(),
+        at(hours=2),
+        at(days=1),
+        at(days=3),
+        at(days=4),
+        at(days=6),
+    ]
+    assert [
+        None if interval.opener is None else interval.opener.kind
+        for interval in intervals
+    ] == [
+        None,
+        EventKind.READY,
+        EventKind.REVIEW,
+        EventKind.PUSH,
+        EventKind.DRAFT,
+        EventKind.READY,
+    ]
+
+
+def test_a_segment_holds_the_acts_that_fell_inside_it() -> None:
+    """A row of the panel is a group of acts inside one state, so an act in the
+    wrong state would be attributed to the wrong wait."""
+    events = [
+        tev(EventKind.PUSH, at(hours=1), actor=AUTHOR),
+        tev(EventKind.REVIEW, at(days=1), review_state="CHANGES_REQUESTED"),
+        tev(EventKind.COMMENT, at(days=2), actor="onlooker", association="NONE"),
+        tev(EventKind.PUSH, at(days=3), actor=AUTHOR),
+        tev(EventKind.PUSH, at(days=4), actor=AUTHOR),
+    ]
+
+    intervals = trace(snap(), events).intervals
+
+    assert [[event.occurred_at for event in interval.events] for interval in intervals] == [
+        [at(hours=1)],
+        [at(days=1), at(days=2)],
+        [at(days=3), at(days=4)],
+    ]
+
+
+def test_an_assignment_change_enters_no_segment() -> None:
+    """The panel leaves assignment out: it moves no side and explains no wait."""
+    events = [
+        tev(EventKind.ASSIGNED, at(days=1), subject="rev"),
+        tev(EventKind.UNASSIGNED, at(days=2), subject="rev"),
+        tev(EventKind.PUSH, at(days=3), actor=AUTHOR),
+    ]
+
+    intervals = trace(snap(), events).intervals
+
+    assert [event.kind for interval in intervals for event in interval.events] == [
+        EventKind.PUSH
+    ]
+
+
+def test_a_close_opens_a_state_of_its_own_and_a_reopen_ends_it() -> None:
+    """The close is the act that opened the closed stretch, so the panel can say
+    who closed or merged a pull request."""
+    pr = snap(state=PrState.MERGED, merged_at=at(days=8), closed_at=at(days=8))
+    events = [
+        tev(EventKind.CLOSED, at(days=2), actor="rev"),
+        tev(EventKind.REOPENED, at(days=5), actor=AUTHOR),
+        tev(EventKind.MERGED, at(days=8), actor="rev"),
+    ]
+
+    intervals = trace(pr, events).intervals
+
+    _partitions(pr, intervals)
+    assert [interval.kind for interval in intervals] == [
+        PhaseKind.REVIEWER,
+        PhaseKind.CLOSED,
+        PhaseKind.REVIEWER,
+        PhaseKind.CLOSED,
+    ]
+    assert [interval.start for interval in intervals] == [at(), at(days=2), at(days=5), at(days=8)]
+    assert intervals[-1].events[0].kind is EventKind.MERGED
+
+
+def test_an_approval_splits_a_reviewer_interval_without_leaving_the_side() -> None:
+    """A state is a side, however many clocks ran inside it, so the panel merges
+    these two into one block while the engine still counts two waits."""
+    pr = snap()
+    events = [tev(EventKind.REVIEW, at(days=2), review_state="APPROVED")]
+
+    intervals = trace(pr, events).intervals
+
+    assert [interval.kind for interval in intervals] == [
+        PhaseKind.REVIEWER,
+        PhaseKind.REVIEWER,
+    ]
+    _partitions(pr, intervals)
+
+
+@pytest.mark.parametrize("seed", range(40))
+def test_the_segments_add_up_to_the_waits_they_were_cut_from(seed: int) -> None:
+    """Every length the panel shows is one the list would show, so a reviewer
+    block's number is a reviewer wait and they sum to the panel's headline."""
+    rng = random.Random(seed)
+    kinds = (
+        EventKind.REVIEW,
+        EventKind.COMMENT,
+        EventKind.THREAD_COMMENT,
+        EventKind.PUSH,
+        EventKind.DRAFT,
+        EventKind.READY,
+        EventKind.ASSIGNED,
+    )
+    pr = snap(is_draft=rng.random() < 0.3)
+    events = [
+        tev(
+            rng.choice(kinds),
+            at(hours=rng.randrange(1, 600)),
+            actor=rng.choice((AUTHOR, "rev", "onlooker")),
+            association=rng.choice(("MEMBER", "NONE")),
+            review_state=rng.choice((None, "APPROVED", "CHANGES_REQUESTED")),
+            subject="rev",
+        )
+        for _ in range(rng.randrange(1, 25))
+    ]
+
+    now = at(days=40)
+    read = trace(pr, events)
+
+    _partitions(pr, read.intervals)
+    assert _total(read.intervals, PhaseKind.REVIEWER, now) == _spanned(read.waits, now)
+    assert _total(read.intervals, PhaseKind.AUTHOR, now) == _spanned(
+        read.author_waits, now
+    )
+    # A close ends the draft state and leaves `draft_spans` running, because a
+    # closed pull request is closed and not in draft. The two agree everywhere
+    # else.
+    if not read.closes:
+        assert _total(read.intervals, PhaseKind.DRAFT, now) == _spanned(
+            read.draft_spans, now
+        )
 
 
 # -- percentiles --------------------------------------------------------------

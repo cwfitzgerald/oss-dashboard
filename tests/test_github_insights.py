@@ -2192,12 +2192,14 @@ def test_the_first_press_refines_the_assignees_it_just_walked():
 def test_a_closed_pull_requests_assignees_are_not_looked_up():
     harness = Harness()
     one_pr_repo(harness, assignees=("carol",), state="CLOSED")
+    harness.writer.permissions[REPO] = {"carol": "WRITE"}
     harness.transport.viewer_permissions[(OWNER, NAME)] = "MAINTAIN"
     harness.transport.collaborators[(OWNER, NAME)] = {"carol": "WRITE"}
 
     harness.press()
 
-    assert harness.writer.permission_writes == 0
+    assert harness.writer.permissions[REPO] == {}
+    assert harness.writer.permission_writes == 1
 
 
 def test_a_press_at_the_floor_keeps_the_cached_permissions():
@@ -2383,7 +2385,7 @@ def test_a_press_with_nobody_to_check_holds_nothing_back():
     assert result.rate_limited is True
     assert len(harness.transport.graphql_calls) == 4
     assert harness.state().resume_cursor == "c1"
-    assert harness.writer.permission_writes == 0
+    assert harness.writer.permission_writes == 1
 
 
 def test_pressing_again_at_the_floor_writes_the_same_permissions():
@@ -2406,7 +2408,7 @@ def test_pressing_again_at_the_floor_writes_the_same_permissions():
     assert harness.writer.permission_writes == 2
 
 
-def test_push_access_with_nobody_to_check_writes_nothing():
+def test_push_access_with_nobody_to_check_clears_the_cache():
     harness = Harness()
     one_pr_repo(harness)
     harness.transport.viewer_permissions[(OWNER, NAME)] = "WRITE"
@@ -2414,7 +2416,8 @@ def test_push_access_with_nobody_to_check_writes_nothing():
     harness.press()
 
     assert harness.state().has_push_access is True
-    assert harness.writer.permission_writes == 0
+    assert harness.writer.permissions[REPO] == {}
+    assert harness.writer.permission_writes == 1
 
 
 def test_without_push_access_no_permission_is_looked_up_and_the_cache_is_cleared():

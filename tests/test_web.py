@@ -584,6 +584,7 @@ async def test_the_modal_offers_keep_unread_and_the_page_wires_the_reads(
     assert "'/items/unread'" in js
     assert "pressedRefreshHere" in js
     assert "function autoUnread" in js
+    assert "pressedRefreshHere && msg.unread > 0" in js
     # The door sits outside the list fragment, so the page keeps its count.
     assert "function syncDoor" in js
 
@@ -3166,6 +3167,39 @@ async def test_erasing_the_insights_data_leaves_the_log_and_the_settings(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("path", "task_name", "phrase"),
+    [
+        ("/settings/erase/insights", "insights_task", "insights data"),
+        ("/settings/erase/dashboard", "refresh_task", "dashboard data"),
+    ],
+)
+async def test_an_erase_waits_for_its_refresh(
+    web: Harness, path: str, task_name: str, phrase: str
+) -> None:
+    web.service.add_manual_item("keep me")
+    _seed_insights(web)
+    store = web.service.store
+    before = (store.event_count(), store.item_count())
+    task = asyncio.create_task(asyncio.Event().wait())
+    setattr(web.app.state, task_name, task)
+    try:
+        async with client(web) as http:
+            response = await http.post(path, data={"confirm": phrase})
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    assert response.status_code == 303
+    assert "error=" in response.headers["location"]
+    assert (store.event_count(), store.item_count()) == before
+    assert store.connection.execute(
+        "SELECT COUNT(*) AS n FROM insights_prs"
+    ).fetchone()["n"] == 1
+
+
+@pytest.mark.anyio
 async def test_erasing_the_dashboard_data_leaves_the_insights_store_and_the_settings(
     web: Harness,
 ) -> None:
@@ -3324,3 +3358,52 @@ async def test_the_storage_section_reads_as_zero_before_anything_is_stored(
     assert report.total > 0
     assert report.insights == 0
     assert "0 B of insights data" in section
+
+
+@pytest.mark.anyio
+async def test_the_top_bar_says_when_a_search_cannot_see_a_new_item(
+    web: Harness,
+) -> None:
+    """A search past GitHub's result cap walks backwards through what the cap
+    hid, and its query excludes everything updated since. That is a state the
+    whole app is in, so it is on every page until it drains — not only in the
+    run line of the press that caused it."""
+    from oss_dashboard.github.fetch_state import (
+        FetchState,
+        search_backfill_before_key,
+    )
+
+    async with client(web) as http:
+        before = (await http.get("/")).text
+    assert "reading older matches" not in before
+
+    FetchState(web.service.store).set(
+        search_backfill_before_key("review_requested"),
+        datetime(2026, 8, 12, tzinfo=timezone.utc).isoformat(),
+    )
+
+    async with client(web) as http:
+        pages = [(await http.get(path)).text for path in ("/", "/insights", "/log")]
+
+    for page in pages:
+        assert "review requested from me is reading older matches" in page
+        assert "back to Aug 12, 2026" in page
+        assert "new items may not appear until this finishes" in page
+
+
+@pytest.mark.anyio
+async def test_the_top_bar_line_goes_when_the_backfill_drains(web: Harness) -> None:
+    """The source clears the key when a walk ends without reaching the cap, and
+    the line has to go with it: a warning that outlives its cause is noise."""
+    from oss_dashboard.github.fetch_state import (
+        FetchState,
+        search_backfill_before_key,
+    )
+
+    state = FetchState(web.service.store)
+    key = search_backfill_before_key("assigned")
+    state.set(key, datetime(2026, 8, 12, tzinfo=timezone.utc).isoformat())
+    state.set(key, "")
+
+    async with client(web) as http:
+        assert "reading older matches" not in (await http.get("/")).text

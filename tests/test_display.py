@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from datetime import datetime, timezone
 
 from conftest import at, ev, issue, pr
 
@@ -11,7 +12,9 @@ from oss_dashboard.evaluate import Projection, evaluate
 from oss_dashboard.events import Event, EventKind, ItemIdentity, ItemState
 from oss_dashboard.service import Service, SortKey
 from oss_dashboard.snooze import local_timezone
+from oss_dashboard.runs import SourceReport
 from oss_dashboard.store import RateLimitObservation
+from oss_dashboard.web import display
 from oss_dashboard.web.display import (
     icon_for,
     item_anchor,
@@ -325,3 +328,57 @@ def test_past_the_reset_the_budget_reads_full() -> None:
         rate_limit_label(observed(12, at(days=30, minutes=-1)), NOW)
         == "rate limit 5,000/5,000"
     )
+
+
+# -- a search that is behind ---------------------------------------------------
+
+
+def test_a_run_line_says_what_the_next_press_actually_does() -> None:
+    """A repo walk resumes from its cursor and reads the same range again. A
+    capped search stored a boundary and reads an older one, and a line that
+    promised a reread would send me looking for items it is not going to fetch.
+    """
+    same = SourceReport(name="exclusive_pulls", detail="40 items", incomplete=True)
+    older = SourceReport(
+        name="assigned",
+        detail="1000 of 3200 matches",
+        incomplete=True,
+        next_press="next press reads older matches",
+    )
+
+    assert display.source_line(same).endswith("(incomplete; read again next refresh)")
+    assert display.source_line(older) == (
+        "assigned — 1000 of 3200 matches (incomplete; next press reads older matches)"
+    )
+    assert display.source_class(older) == "warn"
+
+
+def test_nothing_behind_says_nothing() -> None:
+    assert display.search_backfill_note({}) == ""
+
+
+def test_a_search_reading_older_matches_names_itself_and_how_far_back() -> None:
+    """The cost of the backfill is that the source cannot see a new item, so the
+    line has to say that and not only that something is in progress."""
+    note = display.search_backfill_note(
+        {"assigned": datetime(2026, 8, 12, tzinfo=timezone.utc)}
+    )
+
+    assert note == (
+        "assigned to me is reading older matches, back to Aug 12, 2026 "
+        "— new items may not appear until this finishes"
+    )
+
+
+def test_two_searches_behind_read_as_one_sentence_from_the_oldest() -> None:
+    """One line, whatever is behind, and the date is the furthest back any of
+    them has read: that is the edge of what a search can still see."""
+    note = display.search_backfill_note(
+        {
+            "assigned": datetime(2026, 8, 12, tzinfo=timezone.utc),
+            "review_requested": datetime(2026, 7, 3, tzinfo=timezone.utc),
+        }
+    )
+
+    assert note.startswith("assigned to me and review requested from me are reading")
+    assert "back to Jul 3, 2026" in note

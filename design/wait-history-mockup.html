@@ -1,0 +1,778 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OSS Dashboard — wait history panel</title>
+<style>
+:root {
+  --canvas:#fff; --subtle:#f6f8fa; --border:#d1d9e0; --border-muted:#d8dee4;
+  --fg:#1f2328; --muted:#59636e; --accent:#0969da; --success:#1a7f37;
+  --done:#8250df; --attention:#9a6700; --danger:#cf222e;
+  --btn-bg:#f6f8fa; --btn-hover:#eef1f4; --row-hover:#f6f8fa; --overlay:rgba(31,35,40,.4);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --canvas:#0d1117; --subtle:#151b23; --border:#3d444d; --border-muted:#2f353d;
+    --fg:#f0f6fc; --muted:#9198a1; --accent:#4493f8; --success:#3fb950;
+    --done:#ab7df8; --attention:#d29922; --danger:#f85149;
+    --btn-bg:#212830; --btn-hover:#262c36; --row-hover:#151b23; --overlay:rgba(1,4,9,.6);
+  }
+}
+:root[data-theme="dark"] {
+  --canvas:#0d1117; --subtle:#151b23; --border:#3d444d; --border-muted:#2f353d;
+  --fg:#f0f6fc; --muted:#9198a1; --accent:#4493f8; --success:#3fb950;
+  --done:#ab7df8; --attention:#d29922; --danger:#f85149;
+  --btn-bg:#212830; --btn-hover:#262c36; --row-hover:#151b23; --overlay:rgba(1,4,9,.6);
+}
+* { box-sizing:border-box; }
+body { margin:0; background:var(--canvas); color:var(--fg);
+  font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans",Helvetica,Arial,sans-serif; }
+a { color:var(--accent); text-decoration:none; }
+a:hover { text-decoration:underline; }
+.wrap { max-width:1012px; margin:0 auto; padding:0 16px 64px; }
+.icon { width:16px; height:16px; flex:none; fill:currentColor; }
+.icon.sm { width:14px; height:14px; }
+:focus-visible { outline:2px solid var(--accent); outline-offset:1px; }
+.btn { display:inline-flex; align-items:center; gap:6px; font:inherit; font-size:12px;
+  font-weight:500; color:var(--fg); background:var(--btn-bg); border:1px solid var(--border);
+  border-radius:6px; padding:3px 8px; cursor:pointer; white-space:nowrap; }
+.btn:hover { background:var(--btn-hover); text-decoration:none; }
+
+/* ---------- annotations ---------- */
+h2 { font-size:16px; margin:40px 0 4px; padding-bottom:6px; border-bottom:1px solid var(--border);
+  font-weight:600; }
+h2 .tag { font-size:12px; font-weight:400; color:var(--muted); margin-left:8px; }
+.note { font-size:12px; color:var(--muted); margin:6px 0 14px; }
+.note b { color:var(--fg); font-weight:600; }
+.caption { font-size:12px; color:var(--muted); margin:8px 0 0; }
+.q { border-left:3px solid var(--attention); padding:2px 0 2px 10px; margin:10px 0; font-size:12px; }
+.q b { color:var(--fg); }
+.q.open { border-left-color:var(--danger); }
+.toggle { display:flex; flex-wrap:wrap; gap:6px; align-items:center; margin:16px 0 0;
+  font-size:12px; color:var(--muted); }
+.toggle .gap { width:8px; }
+.toggle .btn[aria-pressed=true] { background:var(--accent); color:#fff; border-color:transparent; }
+
+/* ---------- list rows: the approved layout, trimmed to what matters here ---------- */
+.list { border:1px solid var(--border); border-radius:6px; overflow:hidden; }
+.row { display:flex; gap:8px; padding:8px 16px; border-top:1px solid var(--border-muted);
+  align-items:center; }
+.row:first-child { border-top:0; }
+.row:hover { background:var(--row-hover); }
+.type { line-height:0; }
+.type .open { fill:var(--success); }
+.type .draft { fill:var(--muted); }
+.main { flex:1; min-width:0; }
+.title { font-weight:600; color:var(--fg); }
+.title:hover { color:var(--accent); }
+.meta { display:flex; flex-wrap:wrap; align-items:center; gap:6px; font-size:12px;
+  color:var(--muted); margin-top:2px; }
+.meta .sep { opacity:.5; }
+.user { font-weight:500; }
+.user.write { color:var(--success); }
+.user.nowrite { color:var(--attention); }
+.avatar { width:20px; height:20px; border-radius:50%; background:var(--subtle);
+  border:1px solid var(--border); display:inline-flex; align-items:center; justify-content:center;
+  font-size:9px; font-weight:600; color:var(--muted); flex:none; }
+.avatar.sm { width:16px; height:16px; font-size:8px; }
+.byline { display:inline-flex; align-items:center; gap:4px; }
+.assignee { display:inline-flex; align-items:center; gap:6px; font-size:12px;
+  white-space:nowrap; flex:none; }
+.assignee.none { color:var(--danger); font-weight:500; font-style:italic; }
+.court { border:1px solid var(--border); border-radius:2em; padding:0 8px; font-size:12px;
+  line-height:18px; white-space:nowrap; flex:none; color:var(--muted); }
+.court.reviewer { color:var(--accent); border-color:color-mix(in srgb,var(--accent) 40%,transparent); }
+
+/* The clock, now a control. Quiet until hovered: the list must not become a
+   field of buttons, but the target has to admit that it is one. */
+.wclock { font:inherit; font-size:12px; font-variant-numeric:tabular-nums; color:var(--muted);
+  white-space:nowrap; flex:none; width:38px; text-align:right; padding:0; background:none;
+  border:0; border-bottom:1px dashed transparent; cursor:pointer; }
+.wclock:hover { color:var(--fg); border-bottom-color:var(--border); }
+.wclock.warn { color:var(--attention); }
+.wclock.bad { color:var(--danger); font-weight:500; }
+
+/* ---------- the panel ---------- */
+.demo { border:1px solid var(--border); border-radius:6px; background:var(--canvas);
+  display:flex; flex-direction:column; overflow:hidden; }
+.phead { display:flex; align-items:flex-start; gap:8px; padding:12px 16px 10px;
+  border-bottom:1px solid var(--border-muted); }
+.phead .grow { flex:1; min-width:0; }
+.phead h3 { font-size:15px; font-weight:600; margin:0; }
+.phead h3 .num { color:var(--muted); font-weight:400; }
+.phead .sub { font-size:12px; color:var(--muted); margin:2px 0 0; display:flex;
+  flex-wrap:wrap; align-items:center; gap:6px; }
+.iconbtn { font:inherit; font-size:16px; line-height:1; color:var(--muted); background:none;
+  border:1px solid transparent; border-radius:6px; padding:3px 7px; cursor:pointer; }
+.iconbtn:hover { background:var(--btn-hover); color:var(--fg); }
+
+.headline { padding:10px 16px; border-bottom:1px solid var(--border-muted); font-size:13px;
+  color:var(--muted); display:flex; flex-wrap:wrap; align-items:baseline; gap:6px 18px; }
+.headline b { color:var(--fg); font-size:15px; font-weight:600; font-variant-numeric:tabular-nums; }
+.headline b.warn { color:var(--attention); }
+.headline b.bad { color:var(--danger); }
+.headline .lead { flex-basis:100%; }
+
+.barwrap { padding:12px 16px 10px; border-bottom:1px solid var(--border-muted); }
+.bar { display:flex; height:14px; border-radius:3px; overflow:hidden; background:var(--subtle);
+  border:1px solid var(--border-muted); }
+.bar > span { min-width:1px; display:block; cursor:default; }
+.bar > span.reviewer { background:var(--accent); }
+.bar > span.author { background:var(--muted); }
+.bar > span.draft { background:repeating-linear-gradient(135deg,
+  var(--border-muted) 0 3px, transparent 3px 6px); }
+.bar > span.closed { background:var(--danger); }
+.bar > span.merged { background:var(--done); }
+/* Pointing at either half of the pair lifts both, quietly. */
+.bar > span.hot { box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--fg) 55%,transparent); }
+.sit.hot { background:var(--row-hover); }
+.axis { display:flex; justify-content:space-between; font-size:11px; color:var(--muted);
+  margin-top:4px; font-variant-numeric:tabular-nums; }
+.legend { display:flex; flex-wrap:wrap; gap:4px 14px; font-size:11px; color:var(--muted);
+  margin-top:8px; }
+.legend span.k { display:inline-flex; align-items:center; gap:5px; }
+.legend i { width:10px; height:10px; border-radius:2px; display:inline-block; flex:none;
+  border:1px solid var(--border-muted); }
+.legend i.reviewer { background:var(--accent); }
+.legend i.author { background:var(--muted); }
+.legend i.draft { background:repeating-linear-gradient(135deg,
+  var(--border-muted) 0 3px, transparent 3px 6px); }
+
+.phases { overflow:auto; border-radius:0 0 5px 5px; }
+/* A state is one block: its name and its length are one cell beside every row
+   that happened inside it, the way a merged cell works. The length is the
+   state's own, so the number and the label describe the same thing. */
+.phase { position:relative; display:flex; align-items:stretch;
+  border-top:1px solid var(--border); }
+.phases .phase:first-child { border-top:0; }
+/* The state's colour is a rail down the block's own edge. It keys to the bar,
+   and it holds its line whatever the label's length. */
+.phase::before { content:""; position:absolute; left:0; top:0; bottom:0; width:3px; }
+.phase.reviewer::before { background:var(--accent); }
+.phase.author::before { background:var(--muted); }
+.phase.draft::before { background:repeating-linear-gradient(180deg,
+  var(--border) 0 4px, transparent 4px 8px); }
+/* The length first and the state's name after it: a right-aligned column meeting
+   a left-aligned one, so the pair is always 8px apart and the slack a short word
+   leaves falls on the far side, in the gutter before the rows. */
+.phase > .head { flex:none; display:grid; grid-template-columns:36px 56px;
+  column-gap:8px; row-gap:1px; align-content:center; padding:6px 16px; }
+.phase > .acts { flex:1; min-width:0; }
+.phase.running { background:color-mix(in srgb,var(--accent) 6%,transparent); }
+/* Pointing at either half of the pair lifts both, quietly. */
+.phase.hot { background:var(--row-hover); }
+.head .dur { font-size:13px; font-variant-numeric:tabular-nums; text-align:right;
+  color:var(--fg); }
+/* A reviewer wait wears the colour the list gives it, same thresholds. An author
+   wait and a draft are never coloured, for the same reason as there. */
+.head .dur.warn { color:var(--attention); }
+.head .dur.bad { color:var(--danger); font-weight:500; }
+.head .side { font-size:13px; font-weight:600; }
+.head .side.reviewer { color:var(--accent); }
+.head .side.author, .head .side.draft { color:var(--muted); }
+.head .live { grid-column:2 / -1; font-size:11px; font-style:italic; color:var(--muted); }
+
+/* One row per group of changes. A row's rule stops at the state's cell, so the
+   cell reads as merged across them. */
+.sit { display:grid; grid-template-columns:1fr auto; column-gap:10px;
+  padding:6px 16px 6px 0; font-size:13px; align-items:baseline; }
+.sit + .sit { border-top:1px solid var(--border-muted); }
+.sit .cause { color:var(--muted); min-width:0; }
+.sit .cause .who { font-weight:500; color:var(--fg); }
+/* A name says which of the three it is. The author has its own colour because
+   the author is a role, not a permission; everyone else is coloured the way the
+   list colours a byline. */
+.sit .cause .who.author { color:var(--done); }
+.sit .cause .who.write { color:var(--success); }
+.sit .cause .who.nowrite { color:var(--attention); }
+/* One right edge for every timestamp in the panel: the eye tracks a column, not
+   a ragged tail behind sentences of different lengths. */
+/* The stamp is four fixed columns, so a year, a month, a day and a time each
+   land in the same place on every row of the panel, list rows included. The
+   month and the day both read left, one normal space apart whether the day has
+   one digit or two; the slack a short day leaves falls to its right, in the gap
+   before the time. `align-items` is what puts the whole grid on the same
+   baseline as the sentence beside it. */
+.when { display:inline-grid; grid-template-columns:38px 25px 21px 34px;
+  column-gap:0; align-items:baseline; font-size:12px;
+  font-variant-numeric:tabular-nums; color:var(--muted); white-space:nowrap; }
+/* Each gap is a cell's own padding, not a shared column gap, so they can differ:
+   the month sits closer to its day than the day does to the time. The month
+   reads right so that gap is the padding exactly, which costs 2px of ragged left
+   edge across three-letter months and buys a constant 3px. */
+.when > .y { text-align:right; padding-right:6px; }
+.when > .mo { text-align:right; padding-right:3px; }
+.when > .d { padding-right:5px; }
+.when > .t { text-align:right; }
+/* Its own line, under the sentence it counts, so the sentence stays a sentence. */
+.more { grid-column:1 / -1; justify-self:start; font:inherit; font-size:12px;
+  color:var(--muted); background:none; border:0; border-radius:4px;
+  padding:1px 4px 1px 0; margin:2px 0 0; cursor:pointer; display:inline-flex;
+  align-items:center; gap:5px; white-space:nowrap; }
+.more:hover { color:var(--fg); background:var(--btn-hover); }
+.more::before { content:""; flex:none; border-left:4px solid currentColor;
+  border-top:3.5px solid transparent; border-bottom:3.5px solid transparent; opacity:.8; }
+.more[aria-expanded=true]::before { border-left-color:transparent;
+  border-left-width:3.5px; border-right:3.5px solid transparent;
+  border-top:4px solid currentColor; border-bottom:0; }
+/* Open, the row hands its timestamp column over to the events. */
+.evs { grid-column:1 / -1; margin:1px 0 2px; padding:0 0 0 17px; list-style:none;
+  color:var(--muted); font-size:12px; }
+.sit.open > .when { display:none; }
+.evs > li { display:flex; align-items:baseline; gap:10px; margin-top:1px; }
+.evs > li > .what { flex:1; min-width:0; }
+
+/* ---------- narrow: the same panel as a bottom sheet ---------- */
+.frame { border:1px solid var(--border); border-radius:6px; overflow:hidden; width:390px;
+  height:620px; position:relative; background:var(--subtle); }
+.frame .sheet-scrim { position:absolute; inset:0; background:var(--overlay); }
+.frame .sheet { position:absolute; left:0; right:0; bottom:0; top:44px; background:var(--canvas);
+  border-top:1px solid var(--border); border-radius:12px 12px 0 0; display:flex;
+  flex-direction:column; overflow:hidden; }
+.frame .sheet .grip { width:32px; height:4px; border-radius:2px; background:var(--border);
+  margin:8px auto 4px; flex:none; }
+.frame .demo { border:0; border-radius:0; flex:1; min-height:0; }
+.frame .phead { padding:6px 14px 10px; }
+/* Too narrow to set the state's cell beside its rows: it becomes a band above
+   them instead, and the rows keep their timestamp column. */
+.frame .phase { flex-direction:column; }
+.frame .phase > .head { grid-template-columns:auto auto; justify-content:start;
+  padding:6px 14px 2px; }
+.frame .sit { padding:5px 14px 5px 30px; font-size:12px; }
+@media (prefers-reduced-motion:no-preference) { .btn, .row, .phase { transition:background-color .1s; } }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <div class="toggle">
+    <span>Theme:</span>
+    <button class="btn" data-theme-set="system" aria-pressed="true">System</button>
+    <button class="btn" data-theme-set="light" aria-pressed="false">Light</button>
+    <button class="btn" data-theme-set="dark" aria-pressed="false">Dark</button>
+  </div>
+
+  <h2>The wait clock, as a door <span class="tag">the insights list, otherwise unchanged</span></h2>
+  <p class="note">Three real rows from <b>gfx-rs/wgpu</b>, read at Aug 25, 2026 13:20 UTC under the
+    <b>assignees</b> rule. The clock is the only new control: quiet until hovered, then
+    underlined. Click one.</p>
+  <div class="list" id="rows"></div>
+  <p class="caption">The dash on <b>#8653</b> is the case with no wait to name: a draft owes
+    nobody, so there is no number to explain — and that is exactly when you want to ask where
+    the time went, so the dash opens the panel too.</p>
+
+  <h2>The panel <span class="tag">inline here; a modal over the list in the app</span></h2>
+  <p class="note">Every number below is derived by the real engine from the stored timeline —
+    the same intervals the percentiles are built from. Nothing here is invented.</p>
+  <div class="toggle" id="picker"><span>Pull request:</span></div>
+  <div style="height:10px"></div>
+  <div class="demo" id="demo"></div>
+
+  <div class="q"><b>#9973 is the row that started this.</b> Age 26d, wait 26d, and the panel
+    answers it in one line: a draft for 1h 27m, so the two numbers agree at day precision. The
+    six acts inside the draft are counted, not hidden.</div>
+
+  <h2>Narrow <span class="tag">a bottom sheet, same content</span></h2>
+  <p class="note">One column, same order. The bar keeps its full width, because it is the part
+    that reads at a glance.</p>
+  <div class="frame">
+    <div class="sheet-scrim"></div>
+    <div class="sheet">
+      <div class="grip"></div>
+      <div class="demo" id="sheet"></div>
+    </div>
+  </div>
+
+  <h2>What this mockup decides</h2>
+  <p class="note">
+    <b>Newest first.</b> The state that is running is the top block, and the clock you clicked is
+    its number. Reading down reads backwards through the PR's life.<br>
+    <b>One block per state, one row per group of changes.</b> The state's name and its length are
+    one cell beside every row that happened inside it, merged the way a spreadsheet merges cells.
+    A row's rule stops at that cell, so the cell reads as one thing across them.<br>
+    <b>The length is the state's own.</b> "134d draft" means the draft ran 134 days, not that
+    something before it did. Every number in a block describes the block it is in, so the
+    reviewer numbers add up to the reviewer total in the header.<br>
+    <b>The length comes before the name, and the state's colour is a rail.</b> A right-aligned
+    number meeting a left-aligned word keeps the pair 8px apart whatever the word's length, so
+    the slack a short word like "draft" leaves falls in the gutter before the rows rather than
+    between the number and its own label. The rail down the block's edge carries the colour the
+    bar uses and holds its line however tall the block is.<br>
+    <b>The rows split three times, in this order:</b> by the state each event <i>ends in</i>, then
+    by whose hand it was, then by a day's silence. So the act that moved the side is the first act
+    of the state it opened, never the last act of the state it closed.<br>
+    <b>The row is text; only the menu is a control.</b> A group of more than one act says how
+    many it covers on the line below, and that count opens the list. The sentence itself is not
+    a button.<br>
+    <b>A name carries a colour.</b> Inside the blocks the author reads purple and everyone else
+    reads by write access. The top of the panel mirrors the row it came from, so the author reads
+    by write access there too: green with write, yellow without.<br>
+    <b>A row says its person's acts as one phrase</b> &mdash; each kind named once and counted,
+    ordered by when each last happened.<br>
+    <b>One timestamp per row: the earliest.</b> A sitting is placed by when it started, so the
+    column reads straight down without ranges to parse.<br>
+    <b>The stamp is four columns: year, month, day, time.</b> Fixed widths, so each part lands
+    at the same x on every row of the panel, opened lists included. The month and the day both
+    read left, one normal space apart whether the day has one digit or two: the slack a short
+    day leaves falls to its right, in the gap before the time, where it is invisible.<br>
+    <b>A date is printed once and then held, bottom to top.</b> The rows are already in strict
+    order, so a timestamp is not carrying the sequence &mdash; it only says roughly when, and
+    repeating it says nothing. The panel is read upwards, so a date is printed on the oldest row
+    that has it and held by the newer rows above; the year likewise, appearing where it changes.
+    Every stamp carries the full value as its tooltip, the held ones included, so a bare
+    <i>16:10</i> still says which day it was. Each opened list holds its own dates, starting from
+    the year the row above it already stated, so a year shows there only if that sitting crossed
+    one.<br>
+    <b>The extra events menu is everything, itemised.</b> Every event in the row on its own line
+    with its own time, nothing combined, newest at the top. Open, the row gives up its own
+    timestamp: the events carry the times, so there is one number per line.<br>
+    <b>A reviewer wait is coloured the way the list colours it</b> &mdash; plain under 3d, yellow
+    from 3d, red from 21d. An author wait and a draft stay uncoloured: the project does not owe
+    those.<br>
+    <b>The bar and the blocks are one thing.</b> Pointing at either lifts both, quietly. A bar
+    segment is a state and a block is a state, so they pair exactly, and the rail is the same
+    colour as the segment.<br>
+    <b>The bar is linear in real time.</b> #8653's 134-day draft dominates its bar, and it
+    should: that is the story of that pull request.
+  </p>
+
+  <div class="q"><b>A sitting that crosses a transition becomes two rows.</b> #8653's Jun 12 is
+    one person working from 01:47 to 06:42, but the ready mark at 02:22 cuts it: the two pushes
+    before it sit in the draft block and the ready mark plus the fourteen pushes after it sit in
+    the reviewer block. Same in #10097 at 19:52, six seconds apart. This is the rule you asked
+    for and it costs an extra row wherever a person works through a state change.</div>
+  <div class="q"><b>The top block is the clock, except after an approval.</b> #10097 reads 6.7d
+    and #9973 reads 26d, both the number that was clicked. An approval restarts a reviewer clock
+    without changing the side, so a reviewer block that contains one is longer than the clock the
+    list shows. #10097's <i>author 24m</i> is the same case on the other side: two author
+    intervals, one block. None of the three has it on the reviewer side.</div>
+  <div class="q"><b>The cell sits in the middle of its block, not next to its own act.</b> The
+    draft's 134d is level with an event from March, while the act that started the draft is the
+    bottom row. That is what centring costs; the alternative is pinning the cell to the bottom
+    row, which reads worse for a tall block.</div>
+  <div class="q"><b>The year appears only when the history crosses one.</b> #8653 runs from
+    Dec 2025 to Aug 2026, so its rows carry a year where it changes; #9973 lives inside one
+    year, so none of its rows do. The choice is made once per panel, never mixed within one.</div>
+  <div class="q"><b>A snapshot row's panel is not shown here.</b> Its clock is the longest wait
+    inside one week, not a current wait, so its panel names that week. These three rows are all
+    current, so none of them demonstrates it.</div>
+  <div class="q"><b>Assignment events are left out.</b> They change no side, so they are absent
+    from the counts too. Otherwise the panel counts an event for every assignment, which is true
+    and useless.</div>
+  <div class="q"><b>A busy row's menu is long.</b> #8653's Jun 12 reviewer row itemises all
+    16 events, fourteen of them pushes seconds apart. Nothing is combined, as you asked; if it
+    reads as too much the fix is a cap with a "show all" rather than grouping.</div>
+  <div class="q"><b>The pairing is hover only.</b> Touch has no hover and a row is not
+    focusable, so on a phone the sheet has no pairing at all. Making rows focusable would give
+    it to the keyboard as well.</div>
+  <div class="q"><b>What opens it, exactly?</b> Here, the clock alone. Not the row: the title
+    still goes to GitHub and the copy button still copies.</div>
+  <div class="q"><b>This is now in the design document.</b> <i>The wait history panel</i>, after
+    <i>The list</i>, with two additions to <i>Definitions</i> and the duration rule widened to
+    admit minutes. The document is what the code is built against; where this page and the
+    document disagree, the document wins.</div>
+
+</div>
+
+<script id="data" type="application/json">{"now":"2026-08-25T13:20:00+00:00","rule":"assignee","prs":[{"repo":"gfx-rs/wgpu","number":8653,"title":"Texture format testing","author":"inner-daemons","author_write":false,"state":"open","is_draft":true,"created":"2025-12-04T05:40:33+00:00","assignees":["cwfitzgerald"],"side":null,"since":null,"note":"draft","approved":false,"segments":[{"kind":"draft","start":"2025-12-04T05:40:33+00:00","end":"2025-12-04T19:46:26+00:00","seconds":50753.0,"trigger":null,"quiet":[]},{"kind":"reviewer","start":"2025-12-04T19:46:26+00:00","end":"2025-12-11T14:52:39+00:00","seconds":587173.0,"trigger":{"t":"2025-12-04T19:46:26+00:00","kind":"ready","actor":"inner-daemons","label":"marked ready","write":false},"quiet":[]},{"kind":"author","start":"2025-12-11T14:52:39+00:00","end":"2025-12-11T14:52:52+00:00","seconds":13.0,"trigger":{"t":"2025-12-11T14:52:39+00:00","kind":"thread_comment","actor":"ErichDonGubler","label":"commented on a line","write":true},"quiet":[]},{"kind":"author","start":"2025-12-11T14:52:52+00:00","end":"2025-12-11T14:54:13+00:00","seconds":81.0,"trigger":{"t":"2025-12-11T14:52:52+00:00","kind":"thread_comment","actor":"ErichDonGubler","label":"commented on a line","write":true},"quiet":[]},{"kind":"author","start":"2025-12-11T14:54:13+00:00","end":"2026-01-26T22:27:15+00:00","seconds":4001582.0,"trigger":{"t":"2025-12-11T14:54:13+00:00","kind":"review","actor":"ErichDonGubler","label":"requested changes","write":true},"quiet":[]},{"kind":"author","start":"2026-01-26T22:27:15+00:00","end":"2026-01-27T00:51:30+00:00","seconds":8655.0,"trigger":{"t":"2026-01-26T22:27:15+00:00","kind":"comment","actor":"ErichDonGubler","label":"commented","write":true},"quiet":[]},{"kind":"reviewer","start":"2026-01-27T00:51:30+00:00","end":"2026-01-28T20:21:04+00:00","seconds":156574.0,"trigger":{"t":"2026-01-27T00:51:30+00:00","kind":"comment","actor":"inner-daemons","label":"commented","write":false},"quiet":[{"t":"2026-01-28T20:20:05+00:00","kind":"push","actor":"ErichDonGubler","label":"pushed","write":true}]},{"kind":"author","start":"2026-01-28T20:21:04+00:00","end":"2026-01-28T21:05:14+00:00","seconds":2650.0,"trigger":{"t":"2026-01-28T20:21:04+00:00","kind":"comment","actor":"ErichDonGubler","label":"commented","write":true},"quiet":[]},{"kind":"reviewer","start":"2026-01-28T21:05:14+00:00","end":"2026-01-28T22:35:40+00:00","seconds":5426.0,"trigger":{"t":"2026-01-28T21:05:14+00:00","kind":"comment","actor":"inner-daemons","label":"commented","write":false},"quiet":[{"t":"2026-01-28T22:33:35+00:00","kind":"push","actor":"ErichDonGubler","label":"pushed","write":true}]},{"kind":"author","start":"2026-01-28T22:35:40+00:00","end":"2026-01-28T22:35:46+00:00","seconds":6.0,"trigger":{"t":"2026-01-28T22:35:40+00:00","kind":"comment","actor":"ErichDonGubler","label":"commented","write":true},"quiet":[]},{"kind":"draft","start":"2026-01-28T22:35:46+00:00","end":"2026-06-12T02:22:13+00:00","seconds":11591187.0,"trigger":{"t":"2026-01-28T22:35:46+00:00","kind":"draft","actor":"ErichDonGubler","label":"marked draft","write":true},"quiet":[{"t":"2026-01-28T23:59:51+00:00","kind":"comment","actor":"inner-daemons","label":"commented","write":false},{"t":"2026-03-09T22:12:43+00:00","kind":"review","actor":"ErichDonGubler","label":"left a review comment","write":true},{"t":"2026-03-09T22:12:43+00:00","kind":"thread_comment","actor":"ErichDonGubler","label":"commented on a line","write":true},{"t":"2026-03-10T04:12:11+00:00","kind":"comment","actor":"inner-daemons","label":"commented","write":false},{"t":"2026-03-30T22:15:38+00:00","kind":"push","actor":"inner-daemons","label":"pushed","write":false},{"t":"2026-06-12T01:47:00+00:00","kind":"push","actor":"inner-daemons","label":"pushed","write":false},{"t":"2026-06-12T02:21:43+00:00","kind":"push","actor":"inner-daemons","label":"pushed","write":false}]},{"kind":"reviewer","start":"2026-06-12T02:22:13+00:00","end":"2026-06-17T04:49:32+00:00","seconds":440839.0,"trigger":{"t":"2026-06-12T02:22:13+00:00","kind":"ready","actor":"inner-daemons","label":"marked ready","write":false},"quiet":[{"t":"2026-06-12T04:55:00+00:00","kind":"push","actor":"inner-daemons","label":"pushed","write":false},{"t":"2026-06-12T06:21:09+00:00","kind":"push","actor":"inner-daemons","label":"pushed","write":false},{"t":"2026-06-12T06:21:09+00:00","kind":"push","actor":"inner-daemons","label":"pushed","write":false},{"t":"2026-06-12T06:21:10+00:00","kind":"push","actor":"inner-daemons","label":"pushed","write":false},{"t":"2026-06-12T06:21:10+00:00","kind":"push","actor":"inner-daemons","label":"pushed","write":false},{"t":"2026-06-12T06:21:35+00:00","kind":"push","actor":"inner-daemons","label":"pushed","write":false},{"t":"2026-06-12T06:21:35+00:00","kind":"push","actor":"inner-daemons","label":"pushed","write":false},{"t":"2026-06-12T06:23:44+00:00","kind":"push","actor":"inner-daemons","label":"pushed","write":false},{"t":"2026-06-12T06:23:44+00:00","kind":"push","actor":"inner-daemons","label":"pushed","write":false},{"t":"2026-06-12T06:26:07+00:00","kind":"push","actor":"inner-daemons","label":"pushed","write":false},{"t":"2026-06-12T06:26:29+00:00","kind":"push","actor":"inner-daemons","label":"pushed","write":false},{"t":"2026-06-12T06:26:29+00:00","kind":"push","actor":"inner-daemons","label":"pushed","write":false},{"t":"2026-06-12T06:28:44+00:00","kind":"push","actor":"inner-daemons","label":"pushed","write":false},{"t":"2026-06-12T06:28:58+00:00","kind":"push","actor":"inner-daemons","label":"pushed","write":false},{"t":"2026-06-12T06:42:15+00:00","kind":"comment","actor":"inner-daemons","label":"commented","write":false},{"t":"2026-06-16T21:06:31+00:00","kind":"comment","actor":"inner-daemons","label":"commented","write":false},{"t":"2026-06-17T03:43:59+00:00","kind":"push","actor":"inner-daemons","label":"pushed","write":false},{"t":"2026-06-17T04:13:02+00:00","kind":"push","actor":"inner-daemons","label":"pushed","write":false},{"t":"2026-06-17T04:13:16+00:00","kind":"push","actor":"inner-daemons","label":"pushed","write":false},{"t":"2026-06-17T04:38:31+00:00","kind":"push","actor":"inner-daemons","label":"pushed","write":false},{"t":"2026-06-17T04:48:01+00:00","kind":"push","actor":"inner-daemons","label":"pushed","write":false},{"t":"2026-06-17T04:48:34+00:00","kind":"push","actor":"inner-daemons","label":"pushed","write":false}]},{"kind":"draft","start":"2026-06-17T04:49:32+00:00","end":"2026-06-17T11:02:08+00:00","seconds":22356.0,"trigger":{"t":"2026-06-17T04:49:32+00:00","kind":"draft","actor":"inner-daemons","label":"marked draft","write":false},"quiet":[{"t":"2026-06-17T04:56:00+00:00","kind":"push","actor":"inner-daemons","label":"pushed","write":false}]},{"kind":"reviewer","start":"2026-06-17T11:02:08+00:00","end":"2026-06-26T19:35:20+00:00","seconds":808392.0,"trigger":{"t":"2026-06-17T11:02:08+00:00","kind":"ready","actor":"inner-daemons","label":"marked ready","write":false},"quiet":[{"t":"2026-06-17T11:02:10+00:00","kind":"push","actor":"inner-daemons","label":"pushed","write":false},{"t":"2026-06-17T11:03:10+00:00","kind":"comment","actor":"inner-daemons","label":"commented","write":false},{"t":"2026-06-17T11:27:12+00:00","kind":"push","actor":"inner-daemons","label":"pushed","write":false},{"t":"2026-06-18T22:57:26+00:00","kind":"push","actor":"inner-daemons","label":"pushed","write":false}]},{"kind":"author","start":"2026-06-26T19:35:20+00:00","end":"2026-08-14T16:10:05+00:00","seconds":4221285.0,"trigger":{"t":"2026-06-26T19:35:20+00:00","kind":"comment","actor":"cwfitzgerald","label":"commented","write":true},"quiet":[]},{"kind":"author","start":"2026-08-14T16:10:05+00:00","end":"2026-08-14T16:10:36+00:00","seconds":31.0,"trigger":{"t":"2026-08-14T16:10:05+00:00","kind":"comment","actor":"cwfitzgerald","label":"commented","write":true},"quiet":[]},{"kind":"draft","start":"2026-08-14T16:10:36+00:00","end":null,"seconds":940164.0,"trigger":{"t":"2026-08-14T16:10:36+00:00","kind":"draft","actor":"cwfitzgerald","label":"marked draft","write":true},"quiet":[]}],"totals":{"reviewer":1998404.0,"author":8234303.0,"draft":12604460.0,"age":22837167.0}},{"repo":"gfx-rs/wgpu","number":9973,"title":"[wgsl-in] Better WGSL error reporting","author":"emilk","author_write":false,"state":"open","is_draft":false,"created":"2026-07-30T10:51:05+00:00","assignees":["ErichDonGubler"],"side":"reviewer","since":"2026-07-30T12:18:21+00:00","note":"no review yet","approved":false,"segments":[{"kind":"draft","start":"2026-07-30T10:51:05+00:00","end":"2026-07-30T12:18:21+00:00","seconds":5236.0,"trigger":null,"quiet":[{"t":"2026-07-30T10:51:12+00:00","kind":"push","actor":"emilk","label":"pushed","write":false},{"t":"2026-07-30T10:51:15+00:00","kind":"push","actor":"emilk","label":"pushed","write":false},{"t":"2026-07-30T12:13:02+00:00","kind":"thread_comment","actor":"emilk","label":"commented on a line","write":false},{"t":"2026-07-30T12:14:01+00:00","kind":"review","actor":"emilk","label":"left a review comment","write":false},{"t":"2026-07-30T12:14:12+00:00","kind":"push","actor":"emilk","label":"pushed","write":false}]},{"kind":"reviewer","start":"2026-07-30T12:18:21+00:00","end":null,"seconds":2250099.0,"trigger":{"t":"2026-07-30T12:18:21+00:00","kind":"ready","actor":"emilk","label":"marked ready","write":false},"quiet":[]}],"totals":{"reviewer":2250099.0,"author":0,"draft":5236.0,"age":2255335.0}},{"repo":"gfx-rs/wgpu","number":10097,"title":"meta: disable default features for `wgpu-core` and `wgpu-hal`","author":"bushrat011899","author_write":false,"state":"open","is_draft":false,"created":"2026-08-18T02:56:56+00:00","assignees":["ErichDonGubler"],"side":"reviewer","since":"2026-08-18T20:17:09+00:00","note":"author replied","approved":false,"segments":[{"kind":"reviewer","start":"2026-08-18T02:56:56+00:00","end":"2026-08-18T02:57:04+00:00","seconds":8.0,"trigger":null,"quiet":[]},{"kind":"draft","start":"2026-08-18T02:57:04+00:00","end":"2026-08-18T05:28:15+00:00","seconds":9071.0,"trigger":{"t":"2026-08-18T02:57:04+00:00","kind":"draft","actor":"bushrat011899","label":"marked draft","write":false},"quiet":[{"t":"2026-08-18T03:03:45+00:00","kind":"push","actor":"bushrat011899","label":"pushed","write":false},{"t":"2026-08-18T03:15:55+00:00","kind":"push","actor":"bushrat011899","label":"pushed","write":false}]},{"kind":"reviewer","start":"2026-08-18T05:28:15+00:00","end":"2026-08-18T19:52:58+00:00","seconds":51883.0,"trigger":{"t":"2026-08-18T05:28:15+00:00","kind":"ready","actor":"bushrat011899","label":"marked ready","write":false},"quiet":[{"t":"2026-08-18T19:52:52+00:00","kind":"thread_comment","actor":"inner-daemons","label":"commented on a line","write":false}]},{"kind":"author","start":"2026-08-18T19:52:58+00:00","end":"2026-08-18T20:10:34+00:00","seconds":1056.0,"trigger":{"t":"2026-08-18T19:52:58+00:00","kind":"review","actor":"inner-daemons","label":"left a review comment","write":false},"quiet":[]},{"kind":"author","start":"2026-08-18T20:10:34+00:00","end":"2026-08-18T20:17:09+00:00","seconds":395.0,"trigger":{"t":"2026-08-18T20:10:34+00:00","kind":"review","actor":"inner-daemons","label":"approved","write":false},"quiet":[]},{"kind":"reviewer","start":"2026-08-18T20:17:09+00:00","end":null,"seconds":579771.0,"trigger":{"t":"2026-08-18T20:17:09+00:00","kind":"comment","actor":"bushrat011899","label":"commented","write":false},"quiet":[{"t":"2026-08-18T20:21:02+00:00","kind":"comment","actor":"inner-daemons","label":"commented","write":false},{"t":"2026-08-18T22:10:49+00:00","kind":"push","actor":"bushrat011899","label":"pushed","write":false},{"t":"2026-08-18T22:11:02+00:00","kind":"push","actor":"bushrat011899","label":"pushed","write":false}]}],"totals":{"reviewer":631662.0,"author":1451.0,"draft":9071.0,"age":642184.0}}]}</script>
+<script>
+const DATA = JSON.parse(document.getElementById("data").textContent);
+const NOW = new Date(DATA.now);
+const MONTHS = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
+
+/* The page's own rule, plus the two units it does not have yet. */
+function dur(sec) {
+  const days = Math.max(0, sec / 86400);
+  if (sec < 60) return "<1m";
+  if (sec < 3600) return Math.round(sec / 60) + "m";
+  if (days < 1) return Math.round(days * 24) + "h";
+  if (days >= 10) return Math.round(days) + "d";
+  const tenths = Math.round(days * 10), whole = Math.floor(tenths / 10), t = tenths % 10;
+  return t ? whole + "." + t + "d" : whole + "d";
+}
+/* A side that never ran shows the page's own dash, not a rounded zero. */
+function total(sec) { return sec > 0 ? dur(sec) : "\u2014"; }
+function stamp(iso) {
+  const d = new Date(iso);
+  return MONTHS[d.getUTCMonth()] + " " + d.getUTCDate() + ", " + d.getUTCFullYear();
+}
+function hhmm(d) {
+  return String(d.getUTCHours()).padStart(2, "0") + ":" +
+    String(d.getUTCMinutes()).padStart(2, "0");
+}
+function short(iso) {
+  const d = new Date(iso);
+  return MONTHS[d.getUTCMonth()] + " " + d.getUTCDate() + ", " + hhmm(d);
+}
+/* `year` is decided once per panel: a history that crosses a new year dates
+   every row, because a bare Dec 11 does not say which December. */
+function clockstamp(iso, year) {
+  const d = new Date(iso);
+  return MONTHS[d.getUTCMonth()] + " " + d.getUTCDate() +
+    (year ? ", " + d.getUTCFullYear() : "") + ", " + hhmm(d);
+}
+/* The rows are already in strict order, so a timestamp is not carrying the
+   sequence: it only says roughly when, and repeating it says nothing. Called
+   oldest first, the direction the panel is read in, so a date is printed on the
+   first row that has it and held by the newer rows above it. Each column of
+   times keeps its own memory, and can start it already holding a year. */
+function stamper(years, heldYear) {
+  let heldDay = null;
+  if (heldYear === undefined) heldYear = null;
+  return iso => {
+    const d = new Date(iso);
+    const year = d.getUTCFullYear();
+    const month = MONTHS[d.getUTCMonth()];
+    const day = String(d.getUTCDate());
+    const newDay = month + day + year !== heldDay;
+    const newYear = year !== heldYear;
+    heldDay = month + day + year;
+    heldYear = year;
+    // Every cell of the stamp answers for the whole of it on hover, the held
+    // ones included: a bare time still says which day it was.
+    return `<span class="when" title="${month} ${day}, ${year}, ${hhmm(d)}">` +
+      `<span class="y">${years && newYear ? year : ""}</span>` +
+      `<span class="mo">${newDay ? month : ""}</span>` +
+      `<span class="d">${newDay ? day : ""}</span>` +
+      `<span class="t">${hhmm(d)}</span></span>`;
+  };
+}
+
+function wclass(write) { return write === null ? "" : (write ? "write" : "nowrite"); }
+
+function esc(s) {
+  return String(s).replace(/[&<>"]/g, c =>
+    ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+}
+function initials(login) { return (login || "?").slice(0, 2).toLowerCase(); }
+/* display.INSIGHTS_WARN and display.INSIGHTS_BAD. */
+const WARN_DAYS = 3, BAD_DAYS = 21;
+function tierOf(seconds) {
+  const days = seconds / 86400;
+  return days >= BAD_DAYS ? "bad" : days >= WARN_DAYS ? "warn" : "";
+}
+function tier(pr) {
+  if (pr.side !== "reviewer" || pr.since === null) return "";
+  return tierOf((NOW - new Date(pr.since)) / 1000);
+}
+function clockText(pr) {
+  return pr.since === null ? "—" : dur((NOW - new Date(pr.since)) / 1000);
+}
+
+const ICONS = {
+  open: "M8 9.5a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3ZM8 0a8 8 0 1 1 0 16A8 8 0 0 1 8 0ZM1.5 8a6.5 6.5 0 1 0 13 0 6.5 6.5 0 0 0-13 0Z",
+  draft: "M3.25 1A2.25 2.25 0 1 0 4 5.372v5.256a2.251 2.251 0 1 0 1.5 0V5.372A2.25 2.25 0 0 0 3.25 1Zm9.5 14a2.25 2.25 0 1 0 0-4.5 2.25 2.25 0 0 0 0 4.5Z"
+};
+
+/* ---------- the three rows ---------- */
+document.getElementById("rows").innerHTML = DATA.prs.map(pr => {
+  const icon = pr.is_draft ? "draft" : "open";
+  const assignees = pr.assignees.length
+    ? pr.assignees.map(a =>
+        `<span class="assignee"><span class="avatar">${initials(a)}</span>` +
+        `<span class="user">${esc(a)}</span></span>`).join("")
+    : `<span class="assignee none">unassigned</span>`;
+  return `<div class="row">
+    <span class="type"><svg class="icon ${icon}" viewBox="0 0 16 16"><path d="${ICONS[icon]}"/></svg></span>
+    <div class="main">
+      <a class="title" href="#">${esc(pr.title)}</a>
+      <div class="meta">
+        <span>#${pr.number} opened ${dur(pr.totals.age)} ago by</span>
+        <span class="byline"><span class="avatar sm">${initials(pr.author)}</span>
+          <span class="user ${wclass(pr.author_write)}">${esc(pr.author)}</span></span>
+        ${pr.note ? `<span class="sep">&middot;</span><span>${esc(pr.note)}</span>` : ""}
+      </div>
+    </div>
+    ${assignees}
+    ${pr.side ? `<span class="court ${pr.side}">${pr.side}</span>` : ""}
+    <button class="wclock ${tier(pr)}" data-open="${pr.number}"
+      title="Where did the time go?">${clockText(pr)}</button>
+  </div>`;
+}).join("");
+
+/* A state is one side, however many people moved inside it and however long
+   the acts are apart: consecutive intervals on one side are one state, so an
+   approval that restarts a reviewer clock does not start a new state.
+   Every side change is a transition, and a transition line reports the time
+   the state it left had run. */
+function states(segments, pr) {
+  const merged = [];
+  for (const segment of segments) {
+    const held = merged[merged.length - 1];
+    if (held && held.kind === segment.kind) {
+      held.end = segment.end;
+      held.parts.push(segment);
+    } else {
+      merged.push({ kind: segment.kind, start: segment.start, end: segment.end,
+        parts: [segment] });
+    }
+  }
+  return merged.map(state => {
+    const stop = state.end === null ? NOW : new Date(state.end);
+    const events = [];
+    state.parts.forEach(part => {
+      if (part.trigger) events.push(part.trigger);
+      events.push(...part.quiet);
+    });
+    events.sort((a, b) => new Date(a.t) - new Date(b.t));
+    // The one state no event opened is opened by the filing itself.
+    if (!state.parts[0].trigger) {
+      events.unshift({ t: state.start, kind: "filed", actor: pr.author,
+        label: "filed it" });
+    }
+    state.seconds = (stop - new Date(state.start)) / 1000;
+    state.events = events;
+    // The act that put the pull request in this state.
+    state.opener = events[0] || null;
+    // One line per person, whoever moved last on top.
+    const hands = [];
+    for (const event of events) {
+      let held = hands.find(hand => hand.actor === event.actor);
+      if (!held) {
+        held = { actor: event.actor || "unknown", events: [] };
+        hands.push(held);
+      }
+      held.events.push(event);
+    }
+    hands.sort((a, b) =>
+      new Date(b.events[b.events.length - 1].t) - new Date(a.events[a.events.length - 1].t));
+    state.hands = hands;
+    return state;
+  });
+}
+
+/* One person's part in one state, as one phrase: each kind of act named once
+   and counted, ordered by when each last happened. */
+function verb(event) {
+  if (event.kind === "thread_comment") return "commented";
+  if (event.kind === "review" && event.label === "left a review comment") return "commented";
+  return event.label;
+}
+function series(words) {
+  if (words.length === 1) return words[0];
+  if (words.length === 2) return words[0] + " and " + words[1];
+  return words.slice(0, -1).join(", ") + ", and " + words[words.length - 1];
+}
+function summarize(events) {
+  const kinds = [];
+  for (const event of events) {
+    const said = verb(event);
+    const held = kinds.find(kind => kind.verb === said);
+    if (held) {
+      held.n += 1;
+      held.last = event.t;
+    } else {
+      kinds.push({ verb: said, n: 1, last: event.t });
+    }
+  }
+  kinds.sort((a, b) => new Date(a.last) - new Date(b.last));
+  return series(kinds.map(kind =>
+    esc(kind.verb) + (kind.n > 1 ? ` ${kind.n} times` : "")));
+}
+
+/* Every event belongs to the state it ends in: the act that changed the side is
+   the first act of the state it opened, not the last act of the one it closed.
+   Inside a state the events split by hand, then by a day's silence. */
+const GROUP_SECONDS = 86400;
+
+function groups(state) {
+  const hands = new Map();
+  state.events.forEach(event => {
+    const held = hands.get(event.actor) || [];
+    held.push(event);
+    hands.set(event.actor, held);
+  });
+  const out = [];
+  hands.forEach((events, actor) => {
+    let group = null;
+    for (const event of events) {
+      const gap = group ? (new Date(event.t) - new Date(group.last.t)) / 1000 : Infinity;
+      if (group && gap <= GROUP_SECONDS) {
+        group.events.push(event);
+        group.last = event;
+      } else {
+        group = { actor: actor || "unknown", events: [event], last: event };
+        out.push(group);
+      }
+    }
+  });
+  out.sort((a, b) => new Date(a.events[0].t) - new Date(b.events[0].t));
+  return out;
+}
+
+/* The author is the author whatever it may push; anyone else is what the
+   collaborator check said about them. */
+function whoClass(group, pr) {
+  if (group.actor === pr.author) return "author";
+  const known = group.events.find(event => event.write === true || event.write === false);
+  return known ? (known.write ? "write" : "nowrite") : "";
+}
+
+/* One group of changes as one row: who, what they did as one phrase, when they
+   started, and the count that opens the itemised list. */
+function rowLine(group, pr, years) {
+  const many = group.events.length > 1
+    ? `<button class="more" aria-expanded="false">${group.events.length} events</button>`
+    : "";
+  // The list is its own column of times, so it holds dates over independently.
+  // It starts already holding the year of the row above it, which said that
+  // year: so a year appears in a list only if the sitting crosses one, which a
+  // sitting that runs from one evening into the next morning can do.
+  const listAt = stamper(years, new Date(group.events[0].t).getUTCFullYear());
+  const stamped = group.events.map(event => ({ event, when: listAt(event.t) }));
+  const list = group.events.length > 1
+    ? `<ul class="evs" hidden>${stamped.slice().reverse().map(({ event, when }) =>
+        `<li><span class="what">${esc(event.label)}</span>${when}</li>`).join("")}</ul>`
+    : "";
+  return `<div class="sit">
+    <span class="cause"><span class="who ${whoClass(group, pr)}">${
+      esc(group.actor)}</span> ${summarize(group.events)}</span>
+    ${group.when}
+    ${many}${list}
+  </div>`;
+}
+
+/* One state as one block: the cell on the left, its rows on the right, newest
+   first inside it as everywhere else. */
+function stateBlock(state, index, pr, years) {
+  const heat = state.kind === "reviewer" ? tierOf(state.seconds) : "";
+  const live = state.end === null ? `<span class="live">running</span>` : "";
+  return `<div class="phase ${state.kind} ${
+    state.end === null ? "running" : ""}" data-row="${index}">
+    <div class="head">
+      <span class="dur ${heat}">${dur(state.seconds)}</span>
+      <span class="side ${state.kind}">${state.kind}</span>
+      ${live}
+    </div>
+    <div class="acts">${state.rows.slice().reverse()
+      .map(group => rowLine(group, pr, years)).join("")}</div>
+  </div>`;
+}
+
+function panel(pr, opts) {
+  const shown = states(pr.segments, pr);
+  const span = shown.reduce((total, s) => total + s.seconds, 0);
+  const bar = shown.map((s, i) =>
+    `<span class="${s.kind}" data-row="${i}"` +
+    ` style="flex:0 0 ${(s.seconds / span * 100).toFixed(3)}%"` +
+    ` title="${s.kind} ${dur(s.seconds)}"></span>`).join("");
+  const first = pr.segments[0];
+  const last = pr.segments[pr.segments.length - 1];
+  const stop = last.end === null ? NOW : new Date(last.end);
+  const years = new Date(first.start).getUTCFullYear() !== stop.getUTCFullYear();
+  // Oldest first for the stamps, so the held dates flow the way the panel reads.
+  const at = stamper(years);
+  shown.forEach(state => {
+    state.rows = groups(state);
+    state.rows.forEach(group => { group.when = at(group.events[0].t); });
+  });
+  const mid = new Date((new Date(first.start).getTime() + stop.getTime()) / 2);
+
+  const segs = shown.map((state, index) => stateBlock(state, index, pr, years))
+    .reverse().join("");
+
+  const t = pr.totals;
+  const clock = pr.since === null ? 0 : (NOW - new Date(pr.since)) / 1000;
+  const lead = pr.side
+    ? `waiting for <b>${pr.side}</b> &middot; <b class="${
+        pr.side === "reviewer" ? tierOf(clock) : ""}">${dur(clock)}</b>` +
+      ` &middot; since ${clockstamp(pr.since, years)}`
+    : `waiting for <b>nobody</b> &middot; draft since ${clockstamp(last.start, years)}`;
+  const assigned = pr.assignees.length
+    ? `assigned ${pr.assignees.map(esc).join(", ")}`
+    : `<span class="assignee none">unassigned</span>`;
+
+  return `<div class="phead">
+      <div class="grow">
+        <h3><span class="num">#${pr.number}</span> ${esc(pr.title)}</h3>
+        <p class="sub">opened ${stamp(pr.created)} &middot; ${dur(t.age)} ago by
+          <span class="user ${wclass(pr.author_write)}">${esc(pr.author)}</span>
+          <span class="sep">&middot;</span> ${assigned}
+          <span class="sep">&middot;</span> ${pr.is_draft ? "draft" : esc(pr.state)}</p>
+      </div>
+      ${opts && opts.close ? `<button class="iconbtn" aria-label="Dismiss">&times;</button>` : ""}
+    </div>
+    <div class="headline">
+      <span class="lead">${lead}</span>
+      <span>reviewer <b>${total(t.reviewer)}</b></span>
+      <span>author <b>${total(t.author)}</b></span>
+      <span>draft <b>${total(t.draft)}</b></span>
+      <span>age <b>${dur(t.age)}</b></span>
+    </div>
+    <div class="barwrap">
+      <div class="bar">${bar}</div>
+      <div class="axis"><span>${stamp(first.start)}</span>
+        <span>${stamp(mid.toISOString())}</span>
+        <span>${last.end === null ? "now" : stamp(last.end)}</span></div>
+      <div class="legend">
+        <span class="k"><i class="reviewer"></i>waiting for reviewer</span>
+        <span class="k"><i class="author"></i>waiting for author</span>
+        <span class="k"><i class="draft"></i>draft</span>
+      </div>
+    </div>
+    <div class="phases">${segs}</div>`;
+}
+
+/* ---------- wiring ---------- */
+let shown = DATA.prs.find(pr => pr.number === 8653) || DATA.prs[0];
+const picker = document.getElementById("picker");
+DATA.prs.forEach(pr => {
+  const button = document.createElement("button");
+  button.className = "btn";
+  button.textContent = "#" + pr.number;
+  button.onclick = () => { shown = pr; draw(); };
+  picker.appendChild(button);
+});
+function menus(container) {
+  container.querySelectorAll(".more").forEach(button => {
+    button.onclick = () => {
+      const sit = button.closest(".sit");
+      const open = button.getAttribute("aria-expanded") === "true";
+      button.setAttribute("aria-expanded", String(!open));
+      sit.querySelector(".evs").hidden = open;
+      sit.classList.toggle("open", !open);
+    };
+  });
+}
+function pair(container) {
+  const lift = (index, on) => {
+    container.querySelectorAll("[data-row]").forEach(node => {
+      if (node.dataset.row === index) node.classList.toggle("hot", on);
+    });
+  };
+  container.querySelectorAll("[data-row]").forEach(node => {
+    node.addEventListener("mouseenter", () => lift(node.dataset.row, true));
+    node.addEventListener("mouseleave", () => lift(node.dataset.row, false));
+  });
+}
+function draw() {
+  document.getElementById("demo").innerHTML = panel(shown, { close: true });
+  document.getElementById("sheet").innerHTML = panel(shown, { close: true });
+  pair(document.getElementById("demo"));
+  pair(document.getElementById("sheet"));
+  menus(document.getElementById("demo"));
+  menus(document.getElementById("sheet"));
+  [...picker.querySelectorAll("button")].forEach(button =>
+    button.setAttribute("aria-pressed", String(button.textContent === "#" + shown.number)));
+}
+draw();
+document.addEventListener("click", event => {
+  const opener = event.target.closest("[data-open]");
+  if (!opener) return;
+  shown = DATA.prs.find(pr => String(pr.number) === opener.dataset.open);
+  draw();
+  document.getElementById("demo").scrollIntoView({ block: "center", behavior: "smooth" });
+});
+document.querySelectorAll("[data-theme-set]").forEach(button => {
+  button.onclick = () => {
+    const choice = button.dataset.themeSet;
+    if (choice === "system") document.documentElement.removeAttribute("data-theme");
+    else document.documentElement.setAttribute("data-theme", choice);
+    document.querySelectorAll("[data-theme-set]").forEach(other =>
+      other.setAttribute("aria-pressed", String(other === button)));
+  };
+});
+</script>
+</body>
+</html>

@@ -164,6 +164,15 @@
       );
       return;
     }
+    // The page's own URL carries the repository, the response rule and the
+    // snapshot week, so the panel reads the same view the row was drawn in.
+    if (action === 'wait-history') {
+      const params = new URLSearchParams(window.location.search);
+      params.set('number', trigger.dataset.pr);
+      await openModal('/insights/history?' + params);
+      return;
+    }
+    if (action === 'wait-events') { toggleActs(trigger); return; }
     if (!itemId) return;
 
     switch (action) {
@@ -210,6 +219,17 @@
         return;
     }
   });
+
+  // Open, a row hands its timestamp column over to the events it lists.
+  function toggleActs(button) {
+    const group = button.closest('.sit');
+    const list = group && group.querySelector('.evs');
+    if (!list) return;
+    const open = button.getAttribute('aria-expanded') === 'true';
+    button.setAttribute('aria-expanded', String(!open));
+    list.hidden = open;
+    group.classList.toggle('open', !open);
+  }
 
   async function snooze(fields) {
     const res = await post('/items/snooze', fields);
@@ -343,6 +363,22 @@
       if (dd !== except) dd.open = false;
     });
   }
+  // A bar segment and a block are the same phase, so pointing at either lifts
+  // both. Delegated, because the panel arrives as HTML long after this runs.
+  // Stateless, so replacing the panel cannot leave a lift behind.
+  function liftPair(index) {
+    modal.querySelectorAll('[data-row]').forEach((node) => {
+      node.classList.toggle('hot', node.dataset.row === index);
+    });
+  }
+  if (modal) {
+    modal.addEventListener('pointerover', (event) => {
+      const node = event.target.closest('[data-row]');
+      liftPair(node ? node.dataset.row : null);
+    });
+    modal.addEventListener('pointerleave', () => liftPair(null));
+  }
+
   if (scrim) scrim.addEventListener('click', closeModal);
   document.addEventListener('keydown', (event) => {
     if (event.key === 'Escape') { closeModal(); closeMenus(); }
@@ -769,7 +805,10 @@
       for (let i = LAST; i >= 0; i--) if (valueAt(i, s) !== null) return i;
       return -1;
     }
+    // Must match display.days_text: same arithmetic, same double.
     function fmtDays(v) {
+      if (v < 1 / 1440) return '<1m';
+      if (v < 1 / 24) return Math.round(v * 1440) + 'm';
       if (v < 1) return Math.round(v * 24) + 'h';
       if (v >= 10) return Math.round(v) + 'd';
       const tenths = Math.round(v * 10);
@@ -1294,9 +1333,11 @@
 
     if (insights) setInsightsBusy(!isEnd);
     else setRefreshBusy(!isEnd);
-    if (!insights && isDone && pressedRefreshHere) {
+    if (!insights && isDone && pressedRefreshHere && msg.unread > 0) {
       pressedRefreshHere = false;
       autoUnread();
+    } else if (!insights && isEnd) {
+      pressedRefreshHere = false;
     }
     if (insights && insightsRepo && msg.repo === insightsRepo &&
         (msg.type === 'source_done' || isDone)) insightsRelist(isDone);

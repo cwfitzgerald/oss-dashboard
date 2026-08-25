@@ -35,7 +35,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from ..bus import Message
-from ..events import Event, EventKind, ItemType, utcnow
+from ..events import UNREAD_RAISING_KINDS, Event, EventKind, ItemType, utcnow
 from ..runs import RunCollector, RunOutcome, RunReport, SourceReport
 from ..service import TOPIC_REFRESH, Service
 from .auth import TokenError, fetch_token_scopes, resolve_token, scope_failure_message
@@ -159,6 +159,9 @@ class SourceOutcome:
     #: The source ran but abandoned a page walk. What it did find is in the log;
     #: the range it never read is still ahead of the next refresh.
     incomplete: bool = False
+    #: What the next press does about that range, where it is not another read
+    #: of the same one.
+    next_press: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -203,6 +206,7 @@ class RefreshResult:
                         detail=source.detail,
                         error=source.error,
                         incomplete=source.incomplete,
+                        next_press=source.next_press,
                     )
                     for source in self.sources
                 ),
@@ -242,6 +246,7 @@ async def run_refresh(
     reporter.publish("refresh_started", detail="refresh started")
 
     fetch_state = FetchState(service.store)
+    run_collector = collector or RunCollector()
     events_before = service.store.event_count()
 
     try:
@@ -284,15 +289,19 @@ async def run_refresh(
                 client,
             ),
             reporter.run_source(
-                SOURCE_ASSIGNED, lambda: assigned_source(client), client
-            ),
-            reporter.run_source(
-                SOURCE_REVIEW_REQUESTED,
-                lambda: review_requested_source(client),
+                SOURCE_ASSIGNED,
+                lambda: assigned_source(client, fetch_state),
                 client,
             ),
             reporter.run_source(
-                SOURCE_AUTHORED, lambda: authored_source(client), client
+                SOURCE_REVIEW_REQUESTED,
+                lambda: review_requested_source(client, fetch_state),
+                client,
+            ),
+            reporter.run_source(
+                SOURCE_AUTHORED,
+                lambda: authored_source(client, fetch_state),
+                client,
             ),
             reporter.run_source(
                 SOURCE_TRACKED, lambda: _tracked(service), client
@@ -308,13 +317,17 @@ async def run_refresh(
                     detail=result.detail,
                     error=result.error,
                     incomplete=result.incomplete,
+                    next_press=result.next_press,
                 )
             )
             warnings.extend(result.warnings)
             # `error` and `incomplete` are answered differently on purpose. A
             # source that raised produced no watermarks at all. One that
-            # abandoned a walk withheld the watermark for exactly the stream it
-            # gave up on and kept the rest, so taking what it offers is right:
+            # abandoned a walk decided per stream what it had earned — a repo
+            # sweep withholds the watermark for the stream it gave up on and
+            # keeps the rest; a capped search writes the boundary it reached, so
+            # the next press continues into older matches instead of rereading
+            # what it just read. Taking what each offers is right either way:
             # dropping the lot would make every repo pay for one repo's bad page.
             if result.error is None:
                 pending_watermarks.update(result.watermarks)
@@ -339,7 +352,7 @@ async def run_refresh(
             triggers=list(triggers.values()),
             reporter=reporter,
             errors=item_errors,
-            collector=collector,
+            collector=run_collector,
         )
         items_recorded = phase.recorded
         incomplete = phase.incomplete
@@ -368,6 +381,13 @@ async def run_refresh(
 
     finished_at = utcnow()
     events_recorded = service.store.event_count() - events_before
+    unread_recorded = len(
+        {
+            event.item_id
+            for event in service.store.events_with_seqs(run_collector.seqs)
+            if event.kind in UNREAD_RAISING_KINDS and not event.by_me
+        }
+    )
     rate_limit = client.rate_limit_payload()
     remember_rate_limit(service, client)
 
@@ -377,7 +397,8 @@ async def run_refresh(
         reporter.publish(
             "refresh_done",
             detail=f"{items_recorded} items, {events_recorded} new events",
-            count=items_recorded,
+            count=events_recorded,
+            unread=unread_recorded,
             rate_limit=rate_limit,
         )
 
@@ -450,6 +471,7 @@ class _Reporter:
         source: str | None = None,
         detail: str = "",
         count: int | None = None,
+        unread: int | None = None,
         rate_limit: Mapping[str, Any] | None = None,
     ) -> None:
         bus = self._service.bus
@@ -463,6 +485,7 @@ class _Reporter:
                     "source": source,
                     "detail": detail,
                     "count": count,
+                    "unread": unread,
                     "rate_limit": dict(rate_limit) if rate_limit else None,
                     "at": utcnow().astimezone(timezone.utc).isoformat(),
                 },
@@ -1098,9 +1121,20 @@ def record_item(
             snapshot, viewer, close_from_state=_close_is_settled(entry)
         )
     )
+    # The natural key is `team_mention:<thread>`, so the event log drops a
+    # repeat on its own. This filter is for the rows written before that: their
+    # key carried the notification's timestamp too, so the new key does not
+    # match them and the reason would arm a second time on one thread. It can
+    # go once no such row can still be in a log.
+    known_team_threads = {
+        str(event.payload.get("thread_id"))
+        for event in service.store.events_for(identity.item_id)
+        if event.kind is EventKind.MENTIONED and event.payload.get("via") == "team"
+    }
     events.extend(
         team_mention_event(identity, mention)
         for mention in entry.trigger.team_mentions
+        if mention.thread_id not in known_team_threads
     )
 
     service.record_observed(

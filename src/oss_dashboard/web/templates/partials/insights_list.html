@@ -3,14 +3,13 @@
 <div id="insights-list">
 {% if snapshot %}
 <div class="histmark">
-  <b>History.</b> The list as the week of {{ snapshot.label }} left it — every PR
-  open at any point that week, each wearing the longest wait it reached then,
-  PRs closed since included.
+  <b>History.</b> PRs that match the filters for the week of {{ snapshot.label }}.
+  Each row shows its longest wait that week. PRs closed since are included.
   <a class="backnow" href="?{{ insights_set_query(view, 'week', none) }}">Back to now</a>
 </div>
 <div class="list">
   <div class="listhead">
-    <span class="cnt" aria-current="true"><b>{{ snapshot.rows|length }}</b> open that week</span>
+    <span class="cnt" aria-current="true"><b>{{ snapshot.rows|length }}</b> matching</span>
   </div>
   {% for row in snapshot.rows %}{% include "partials/insights_snapshot_row.html" %}{% endfor %}
   {% if not snapshot.rows %}<div class="empty">Nothing matches these filters.</div>{% endif %}

@@ -26,8 +26,10 @@ __all__ = [
     "PrWaiting",
     "ReviewerWait",
     "Side",
+    "PhaseKind",
     "SnapshotEntry",
     "Span",
+    "TraceInterval",
     "WeekSample",
     "WindowWait",
     "derive_repository",
@@ -49,6 +51,19 @@ class Side(StrEnum):
 
     REVIEWER = "reviewer"
     AUTHOR = "author"
+
+
+class PhaseKind(StrEnum):
+    """What one phase of a pull request's life is: a side, a draft, or a close.
+
+    `Side` cannot carry this: draft and closed are not sides, and the wait
+    history draws every phase, not only the two that run a clock.
+    """
+
+    REVIEWER = "reviewer"
+    AUTHOR = "author"
+    DRAFT = "draft"
+    CLOSED = "closed"
 
 
 class Note(StrEnum):
@@ -82,12 +97,14 @@ _STATE_KINDS = (
 
 #: Precedence for events that share one instant. GitHub timestamps are whole
 #: seconds, so same-second events need a fixed order to derive consistently.
-#: The first number is the order the design gives: state and assignment
-#: changes, then reviews, then comments, then pushes, then close and merge.
-#: The second separates kinds that order leaves level. Assignment context
-#: lands first, an unassignment before an assignment so a reassignment at one
-#: instant leaves the new assignee, and a draft transition before a reopen so
-#: a reopen never restarts a clock the same instant suspends.
+#: The design gives the whole order: unassignment, assignment, draft, ready,
+#: reopen, review, comment, push, then close or merge. The pair is the same
+#: order in two parts, so the second number is what separates the kinds the
+#: first leaves level. Why the design orders them so: assignment context lands
+#: before anything reads it, an unassignment before an assignment so a
+#: reassignment at one instant leaves the new assignee, and a draft transition
+#: before a reopen so a reopen never restarts a clock the same instant
+#: suspends.
 _KIND_ORDER = {
     EventKind.UNASSIGNED: (0, 0),
     EventKind.ASSIGNED: (0, 1),
@@ -102,9 +119,7 @@ _KIND_ORDER = {
     EventKind.MERGED: (4, 0),
 }
 
-#: Order for reviews left at one instant by the same side, strictest last. The
-#: design does not order these, and two reviewers can disagree in one second,
-#: so an approval yields to a request for changes rather than hiding it.
+#: Order for reviews left at one instant by the same side, strictest last.
 _REVIEW_ORDER = {"APPROVED": 0, "CHANGES_REQUESTED": 2}
 
 #: The gap a synthetic transition is placed after a real one by, and the tick a
@@ -115,7 +130,7 @@ _WRITE_PERMISSIONS = frozenset({"admin", "maintain", "write"})
 _NO_WRITE_PERMISSIONS = frozenset({"triage", "read"})
 _WRITE_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
 _NO_WRITE_ASSOCIATIONS = frozenset(
-    {"CONTRIBUTOR", "FIRST_TIME_CONTRIBUTOR", "FIRST_TIMER", "MANNEQUIN"}
+    {"CONTRIBUTOR", "FIRST_TIME_CONTRIBUTOR", "FIRST_TIMER", "MANNEQUIN", "NONE"}
 )
 
 
@@ -140,6 +155,31 @@ class AuthorWait(Span):
     """One stretch of time a PR spent waiting for its author."""
 
     __slots__ = ()
+
+
+@dataclass(frozen=True, slots=True)
+class TraceInterval:
+    """One stretch of a pull request's life and the events that fell in it.
+
+    The intervals of a trace tile its whole life end to end, so every event the
+    wait history draws belongs to exactly one. `events` holds the act that
+    opened the interval first; the interval the filing opened has no such act.
+    Assignment events move no side and are left out.
+    """
+
+    kind: PhaseKind
+    start: datetime
+    end: datetime | None
+    events: tuple[TimelineEvent, ...]
+
+    def elapsed(self, now: datetime) -> timedelta:
+        return (self.end or now) - self.start
+
+    @property
+    def opener(self) -> TimelineEvent | None:
+        """The act that put the pull request in this phase, if an act did."""
+        first = self.events[0] if self.events else None
+        return first if first is not None and first.occurred_at == self.start else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -326,6 +366,9 @@ class PrTrace:
     closes: tuple[Close, ...]
     approvals: tuple[ApprovalChange, ...]
     assignee_spans: tuple[AssigneeSpan, ...]
+    #: The whole life, cut into intervals, in time order. Consecutive intervals
+    #: of one kind are one phase, which is what the wait history draws.
+    intervals: tuple[TraceInterval, ...] = ()
 
 
 def _synthetic(number: int, kind: EventKind, when: datetime) -> TimelineEvent:
@@ -353,21 +396,31 @@ def _review_rank(event: TimelineEvent) -> int:
     )
 
 
+#: The kinds the author orders last within, which the design names as reviews
+#: and comments. Not every kind: a close and a merge share one rank, and which
+#: of them closed the pull request is settled by the fold, not by whose hand it
+#: was.
+_AUTHOR_LAST_KINDS = frozenset(
+    {EventKind.REVIEW, EventKind.COMMENT, EventKind.THREAD_COMMENT}
+)
+
+
 def _ordered(events: Iterable[TimelineEvent], author: str) -> list[TimelineEvent]:
     """Every event in the order the fold reads it. No identifier orders it.
 
-    One instant orders by kind, then by side: the author's events take effect
-    last, so a reply and the reviewer action it answers at one second leave the
-    PR with the reviewer. Reviews left by one side at one instant order
-    strictest last. What remains level is level in effect too: the same
-    timeline derives the same thing whatever order it was stored in.
+    One instant orders by kind, then, within reviews and comments, by side: the
+    author's events take effect last, so a reply and the reviewer action it
+    answers at one second leave the PR with the reviewer. Reviews left by one
+    side at one instant order strictest last. What remains level is level in
+    effect too: the same timeline derives the same thing whatever order it was
+    stored in.
     """
     return sorted(
         events,
         key=lambda event: (
             event.occurred_at,
             _KIND_ORDER[event.kind],
-            _login(event.actor) == author,
+            event.kind in _AUTHOR_LAST_KINDS and _login(event.actor) == author,
             _review_rank(event),
         ),
     )
@@ -560,6 +613,10 @@ def _run(
     assigned: dict[str, tuple[str, datetime]] = {}
     assignee_spans: list[AssigneeSpan] = []
     seen_reviewer_action = False
+    intervals: list[TraceInterval] = []
+    interval_kind = PhaseKind.DRAFT if draft else PhaseKind.REVIEWER
+    interval_start = pr.created_at
+    interval_events: list[TimelineEvent] = []
 
     if not draft:
         side = Side.REVIEWER
@@ -575,6 +632,20 @@ def _run(
         if author_start is not None:
             author_waits.append(AuthorWait(author_start, max(author_start, when)))
             author_start = None
+
+    def open_interval(kind: PhaseKind, when: datetime) -> None:
+        """Close the interval in force and start the next one at `when`.
+
+        The event that caused the change is appended after this, so it is the
+        first event of the interval it opened and not the last of the one it
+        closed.
+        """
+        nonlocal interval_kind, interval_start, interval_events
+        ended = max(interval_start, when)
+        intervals.append(
+            TraceInterval(interval_kind, interval_start, ended, tuple(interval_events))
+        )
+        interval_kind, interval_start, interval_events = kind, ended, []
 
     def set_approved(value: bool, when: datetime) -> None:
         nonlocal approved
@@ -606,6 +677,9 @@ def _run(
             end_waits(when)
             if draft_start is None:
                 draft_start = when
+            if not closed:
+                open_interval(PhaseKind.DRAFT, when)
+            interval_events.append(event)
             draft, side, since, note = True, None, None, Note.DRAFT
             continue
         if kind is EventKind.READY:
@@ -615,14 +689,19 @@ def _run(
                 draft_start = None
             if not closed:
                 end_waits(when)
+                open_interval(PhaseKind.REVIEWER, when)
                 side = Side.REVIEWER
                 since = wait_start = when
                 note = (
                     Note.AWAITING_REVIEW if seen_reviewer_action else Note.NO_REVIEW
                 )
+            interval_events.append(event)
             continue
         if kind in _END_KINDS:
             end_waits(when)
+            if not closed:
+                open_interval(PhaseKind.CLOSED, when)
+            interval_events.append(event)
             if open_start is not None:
                 ended = max(open_start, when)
                 open_spans.append(Span(open_start, ended))
@@ -638,9 +717,14 @@ def _run(
         if kind is EventKind.REOPENED:
             # A reopen on an already-open PR must not restart a running clock.
             if not closed:
+                interval_events.append(event)
                 continue
             closed = False
             open_start = when
+            open_interval(
+                PhaseKind.DRAFT if draft else PhaseKind.REVIEWER, when
+            )
+            interval_events.append(event)
             if draft:
                 note = Note.DRAFT
             else:
@@ -656,6 +740,7 @@ def _run(
             seen_reviewer_action = True
         # Draft or closed PRs run no clock.
         if draft or closed:
+            interval_events.append(event)
             continue
 
         if reviewer_action:
@@ -665,11 +750,13 @@ def _run(
             ):
                 # Only an approval from someone who can merge switches the
                 # wait to the author.
+                open_interval(PhaseKind.REVIEWER, when)
                 side = Side.REVIEWER
                 since = wait_start = when
                 set_approved(True, when)
                 note = Note.APPROVED
             else:
+                open_interval(PhaseKind.AUTHOR, when)
                 side, since, author_start = Side.AUTHOR, when, when
                 if _revokes_approval(event, permissions):
                     set_approved(False, when)
@@ -677,9 +764,11 @@ def _run(
         elif side is Side.AUTHOR and _is_author_response(event, pr):
             # Only the first response after the reviewer action moves the clock.
             end_waits(when)
+            open_interval(PhaseKind.REVIEWER, when)
             side = Side.REVIEWER
             since = wait_start = when
             note = Note.AUTHOR_REPLIED
+        interval_events.append(event)
 
     if wait_start is not None:
         waits.append(ReviewerWait(wait_start, None))
@@ -692,6 +781,9 @@ def _run(
     for login, start in assigned.values():
         assignee_spans.append(AssigneeSpan(login, start, None))
     assignee_spans.sort(key=lambda span: (span.start, span.login))
+    intervals.append(
+        TraceInterval(interval_kind, interval_start, None, tuple(interval_events))
+    )
     return PrTrace(
         pr.number,
         side,
@@ -705,6 +797,7 @@ def _run(
         tuple(closes),
         tuple(approvals),
         tuple(assignee_spans),
+        tuple(intervals),
     )
 
 
