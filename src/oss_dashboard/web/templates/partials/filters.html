@@ -1,3 +1,14 @@
+{# Dropdown selectors, axes AND, values within an axis OR, and every choice a
+   plain link, so a filter change is a navigation and the URL is the whole
+   state.
+
+   A multi-value axis carries `multi` and its parameter name: its ticks
+   accumulate in the open menu and are written when the menu closes, so a
+   complex selection costs one move. The links underneath are what a browser
+   with no script follows, one value at a time.
+
+   Every menu carries an id, so a swap that lands under an open one can put it
+   back open. #}
 {% set f = view.filters %}
 <div class="filters">
 
@@ -7,7 +18,7 @@
   {% set state_all = f.states|length > 1 %}
   {% set state_done = not state_all and ItemState.DONE in f.states %}
   {% set state_active = not state_all and not state_done %}
-  <details class="dd">
+  <details id="f-state" class="dd">
     <summary class="btn">State: {{ "done" if f.snooze_axis_active else ("all" if state_all else ("done" if state_done else "active")) }} <span class="caret"></span></summary>
     <div class="menu">
       <a class="mi{% if state_active and not f.snooze_axis_active %} on{% endif %}" href="?{{ set_query(view, 'state', None) }}">Active</a>
@@ -16,80 +27,87 @@
     </div>
   </details>
 
-  <details class="dd">
+  {# The waking bound is a value on this axis like the ticks are, so it is
+     written with them and needs no apply of its own. #}
+  <details id="f-snooze" class="dd multi" data-axis="snooze">
     <summary class="btn">Snooze{% if f.snooze_axis_active %} <span class="badge">{{ f.snooze|length + (1 if f.waking_before else 0) }}</span>{% endif %} <span class="caret"></span></summary>
     <div class="menu">
-      <a class="mi{% if SnoozeFilter.PENDING in f.snooze %} on{% endif %}" href="?{{ toggle_query(view, 'snooze', 'pending') }}">Has a pending wake</a>
-      <a class="mi{% if SnoozeFilter.PLAIN_DONE in f.snooze %} on{% endif %}" href="?{{ toggle_query(view, 'snooze', 'plain_done') }}">Plain done</a>
+      <a class="mi{% if SnoozeFilter.PENDING in f.snooze %} on{% endif %}" data-value="pending" href="?{{ toggle_query(view, 'snooze', 'pending') }}">Has a pending wake</a>
+      <a class="mi{% if SnoozeFilter.PLAIN_DONE in f.snooze %} on{% endif %}" data-value="plain_done" href="?{{ toggle_query(view, 'snooze', 'plain_done') }}">Plain done</a>
       <form class="mi-form" method="get">
         {{ hidden_inputs(view, ('waking_before',)) }}
         <label>Waking before</label>
-        <input type="datetime-local" name="waking_before" value="{{ local_form_value(f.waking_before) }}">
-        <button class="btn" type="submit">Apply</button>
+        <input type="datetime-local" name="waking_before" data-param="waking_before" value="{{ local_form_value(f.waking_before) }}">
       </form>
-      {% if f.snooze_axis_active %}<a class="mi quiet" href="?{{ set_query(view, 'state', None) }}">Clear snooze filter</a>{% endif %}
+      <a class="mi quiet{% if not f.snooze_axis_active %} on{% endif %}" data-pick="none" href="?{{ clear_query(view, 'snooze', 'waking_before') }}">Any</a>
     </div>
   </details>
 
   {# A plain AND axis: a reminder can be pending on an active item or a done one,
      so this neither implies done nor touches the Snooze axis. #}
-  <details class="dd">
+  <details id="f-reminder" class="dd multi" data-axis="reminder">
     <summary class="btn">Reminder{% if f.reminders %} <span class="badge">{{ f.reminders|length }}</span>{% endif %} <span class="caret"></span></summary>
     <div class="menu">
       {% for value in ReminderFilter %}
-      <a class="mi{% if value in f.reminders %} on{% endif %}" href="?{{ toggle_query(view, 'reminder', value.value) }}">{{ reminder_filter_label(value) }}</a>
+      <a class="mi{% if value in f.reminders %} on{% endif %}" data-value="{{ value.value }}" href="?{{ toggle_query(view, 'reminder', value.value) }}">{{ reminder_filter_label(value) }}</a>
       {% endfor %}
+      <a class="mi quiet{% if not f.reminders %} on{% endif %}" data-pick="none" href="?{{ clear_query(view, 'reminder') }}">Any</a>
     </div>
   </details>
 
-  <details class="dd">
+  <details id="f-priority" class="dd multi" data-axis="priority">
     <summary class="btn">Priority{% if f.priorities %} <span class="badge">{{ f.priorities|length }}</span>{% endif %} <span class="caret"></span></summary>
     <div class="menu">
       {% for level in priorities.levels %}
-      <a class="mi{% if level.id in f.priorities %} on{% endif %}" href="?{{ toggle_query(view, 'priority', level.id) }}">{{ level.name }}</a>
+      <a class="mi{% if level.id in f.priorities %} on{% endif %}" data-value="{{ level.id }}" href="?{{ toggle_query(view, 'priority', level.id) }}">{{ level.name }}</a>
       {% endfor %}
+      <a class="mi quiet{% if not f.priorities %} on{% endif %}" data-pick="none" href="?{{ clear_query(view, 'priority') }}">Any</a>
     </div>
   </details>
 
-  <details class="dd">
+  <details id="f-repo" class="dd multi" data-axis="repo">
     <summary class="btn">Repository{% if f.repositories %} <span class="badge">{{ f.repositories|length }}</span>{% endif %} <span class="caret"></span></summary>
     <div class="menu">
       {% for repo in repositories %}
-      <a class="mi{% if repo.full_name|lower in f.repositories %} on{% endif %}" href="?{{ toggle_query(view, 'repo', repo.full_name|lower) }}">{{ repo.full_name }}</a>
+      <a class="mi{% if repo.full_name|lower in f.repositories %} on{% endif %}" data-value="{{ repo.full_name|lower }}" href="?{{ toggle_query(view, 'repo', repo.full_name|lower) }}">{{ repo.full_name }}</a>
       {% endfor %}
-      <a class="mi{% if EXTERNAL_REPOSITORY_BUCKET in f.repositories %} on{% endif %}" href="?{{ toggle_query(view, 'repo', EXTERNAL_REPOSITORY_BUCKET) }}">external one-offs</a>
-      <a class="mi{% if TODO_REPOSITORY_BUCKET in f.repositories %} on{% endif %}" href="?{{ toggle_query(view, 'repo', TODO_REPOSITORY_BUCKET) }}">TODO</a>
+      <a class="mi{% if EXTERNAL_REPOSITORY_BUCKET in f.repositories %} on{% endif %}" data-value="{{ EXTERNAL_REPOSITORY_BUCKET }}" href="?{{ toggle_query(view, 'repo', EXTERNAL_REPOSITORY_BUCKET) }}">external one-offs</a>
+      <a class="mi{% if TODO_REPOSITORY_BUCKET in f.repositories %} on{% endif %}" data-value="{{ TODO_REPOSITORY_BUCKET }}" href="?{{ toggle_query(view, 'repo', TODO_REPOSITORY_BUCKET) }}">TODO</a>
+      <a class="mi quiet{% if not f.repositories %} on{% endif %}" data-pick="none" href="?{{ clear_query(view, 'repo') }}">Any</a>
     </div>
   </details>
 
-  <details class="dd">
+  <details id="f-kind" class="dd multi" data-axis="kind">
     <summary class="btn">Repo kind{% if f.repo_kinds %} <span class="badge">{{ f.repo_kinds|length }}</span>{% endif %} <span class="caret"></span></summary>
     <div class="menu">
       {% for kind in RepoKind %}
-      <a class="mi{% if kind in f.repo_kinds %} on{% endif %}" href="?{{ toggle_query(view, 'kind', kind.value) }}">{{ repo_kind_label(kind) }}</a>
+      <a class="mi{% if kind in f.repo_kinds %} on{% endif %}" data-value="{{ kind.value }}" href="?{{ toggle_query(view, 'kind', kind.value) }}">{{ repo_kind_label(kind) }}</a>
       {% endfor %}
+      <a class="mi quiet{% if not f.repo_kinds %} on{% endif %}" data-pick="none" href="?{{ clear_query(view, 'kind') }}">Any</a>
     </div>
   </details>
 
-  <details class="dd">
+  <details id="f-type" class="dd multi" data-axis="type">
     <summary class="btn">Type{% if f.item_types %} <span class="badge">{{ f.item_types|length }}</span>{% endif %} <span class="caret"></span></summary>
     <div class="menu">
       {% for item_type in ItemType %}
-      <a class="mi{% if item_type in f.item_types %} on{% endif %}" href="?{{ toggle_query(view, 'type', item_type.value) }}">{{ item_type_label(item_type) }}</a>
+      <a class="mi{% if item_type in f.item_types %} on{% endif %}" data-value="{{ item_type.value }}" href="?{{ toggle_query(view, 'type', item_type.value) }}">{{ item_type_label(item_type) }}</a>
       {% endfor %}
+      <a class="mi quiet{% if not f.item_types %} on{% endif %}" data-pick="none" href="?{{ clear_query(view, 'type') }}">Any</a>
     </div>
   </details>
 
-  <details class="dd">
+  <details id="f-reason" class="dd multi" data-axis="reason">
     <summary class="btn">Reason{% if f.reasons %} <span class="badge">{{ f.reasons|length }}</span>{% endif %} <span class="caret"></span></summary>
     <div class="menu">
       {% for reason in REASON_ORDER %}
-      <a class="mi{% if reason in f.reasons %} on{% endif %}" href="?{{ toggle_query(view, 'reason', reason.value) }}">{{ reason_label(reason) }}</a>
+      <a class="mi{% if reason in f.reasons %} on{% endif %}" data-value="{{ reason.value }}" href="?{{ toggle_query(view, 'reason', reason.value) }}">{{ reason_label(reason) }}</a>
       {% endfor %}
+      <a class="mi quiet{% if not f.reasons %} on{% endif %}" data-pick="none" href="?{{ clear_query(view, 'reason') }}">Any</a>
     </div>
   </details>
 
-  <details class="dd">
+  <details id="f-waiting" class="dd">
     <summary class="btn">Waiting &gt;{% if f.waiting_longer_than %} <span class="badge">1</span>{% endif %} <span class="caret"></span></summary>
     <div class="menu">
       {# The configured tiers, spelled the way this page's clock spells them. #}
@@ -102,7 +120,7 @@
         <input type="text" name="waiting" value="{{ length_text(f.waiting_longer_than) if f.waiting_longer_than else '' }}" placeholder="10d" pattern="{{ LENGTH_PATTERN }}" title="A whole number and one of m, h, d, w, y — 2h, 10d, 3w" aria-label="Waiting longer than">
         <button class="btn" type="submit">Apply</button>
       </form>
-      <a class="mi quiet" href="?{{ set_query(view, 'waiting', None) }}">Any</a>
+      <a class="mi quiet{% if not f.waiting_longer_than %} on{% endif %}" href="?{{ set_query(view, 'waiting', None) }}">Any</a>
     </div>
   </details>
 
@@ -113,7 +131,7 @@
     <input type="search" name="q" value="{{ f.title_contains or '' }}" placeholder="Search title, repo, author, #…" aria-label="Search">
   </form>
 
-  <details class="dd keep">
+  <details id="f-group" class="dd keep">
     <summary class="btn keep">Group: {{ view.group.value }} <span class="caret"></span></summary>
     <div class="menu">
       <a class="mi{% if view.group == GroupKey.PRIORITY %} on{% endif %}" href="?{{ set_query(view, 'group', 'priority') }}">Priority</a>
@@ -121,7 +139,7 @@
     </div>
   </details>
 
-  <details class="dd keep">
+  <details id="f-sort" class="dd keep">
     <summary class="btn keep">Sort: {{ view.sort.value }} <span class="caret"></span></summary>
     <div class="menu">
       {% for key in [SortKey.PRIORITY, SortKey.REPOSITORY, SortKey.WAITING, SortKey.ARCHIVED] %}

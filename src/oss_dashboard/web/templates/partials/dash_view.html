@@ -1,0 +1,8 @@
+{# The whole view, and the whole fragment a swap replaces: the filter bar and
+   the list. Both are built from the URL the server parsed, so an in-place
+   filter change rewrites every control at once and none is left answering for
+   the URL the page was loaded with. #}
+{% include "partials/filters.html" %}
+{# Replaced on its own when the stream reopens, so the wrapper is what that
+   fetch holds on to and the fragment inside it is the server's answer. #}
+<div id="list-wrap">{% include "partials/list.html" %}</div>

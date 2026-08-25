@@ -243,6 +243,14 @@ def _list_context(request: Request, view: View) -> dict[str, object]:
     }
 
 
+def _view_context(request: Request, view: View) -> dict[str, object]:
+    """Everything the filter bar and the list render from."""
+    return {
+        "repositories": _repositories(_config(request)),
+        **_list_context(request, view),
+    }
+
+
 async def index(request: Request) -> Response:
     service = _service(request)
     config = service.config
@@ -253,14 +261,28 @@ async def index(request: Request) -> Response:
         "index.html",
         {
             "nav": "dashboard",
-            "repositories": _repositories(config),
             "theme_attr": _theme_attr(config),
             "refresh_available": request.app.state.refresh_fn is not None,
             "add_error": request.query_params.get("add_error"),
             "add_note": request.query_params.get("add_note"),
             "add_text": request.query_params.get("add_text", ""),
-            **_list_context(request, view),
+            **_view_context(request, view),
         },
+        headers=NO_STORE_HEADERS,
+    )
+
+
+async def dash_view(request: Request) -> Response:
+    """The whole view: the filter bar and the list, both read off this URL.
+
+    What the page re-reads when a filter changes, so a complex selection lands
+    in one move and no control is left standing on the URL the page was loaded
+    with.
+    """
+    return _templates(request).TemplateResponse(
+        request,
+        "partials/dash_view.html",
+        _view_context(request, parse_view(request.query_params)),
         headers=NO_STORE_HEADERS,
     )
 
@@ -2446,6 +2468,7 @@ def _settings_json(handler):
 def build_routes() -> list:
     return [
         Route("/", index),
+        Route("/view", dash_view),
         Route("/list", list_fragment),
         Route("/log", log_page),
         Route("/log/feed", log_feed),

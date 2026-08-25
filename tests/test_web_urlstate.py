@@ -259,3 +259,14 @@ def test_a_length_re_encodes_as_itself() -> None:
 def test_a_length_that_does_not_read_selects_nothing(query: str) -> None:
     assert parse(query).filters.waiting_longer_than is None
     assert view_query(parse(query)) == ""
+
+
+def test_clearing_an_axis_that_spans_two_parameters() -> None:
+    """The Snooze axis holds its ticks and its waking bound, so "any" on it is
+    not `set_query` with a None."""
+    from oss_dashboard.web.urlstate import clear_query
+
+    view = parse("snooze=pending&waking_before=2026-09-01T09:00:00+00:00&priority=high")
+    cleared = parse(clear_query(view, "snooze", "waking_before"))
+    assert not cleared.filters.snooze_axis_active
+    assert cleared.filters.priorities == frozenset({"high"})

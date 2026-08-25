@@ -168,6 +168,7 @@ def build_templates() -> Jinja2Templates:
         # url state
         toggle_query=urlstate.toggle_query,
         set_query=urlstate.set_query,
+        clear_query=urlstate.clear_query,
         hidden_inputs=_hidden_inputs,
         insights_set_query=insights_urlstate.insights_set_query,
         insights_toggle_query=insights_urlstate.insights_toggle_query,

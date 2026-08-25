@@ -2533,11 +2533,130 @@ def _rule(css: str, selector: str) -> str:
     return match.group(1)
 
 
+def _filter_bar() -> str:
+    from oss_dashboard.web.templating import TEMPLATES_DIR
+
+    return (TEMPLATES_DIR / "partials" / "filters.html").read_text(encoding="utf-8")
+
+
+def test_a_deferred_menu_names_the_axis_it_writes() -> None:
+    """Every axis that holds several values at once is one of these menus, and
+    every menu is one of those axes: the script writes a menu by its parameter
+    name, so the two lists cannot drift."""
+    from oss_dashboard.web.urlstate import MULTI_AXES
+
+    bar = _filter_bar()
+    assert set(re.findall(r'class="dd multi" data-axis="([^"]+)"', bar)) == MULTI_AXES
+    # Every menu is reachable by id, so a swap that lands under an open one can
+    # put it back open.
+    assert bar.count("<details id=") == bar.count("<details ")
+
+
+def test_a_tick_accumulates_and_the_close_applies() -> None:
+    """GitHub's model: ticks pile up in the open menu and the axis is written
+    once, when the menu closes. Escape is the way out that writes nothing."""
+    js = _app_js()
+    # A tick is not the navigation its href describes.
+    pick = js[js.index("    const entry = event.target.closest('.menu [data-value]") :]
+    pick = pick[: pick.index("\n  }, true);")]
+    assert "event.preventDefault();" in pick
+    assert "event.stopPropagation();" in pick
+    assert "pick(dd, entry);" in pick
+
+    toggle = js[js.index("if (dd.matches('.multi')) remember(dd);") :]
+    toggle = toggle[: toggle.index("\n  }, true);")]
+    assert "if (dd.matches('.multi') && dd.dataset.dirty) commit(dd);" in toggle
+
+    assert "document.querySelectorAll('details.dd.multi[open]').forEach(forget);" in js
+
+
+def test_the_axis_is_rewritten_from_what_stands_ticked() -> None:
+    """The menu owns one parameter and nothing else in the URL, so a move that
+    landed while it was open survives — the query is read at the close, not at
+    the draw."""
+    js = _app_js()
+    build = js[js.index("function menuQuery(dd)") :]
+    build = build[: build.index("\n  }\n")]
+    assert "const params = searchNow();" in build
+    assert "params.delete(axis);" in build
+    assert "lit.forEach((el) => params.append(axis, el.dataset.value));" in build
+    # A full set has its own spelling on the axes that name one.
+    assert "if (dd.dataset.every && lit.length === menuValues(dd).length)" in build
+
+
+def test_the_waking_bound_is_applied_with_the_ticks_beside_it() -> None:
+    """It is a value on the Snooze axis, so it goes in when the menu closes and
+    has no apply of its own. Without a script, Enter still submits the form."""
+    bar = _filter_bar()
+    snooze = bar[bar.index('id="f-snooze"') : bar.index('id="f-reminder"')]
+    assert 'data-param="waking_before"' in snooze
+    assert "type=\"submit\"" not in snooze
+    assert "<form" in snooze and "hidden_inputs" in snooze
+
+    js = _app_js()
+    assert "if (dd && event.target.dataset.param) dd.dataset.dirty = '1';" in js
+    fields = js[js.index("for (const field of menuFields(dd))") :]
+    fields = fields[: fields.index("\n    }")]
+    assert "params.delete(field.dataset.param);" in fields
+    assert "if (field.value) params.append(field.dataset.param, field.value);" in fields
+
+
+def test_all_and_any_act_on_the_pending_set() -> None:
+    """They are one press for a set the ticks could build, not a door out of the
+    menu, so nothing in a deferred menu applies before it closes."""
+    js = _app_js()
+    body = js[js.index("function pick(dd, entry)") :]
+    body = body[: body.index("\n  }\n")]
+    assert "menuValues(dd).forEach((el) => el.classList.add('on'));" in body
+    assert "menuValues(dd).forEach((el) => el.classList.remove('on'));" in body
+    assert "menuFields(dd).forEach((el) => { el.value = ''; });" in body
+    # And they read back the set they stand for.
+    assert (
+        "if (all) all.classList.toggle('on', lit > 0 && "
+        "lit === menuValues(dd).length);" in js
+    )
+    assert "if (none) none.classList.toggle('on', lit === 0);" in js
+
+
+@pytest.mark.anyio
+async def test_the_whole_view_is_one_fragment(web: Harness) -> None:
+    """The filter bar reads this URL as much as the list does, so a filter change
+    swaps both at once and no control is left answering for an older view."""
+    web.service.add_manual_item("a plain todo")
+    async with client(web) as http:
+        page = (await http.get("/")).text
+        assert 'id="dash-page"' in page
+
+        fragment = (await http.get("/view")).text
+        assert 'class="filters"' in fragment
+        assert 'id="list-wrap"' in fragment
+        assert "a plain todo" in fragment
+        assert "<html" not in fragment
+
+        # Built from the query, like every other rendering of it.
+        filtered = (await http.get("/view?type=pr")).text
+        assert "a plain todo" not in filtered
+        assert 'data-value="pr"' in filtered
+
+
+def test_a_filter_move_asks_the_stream_again() -> None:
+    """A connection carries the filters it opened with, and the server answers
+    "does this row still belong here" under them, so a view that moves in place
+    needs a new connection."""
+    js = _app_js()
+    move = js[js.index("function goDash(params)") :]
+    move = move[: move.index("\n  }\n")]
+    assert "history.pushState(null, '', queryHref(params));" in move
+    assert "dashRelist();" in move
+    assert "openStream();" in move
+    assert "if (source) source.close();" in js
+
+
 def test_opening_a_dropdown_closes_every_other_one() -> None:
     js = _app_js()
     assert "addEventListener('toggle'" in js
     assert "closeMenus(dd)" in js
-    assert "if (event.key === 'Escape') { closeModal(); closeMenus(); }" in js
+    assert "closeModal();\n    // Escape is the one way out" in js
     assert "if (!event.target.closest('details.dd')) closeMenus();" in js
 
 
@@ -2611,7 +2730,7 @@ def test_a_reopened_stream_rereads_what_it_missed() -> None:
     """A reconnect cannot be replayed — the bus keeps no history and the frames
     carry no ids — so the page re-reads the fragments it was rendered with."""
     js = _app_js()
-    assert "source.addEventListener('open'" in js
+    assert "stream.addEventListener('open'" in js
     assert "if (!opened) { opened = true; return; }" in js
     assert "fetch('/list'" in js
     assert "relist();" in js

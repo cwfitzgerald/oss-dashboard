@@ -2,19 +2,25 @@
    OR, and every choice a plain link, so a filter change is a navigation and the
    URL is the whole state.
 
+   A multi-value axis carries `multi` and its parameter name: its ticks
+   accumulate in the open menu and are written when the menu closes, so a
+   complex selection costs one move. The links underneath are what a browser
+   with no script follows, one value at a time.
+
    Every menu carries an id, so a swap that lands under an open one can put it
    back open. #}
 <div class="filters">
 
   {# The one axis that always carries a value, so its summary names it rather
-     than counting it. `all` ticks every state, which is what it means. #}
-  <details id="f-state" class="dd">
+     than counting it. `all` ticks every state, which is what it means, and is
+     how the URL spells a full set. #}
+  <details id="f-state" class="dd multi" data-axis="state" data-every="{{ StateFilter.ALL.value }}">
     <summary class="btn">State: {{ insights_states_label(view) }} <span class="caret"></span></summary>
     <div class="menu">
       {% for value in INSIGHTS_STATES %}
-      <a class="mi{% if value in view.states %} on{% endif %}" href="?{{ insights_toggle_query(view, 'state', value.value) }}">{{ insights_state_label(value) }}</a>
+      <a class="mi{% if value in view.states %} on{% endif %}" data-value="{{ value.value }}" href="?{{ insights_toggle_query(view, 'state', value.value) }}">{{ insights_state_label(value) }}</a>
       {% endfor %}
-      <a class="mi{% if view.every_state %} on{% endif %}" href="?{{ insights_set_query(view, 'state', StateFilter.ALL.value) }}">{{ insights_state_label(StateFilter.ALL) }}</a>
+      <a class="mi{% if view.every_state %} on{% endif %}" data-pick="all" href="?{{ insights_set_query(view, 'state', StateFilter.ALL.value) }}">{{ insights_state_label(StateFilter.ALL) }}</a>
     </div>
   </details>
 
@@ -43,30 +49,30 @@
         <input type="text" name="waiting" value="{{ length_text(view.waiting_longer_than) if view.waiting_longer_than else '' }}" placeholder="10d" pattern="{{ LENGTH_PATTERN }}" title="A whole number and one of m, h, d, w, y — 2h, 10d, 3w" aria-label="Waiting longer than">
         <button class="btn" type="submit">Apply</button>
       </form>
-      <a class="mi quiet" href="?{{ insights_set_query(view, 'waiting', none) }}">Any</a>
+      <a class="mi quiet{% if not view.waiting_longer_than %} on{% endif %}" href="?{{ insights_set_query(view, 'waiting', none) }}">Any</a>
     </div>
   </details>
 
-  <details id="f-author" class="dd">
+  <details id="f-author" class="dd multi" data-axis="author">
     <summary class="btn">Author{% if view.author_access %} <span class="badge">{{ view.author_access|length }}</span>{% endif %} <span class="caret"></span></summary>
     <div class="menu">
-      <a class="mi{% if WriteFilter.WRITE in view.author_access %} on{% endif %}" href="?{{ insights_toggle_query(view, 'author', WriteFilter.WRITE.value) }}">Has write access</a>
-      <a class="mi{% if WriteFilter.NO_WRITE in view.author_access %} on{% endif %}" href="?{{ insights_toggle_query(view, 'author', WriteFilter.NO_WRITE.value) }}">Does not</a>
-      <a class="mi quiet" href="?{{ insights_set_query(view, 'author', none) }}">Any</a>
+      <a class="mi{% if WriteFilter.WRITE in view.author_access %} on{% endif %}" data-value="{{ WriteFilter.WRITE.value }}" href="?{{ insights_toggle_query(view, 'author', WriteFilter.WRITE.value) }}">Has write access</a>
+      <a class="mi{% if WriteFilter.NO_WRITE in view.author_access %} on{% endif %}" data-value="{{ WriteFilter.NO_WRITE.value }}" href="?{{ insights_toggle_query(view, 'author', WriteFilter.NO_WRITE.value) }}">Does not</a>
+      <a class="mi quiet{% if not view.author_access %} on{% endif %}" data-pick="none" href="?{{ insights_set_query(view, 'author', none) }}">Any</a>
     </div>
   </details>
 
   {# Only the logins the repository's own data names, so the menu can never
      offer a filter that selects nothing. Unassigned is a value on this axis, so
      one user or nobody is a filter a click can build. #}
-  <details id="f-assignee" class="dd">
+  <details id="f-assignee" class="dd multi" data-axis="assignee">
     <summary class="btn">Assignee{% if view.assignees %} <span class="badge">{{ view.assignees|length }}</span>{% endif %} <span class="caret"></span></summary>
     <div class="menu">
-      <a class="mi{% if UNASSIGNED in view.assignees %} on{% endif %}" href="?{{ insights_toggle_query(view, 'assignee', UNASSIGNED) }}">Unassigned</a>
+      <a class="mi{% if UNASSIGNED in view.assignees %} on{% endif %}" data-value="{{ UNASSIGNED }}" href="?{{ insights_toggle_query(view, 'assignee', UNASSIGNED) }}">Unassigned</a>
       {% for login in assignee_logins %}
-      <a class="mi{% if login|lower in view.assignees %} on{% endif %}" href="?{{ insights_toggle_query(view, 'assignee', login) }}">{{ login }}</a>
+      <a class="mi{% if login|lower in view.assignees %} on{% endif %}" data-value="{{ login|lower }}" href="?{{ insights_toggle_query(view, 'assignee', login) }}">{{ login }}</a>
       {% endfor %}
-      <a class="mi quiet" href="?{{ insights_set_query(view, 'assignee', none) }}">Any</a>
+      <a class="mi quiet{% if not view.assignees %} on{% endif %}" data-pick="none" href="?{{ insights_set_query(view, 'assignee', none) }}">Any</a>
     </div>
   </details>
 

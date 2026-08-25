@@ -37,6 +37,7 @@ __all__ = [
     "DEFAULT_GROUP",
     "PARAM_NAMES",
     "View",
+    "clear_query",
     "default_sort",
     "parse_view",
     "set_query",
@@ -253,6 +254,15 @@ def toggle_query(view: View, name: str, value: str) -> str:
     else:
         pairs = [*pairs, key]
     return _encode(pairs)
+
+
+def clear_query(view: View, *names: str) -> str:
+    """Query string with every named axis dropped.
+
+    One axis can span more than one parameter — the Snooze axis holds its ticks
+    and its waking bound — so clearing it is not `set_query` with a None.
+    """
+    return _encode([pair for pair in view_to_params(view) if pair[0] not in names])
 
 
 def set_query(view: View, name: str, value: str | None) -> str:

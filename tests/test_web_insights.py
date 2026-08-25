@@ -2098,7 +2098,7 @@ def test_a_time_period_changes_where_it_stands() -> None:
     move = move[: move.index("\n  }")]
     assert "history.pushState(null, '', queryHref(params));" in move
     assert "insightsRelist(true);" in move
-    assert "window.addEventListener('popstate', () => insightsRelist(true));" in js
+    assert "if (insightsPage) insightsRelist(true);" in js
     assert "#insights-rule" not in js
 
 
@@ -2148,11 +2148,9 @@ def test_no_control_is_decided_by_the_script_reading_the_query() -> None:
         "insights-table",
     ):
         assert gone not in js, gone
-    # An in-place move takes its query from the link the server rendered.
-    assert (
-        "const IN_PLACE = 'a[data-range], a[data-scale], #insights-weekbtn, "
-        "a.cmplabel, a.backnow';" in js
-    )
+    # An in-place move takes its query from the link the server rendered, and
+    # every one of them is a query the server wrote.
+    assert "const IN_PLACE = 'a[href^=\"?\"]';" in js
     handler = js[js.index("insightsPage.addEventListener('click'") :]
     handler = handler[: handler.index("\n    });")]
     assert "const move = event.target.closest(IN_PLACE);" in handler
@@ -3214,20 +3212,39 @@ def test_a_swap_puts_back_what_the_person_was_holding() -> None:
     """The whole view is replaced, so a press that lands rows under an open menu
     or a half-typed search must not take either away."""
     js = _static("app.js")
-    hold = js[js.index("function holdInteraction()") :]
+    hold = js[js.index("function hold(page)") :]
     hold = hold[: hold.index("\n  }\n")]
-    assert "insightsPage.querySelector('details.dd[open]')" in hold
+    assert "page.querySelector('details.dd[open]')" in hold
     assert "back.value = typing.value;" in hold
     assert "back.setSelectionRange(typing.at, typing.at);" in hold
     relist = js[js.index("async function insightsRelist(force)") :]
     relist = relist[: relist.index("\n  }\n")]
-    assert "const held = holdInteraction();" in relist
+    assert "const held = hold(insightsPage);" in relist
     assert relist.index("insightsPage.innerHTML = html;") < relist.index("held();")
     # Every menu the swap could land under is reachable by id.
     from oss_dashboard.web.templating import TEMPLATES_DIR
 
     bar = (TEMPLATES_DIR / "partials" / "insights_filters.html").read_text()
     assert bar.count("<details id=") == bar.count("<details ")
+
+
+def test_a_multi_value_axis_waits_for_the_menu_to_close() -> None:
+    """The dashboard's grammar, here too: ticks accumulate and the axis is
+    written once. State names its own spelling for a full set, so ticking every
+    one of them writes `all` rather than four values."""
+    from oss_dashboard.web.templating import TEMPLATES_DIR
+
+    bar = (TEMPLATES_DIR / "partials" / "insights_filters.html").read_text()
+    assert set(re.findall(r'class="dd multi" data-axis="([^"]+)"', bar)) == {
+        "state",
+        "author",
+        "assignee",
+    }
+    assert 'data-every="{{ StateFilter.ALL.value }}"' in bar
+    assert 'data-pick="all"' in bar
+    assert bar.count('data-pick="none"') == 2
+    # The assignee axis is written lowercase, which is how the URL spells it.
+    assert 'data-value="{{ login|lower }}"' in bar
 
 
 def test_a_running_press_keeps_its_button_busy_across_a_swap() -> None:

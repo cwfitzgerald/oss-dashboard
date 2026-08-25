@@ -3,7 +3,8 @@
 
 (() => {
   const $ = (sel, root = document) => root.querySelector(sel);
-  const listWrap = $('#list-wrap');
+  const dashPage = $('#dash-page');
+  let listWrap = $('#list-wrap');
   let list = $('#list');
 
   // ---------- narrow layout -------------------------------------------------
@@ -12,9 +13,11 @@
     if (!list) return;
     list.classList.toggle('is-narrow', list.getBoundingClientRect().width < NARROW_AT);
   }
-  if (listWrap) {
+  // The wrapper a swap replaces is a new node every time; the page around it
+  // is not, so that is what the observers watch.
+  if (dashPage) {
     new ResizeObserver(measure).observe(document.documentElement);
-    new ResizeObserver(measure).observe(listWrap);
+    new ResizeObserver(measure).observe(dashPage);
     measure();
   }
 
@@ -381,11 +384,78 @@
 
   if (scrim) scrim.addEventListener('click', closeModal);
   document.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape') { closeModal(); closeMenus(); }
+    if (event.key !== 'Escape') return;
+    closeModal();
+    // Escape is the one way out of a menu that applies nothing.
+    document.querySelectorAll('details.dd.multi[open]').forEach(forget);
+    closeMenus();
   });
   document.addEventListener('click', (event) => {
     if (!event.target.closest('details.dd')) closeMenus();
   }, true);
+
+  // ---------- in-place view moves -------------------------------------------
+  // A filter, a sort, a grouping, a stretch of time: each is a link the server
+  // rendered, and each changes the view where it stands rather than reloading
+  // the page under the pointer. The URL still carries the whole state, so every
+  // one is a real link underneath and a browser with no script follows it.
+  const IN_PLACE = 'a[href^="?"]';
+
+  function plainClick(event) {
+    return !(event.metaKey || event.ctrlKey || event.shiftKey || event.altKey ||
+      event.button);
+  }
+
+  function searchNow() {
+    return new URL(window.location.href).searchParams;
+  }
+
+  function queryHref(params) {
+    const search = params.toString();
+    return window.location.pathname + (search ? '?' + search : '');
+  }
+
+  // Parameter order is not state, so the same axes in another order is the same
+  // view.
+  function sameQuery(params) {
+    const flat = (p) => [...p.entries()].map(
+      ([key, value]) => key + '=' + value).sort().join('&');
+    return flat(params) === flat(searchNow());
+  }
+
+  // A GET form in the filter bar carries the whole view: the axis it edits as a
+  // visible field, every other axis as a hidden one. An empty field is an
+  // absent axis, not an empty value.
+  function formQuery(form) {
+    const params = new URLSearchParams();
+    for (const [name, value] of new FormData(form)) {
+      if (value !== '') params.append(name, value);
+    }
+    return params;
+  }
+
+  // A swap replaces the controls along with the rows, so what the person was
+  // holding when it landed is put back: the menu that stood open, and the field
+  // being typed in with its text and its caret.
+  function hold(page) {
+    const open = page.querySelector('details.dd[open]');
+    const openId = open ? open.id : '';
+    const field = document.activeElement;
+    const typing = field && field.tagName === 'INPUT' && page.contains(field)
+      ? { name: field.name, value: field.value, at: field.selectionStart }
+      : null;
+    return () => {
+      const again = openId ? document.getElementById(openId) : null;
+      if (again) again.open = true;
+      if (!typing) return;
+      const back = page.querySelector('input[name="' + typing.name + '"]');
+      if (!back) return;
+      back.value = typing.value;
+      back.focus();
+      // A date field holds no caret, and asking one to take a selection throws.
+      if (typing.at !== null) back.setSelectionRange(typing.at, typing.at);
+    };
+  }
 
   // ---------- dropdown menus ------------------------------------------------
   // Absolute positioning is clipped by the list or the modal's own scroll
@@ -438,12 +508,194 @@
   document.addEventListener('toggle', (event) => {
     const dd = event.target;
     if (!(dd instanceof HTMLElement) || !dd.matches('details.dd')) return;
-    if (dd.open) { closeMenus(dd); pin(dd); } else { unpin(dd); }
+    if (dd.open) {
+      closeMenus(dd);
+      pin(dd);
+      if (dd.matches('.multi')) remember(dd);
+    } else {
+      unpin(dd);
+      if (dd.matches('.multi') && dd.dataset.dirty) commit(dd);
+    }
   }, true);
 
   const repin = () => document.querySelectorAll('details.dd[open]').forEach(pin);
   window.addEventListener('resize', repin);
   window.addEventListener('scroll', repin, true);
+
+  // ---------- deferred filter menus -----------------------------------------
+  // A multi-value axis works the way GitHub's does: ticks accumulate in the open
+  // menu and the axis is written once, when the menu closes. So a selection over
+  // several values costs one move rather than one per value. Escape puts back
+  // what was applied; every other way out applies. Underneath, each tick is
+  // still its own link, which is what a browser with no script follows.
+  const applied = new WeakMap();
+
+  function menuValues(dd) {
+    return [...dd.querySelectorAll('.menu [data-value]')];
+  }
+
+  // A value on the axis that is not one of the ticks: the Snooze axis carries
+  // its waking bound this way.
+  function menuFields(dd) {
+    return [...dd.querySelectorAll('.menu [data-param]')];
+  }
+
+  function litValues(dd) {
+    return menuValues(dd).filter((el) => el.classList.contains('on'));
+  }
+
+  // The All and Any rows tick with the set they stand for, so a menu reads the
+  // same whether that set was built one value at a time or in one press.
+  function markDoors(dd) {
+    const lit = litValues(dd).length;
+    const all = dd.querySelector('.menu [data-pick="all"]');
+    const none = dd.querySelector('.menu [data-pick="none"]');
+    if (all) all.classList.toggle('on', lit > 0 && lit === menuValues(dd).length);
+    if (none) none.classList.toggle('on', lit === 0);
+  }
+
+  // What the server said this axis holds, kept from the moment the menu opened,
+  // so Escape has something to put back.
+  function remember(dd) {
+    applied.set(dd, {
+      on: litValues(dd).map((el) => el.dataset.value),
+      fields: menuFields(dd).map((el) => el.value),
+    });
+    delete dd.dataset.dirty;
+  }
+
+  function forget(dd) {
+    const held = applied.get(dd);
+    delete dd.dataset.dirty;
+    if (!held) return;
+    const wanted = new Set(held.on);
+    menuValues(dd).forEach(
+      (el) => el.classList.toggle('on', wanted.has(el.dataset.value)));
+    menuFields(dd).forEach((el, at) => { el.value = held.fields[at]; });
+    markDoors(dd);
+  }
+
+  function pick(dd, entry) {
+    if (entry.dataset.pick === 'all') {
+      menuValues(dd).forEach((el) => el.classList.add('on'));
+    } else if (entry.dataset.pick === 'none') {
+      menuValues(dd).forEach((el) => el.classList.remove('on'));
+      menuFields(dd).forEach((el) => { el.value = ''; });
+    } else {
+      entry.classList.toggle('on');
+    }
+    markDoors(dd);
+    dd.dataset.dirty = '1';
+  }
+
+  // This axis rewritten from what stands ticked, and every other axis in the URL
+  // left as it is — including one written by a move that landed while this menu
+  // was open, because the URL is read now and not when the menu was drawn.
+  function menuQuery(dd) {
+    const axis = dd.dataset.axis;
+    const params = searchNow();
+    params.delete(axis);
+    const lit = litValues(dd);
+    if (dd.dataset.every && lit.length === menuValues(dd).length) {
+      params.append(axis, dd.dataset.every);
+    } else {
+      lit.forEach((el) => params.append(axis, el.dataset.value));
+    }
+    for (const field of menuFields(dd)) {
+      params.delete(field.dataset.param);
+      if (field.value) params.append(field.dataset.param, field.value);
+    }
+    return params;
+  }
+
+  function commit(dd) {
+    delete dd.dataset.dirty;
+    const params = menuQuery(dd);
+    if (dd.closest('#insights-page')) goInPlace(params);
+    else goDash(params);
+  }
+
+  // Capture, and the click stops here: a tick is not the navigation its href
+  // describes, and nothing further up should read it as one.
+  document.addEventListener('click', (event) => {
+    const dd = event.target.closest('details.dd.multi');
+    if (!dd) return;
+    const entry = event.target.closest('.menu [data-value], .menu [data-pick]');
+    if (!entry || !plainClick(event)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    pick(dd, entry);
+  }, true);
+
+  // Typing a bound is a change to the axis like a tick is.
+  document.addEventListener('input', (event) => {
+    const dd = event.target.closest('details.dd.multi');
+    if (dd && event.target.dataset.param) dd.dataset.dirty = '1';
+  });
+
+  // ---------- dashboard view moves ------------------------------------------
+  // The whole view is one fragment: the filter bar and the list. The server
+  // renders both from this URL, so a swap is all an in-place move has to do and
+  // no control is left behind answering for an older view.
+  let dashGen = 0;
+
+  function swapDash(html) {
+    const held = hold(dashPage);
+    dashPage.innerHTML = html;
+    listWrap = $('#list-wrap');
+    list = $('#list');
+    held();
+    restoreCollapsed();
+    revealTarget(false);
+    measure();
+  }
+
+  // Two quick moves are two fetches, and they can land out of order. Only the
+  // newest may write the DOM, so a slow first answer cannot bury a fast second
+  // one and leave the list saying one filter and the URL another.
+  async function dashRelist() {
+    if (!dashPage) return;
+    const gen = ++dashGen;
+    const res = await fetch('/view' + window.location.search, {
+      headers: { accept: 'text/html' },
+      cache: 'no-store',
+    });
+    if (!res.ok || gen !== dashGen) return;
+    const html = await res.text();
+    if (gen !== dashGen) return;
+    swapDash(html);
+  }
+
+  function goDash(params) {
+    // The view already on screen is not a move: pressing what is already
+    // pressed leaves the history where it is.
+    if (sameQuery(params)) return;
+    history.pushState(null, '', queryHref(params));
+    dashRelist();
+    // Each connection carries the filters it opened with, so the stream has to
+    // be asked again under the new ones or it keeps answering for the old.
+    openStream();
+  }
+
+  if (dashPage) {
+    dashPage.addEventListener('click', (event) => {
+      const move = event.target.closest(IN_PLACE);
+      if (!move || !plainClick(event)) return;
+      event.preventDefault();
+      goDash(new URL(move.href, window.location.href).searchParams);
+    });
+    // The search box and the typed length write the same axes the links do. A
+    // form inside a deferred menu has no apply of its own: Enter closes the
+    // menu, and closing it is what applies.
+    dashPage.addEventListener('submit', (event) => {
+      const form = event.target.closest('form');
+      if (!form || form.method.toLowerCase() !== 'get') return;
+      event.preventDefault();
+      const dd = form.closest('details.dd.multi');
+      if (dd) { dd.open = false; return; }
+      goDash(formQuery(form));
+    });
+  }
 
   // ---------- settings ------------------------------------------------------
   // A setting is written when I leave the field, and the section it lives in is
@@ -770,34 +1022,12 @@
     if (!res.ok || gen !== relistGen) return;
     const html = await res.text();
     if (gen !== relistGen) return;
-    const held = holdInteraction();
+    const held = hold(insightsPage);
     insightsPage.innerHTML = html;
     held();
     setInsightsBusy(insightsBusy);
     measureInsights();
     mountChart();
-  }
-
-  // A swap replaces the controls along with the rows, so what the person was
-  // holding when it landed is put back: the menu that stood open, and the field
-  // being typed in with its text and its caret.
-  function holdInteraction() {
-    const open = insightsPage.querySelector('details.dd[open]');
-    const openId = open ? open.id : '';
-    const field = document.activeElement;
-    const typing = field && field.tagName === 'INPUT' && insightsPage.contains(field)
-      ? { name: field.name, value: field.value, at: field.selectionStart }
-      : null;
-    return () => {
-      const again = openId ? document.getElementById(openId) : null;
-      if (again) again.open = true;
-      if (!typing) return;
-      const back = insightsPage.querySelector('input[name="' + typing.name + '"]');
-      if (!back) return;
-      back.value = typing.value;
-      back.focus();
-      back.setSelectionRange(typing.at, typing.at);
-    };
   }
 
   // The button is inside the fragment, so the run it belongs to is what says
@@ -828,22 +1058,6 @@
   }
 
   // ---------- insights time navigation --------------------------------------
-  // A range chip, a clicked week, the way back out of one and the baseline
-  // label are the same kind of move: they change which stretch of time is on
-  // screen, so they change it where it stands rather than reloading the page
-  // under the pointer. The URL still carries the whole state, so each one is a
-  // real link underneath and the query it names is the server's own.
-  const IN_PLACE = 'a[data-range], a[data-scale], #insights-weekbtn, a.cmplabel, a.backnow';
-
-  function searchNow() {
-    return new URL(window.location.href).searchParams;
-  }
-
-  function queryHref(params) {
-    const search = params.toString();
-    return window.location.pathname + (search ? '?' + search : '');
-  }
-
   // Only a dragged window needs building here: every other window is a chip the
   // server rendered, with its own href.
   function withRange(value) {
@@ -851,19 +1065,6 @@
     params.delete('range');
     if (value) params.append('range', value);
     return params;
-  }
-
-  function plainClick(event) {
-    return !(event.metaKey || event.ctrlKey || event.shiftKey || event.altKey ||
-      event.button);
-  }
-
-  // Parameter order is not state, so the same axes in another order is the same
-  // view.
-  function sameQuery(params) {
-    const flat = (p) => [...p.entries()].map(
-      ([key, value]) => key + '=' + value).sort().join('&');
-    return flat(params) === flat(searchNow());
   }
 
   function goInPlace(params) {
@@ -884,8 +1085,23 @@
       if (pct) { if (chart) chart.toggle(pct); return; }
       const move = event.target.closest(IN_PLACE);
       if (!move || !plainClick(event)) return;
+      // A repository is the subject of this page, not an axis on it: the page
+      // element names the one being drawn, so changing it is a page load.
+      if (move.closest('#insights-repo-combo')) return;
       event.preventDefault();
       goInPlace(new URL(move.href, window.location.href).searchParams);
+    });
+    // The search box and the typed length write the same axes the links do. A
+    // form inside a deferred menu has no apply of its own: Enter closes the
+    // menu, and closing it is what applies.
+    insightsPage.addEventListener('submit', (event) => {
+      const form = event.target.closest('form');
+      if (!form || form.method.toLowerCase() !== 'get') return;
+      if (form.matches('#rangeform, #insights-repo-combo')) return;
+      event.preventDefault();
+      const dd = form.closest('details.dd.multi');
+      if (dd) { dd.open = false; return; }
+      goInPlace(formQuery(form));
     });
     // The date inputs write the same window a drag does. Without a script the
     // form submits `rf`/`rt` and the server reads them; with one, the window
@@ -948,8 +1164,12 @@
         form.submit();
       }
     });
-    window.addEventListener('popstate', () => insightsRelist(true));
   }
+
+  window.addEventListener('popstate', () => {
+    if (dashPage) { dashRelist(); openStream(); }
+    if (insightsPage) insightsRelist(true);
+  });
 
   // ---------- insights chart ------------------------------------------------
   // The weekly distribution of reviewer waits, drawn with the vendored uPlot.
@@ -1509,25 +1729,22 @@
   // After the refresh I pressed: anything left unread turns the door on in
   // place. A quiet refresh, or a view already behind the door, changes nothing.
   async function autoUnread() {
-    if (!listWrap) return;
+    if (!dashPage) return;
     const params = new URLSearchParams(window.location.search);
     if (params.get('unread')) { syncDoor(); return; }
     params.append('unread', '1');
-    const res = await fetch('/list?' + params, {
+    const res = await fetch('/view?' + params, {
       headers: { accept: 'text/html' },
       cache: 'no-store',
     });
     if (!res.ok) return;
     const html = await res.text();
+    // Nothing left unread behind the door, so nothing to turn on.
     if (!html.includes('is-unread')) return;
     history.pushState(null, '', window.location.pathname + '?' + params);
-    listWrap.innerHTML = html;
-    list = $('#list');
-    restoreCollapsed();
-    measure();
-    const door = $('#unread-door');
-    if (door) door.setAttribute('aria-pressed', 'true');
-    setDoorCount(html.split('class="row is-unread"').length - 1);
+    // The door and its count are in the fragment, so the swap draws them.
+    swapDash(html);
+    openStream();
   }
 
   function onRefreshMessage(msg) {
@@ -1654,31 +1871,42 @@
     if (event.persisted) window.location.reload();
   });
 
-  const source = new EventSource('/events' + window.location.search);
+  // Each connection carries the filters that were in the URL when it opened,
+  // and the server answers "does this row still belong here" under them. A view
+  // that moves in place therefore needs a new connection, not the old one.
+  let source = null;
 
-  // EventSource reconnects on its own with no memory of the gap; re-read both
-  // fragments and reset button state.
-  let opened = false;
-  source.addEventListener('open', () => {
-    if (!opened) { opened = true; return; }
-    liveScopes.clear();
-    setRefreshBusy(false);
-    setInsightsBusy(false);
-    relist();
-    insightsRelist(true);
-    liveEnd();
-  });
-  source.addEventListener('item', (event) => {
-    try { onItemMessage(JSON.parse(event.data)); } catch (err) { /* malformed frame */ }
-  });
-  source.addEventListener('refresh', (event) => {
-    try { onRefreshMessage(JSON.parse(event.data)); } catch (err) { /* malformed frame */ }
-  });
-  // Server sends this when it dropped a message for this connection; nothing
-  // later corrects it. Settings draws no items, so only its data section can
-  // have gone stale, and redrawing that keeps the page where it is.
-  source.addEventListener('stale', () => {
-    if (settingsPage) { refreshSection('data'); return; }
-    window.location.reload();
-  });
+  function openStream() {
+    if (source) source.close();
+    const stream = new EventSource('/events' + window.location.search);
+    source = stream;
+    // EventSource reconnects on its own with no memory of the gap; re-read both
+    // fragments and reset button state. Its own first open is that connection
+    // opening, not a reconnection.
+    let opened = false;
+    stream.addEventListener('open', () => {
+      if (!opened) { opened = true; return; }
+      liveScopes.clear();
+      setRefreshBusy(false);
+      setInsightsBusy(false);
+      relist();
+      insightsRelist(true);
+      liveEnd();
+    });
+    stream.addEventListener('item', (event) => {
+      try { onItemMessage(JSON.parse(event.data)); } catch (err) { /* malformed frame */ }
+    });
+    stream.addEventListener('refresh', (event) => {
+      try { onRefreshMessage(JSON.parse(event.data)); } catch (err) { /* malformed frame */ }
+    });
+    // Server sends this when it dropped a message for this connection; nothing
+    // later corrects it. Settings draws no items, so only its data section can
+    // have gone stale, and redrawing that keeps the page where it is.
+    stream.addEventListener('stale', () => {
+      if (settingsPage) { refreshSection('data'); return; }
+      window.location.reload();
+    });
+  }
+
+  openStream();
 })();

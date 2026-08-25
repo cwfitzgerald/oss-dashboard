@@ -13,9 +13,5 @@
     </div>
   </form>
 
-  {% include "partials/filters.html" %}
-
-  {# Replaced wholesale when the stream reopens, so the wrapper is what the
-     browser holds on to and the fragment inside it is the server's answer. #}
-  <div id="list-wrap">{% include "partials/list.html" %}</div>
+  <div id="dash-page">{% include "partials/dash_view.html" %}</div>
 {% endblock %}

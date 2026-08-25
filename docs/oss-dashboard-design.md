@@ -116,6 +116,8 @@ Filters are GitHub-style dropdown selectors in a bar above the list. Axes combin
 
 The active filter set is encoded in the URL and is entirely optional; a bare URL means defaults. Filters are not persisted anywhere else, so a bookmark is how I keep one. The repository half of a row's reference is a link that toggles the Repository filter to that repository; the number half stays plain.
 
+An axis that holds several values at once applies when its menu closes, not on each tick: ticks accumulate in the open menu so a selection over several values costs one move. Escape closes a menu without applying it; every other way out applies. An axis that holds one value applies on the click. Changing any filter replaces the filter bar and the list in place and never reloads the page; the URL still carries the whole state, and every choice is a real link a browser with no script follows one value at a time.
+
 ## Unread
 
 An item is **unread** when GitHub activity by someone else was observed after my last read of it; a newly tracked item is unread until its first read. Reading is an act of mine, appended to the event log like every other: opening the item reads it, pressing the token on its row reads it, and marking it done reads it — snoozes, reminders, and priority changes do not. The modal offers **Keep unread**, which closes the modal and stands the item unread again.
