@@ -33,9 +33,16 @@
   <details id="f-waiting" class="dd">
     <summary class="btn">Waiting &gt;{% if view.waiting_longer_than %} <span class="badge">1</span>{% endif %} <span class="caret"></span></summary>
     <div class="menu">
-      {% for label in INSIGHTS_WAITING_THRESHOLDS %}
-      <a class="mi{% if view.waiting_longer_than == INSIGHTS_WAITING_THRESHOLDS[label] %} on{% endif %}" href="?{{ insights_set_query(view, 'waiting', label) }}">{{ label }}</a>
+      {# The configured tiers, spelled the way this page's clock spells them. #}
+      {% for tier in wait_tiers %}
+      <a class="mi{% if view.waiting_longer_than == tier.threshold %} on{% endif %}" href="?{{ insights_set_query(view, 'waiting', length_text(tier.threshold)) }}">{{ format_days(tier.threshold) }}</a>
       {% endfor %}
+      <form class="mi-form" method="get">
+        {{ insights_hidden_inputs(view, ('waiting',)) }}
+        <label>Longer than</label>
+        <input type="text" name="waiting" value="{{ length_text(view.waiting_longer_than) if view.waiting_longer_than else '' }}" placeholder="10d" pattern="{{ LENGTH_PATTERN }}" title="A whole number and one of m, h, d, w, y — 2h, 10d, 3w" aria-label="Waiting longer than">
+        <button class="btn" type="submit">Apply</button>
+      </form>
       <a class="mi quiet" href="?{{ insights_set_query(view, 'waiting', none) }}">Any</a>
     </div>
   </details>

@@ -43,6 +43,6 @@
   {% if pr.state == PrState.MERGED or pr.state == PrState.CLOSED %}
   <button class="wclock" type="button" data-action="wait-history" data-pr="{{ pr.number }}" title="Where did the time go?">{{ format_days(row.clock) }}</button>
   {% else %}
-  <button class="wclock {{ insights_wait_tier(row.clock, waiting.waiting_for) }}" type="button" data-action="wait-history" data-pr="{{ pr.number }}" title="Where did the time go?">{{ format_days(row.clock) }}</button>
+  <button class="wclock" style="{{ insights_wait_style(row.clock, waiting.waiting_for, wait_tiers) }}" type="button" data-action="wait-history" data-pr="{{ pr.number }}" title="Where did the time go?">{{ format_days(row.clock) }}</button>
   {% endif %}
 </div>

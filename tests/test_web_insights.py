@@ -23,7 +23,7 @@ import pytest
 from starlette.datastructures import QueryParams
 
 from oss_dashboard.bus import Bus
-from oss_dashboard.config import Config
+from oss_dashboard.config import DEFAULT_INSIGHTS_TIERS, Config
 from oss_dashboard.events import RepoKind
 from oss_dashboard.insights.engine import (
     PERCENTILES,
@@ -44,6 +44,7 @@ from oss_dashboard.insights.store import InsightsStore
 from oss_dashboard.service import Service
 from oss_dashboard.store import Store
 from oss_dashboard.web import create_app
+from oss_dashboard.web.display import wait_style
 from oss_dashboard.web.insights_urlstate import (
     DEFAULT_PERCENTILES,
     INSIGHTS_RANGE_WINDOWS,
@@ -266,9 +267,19 @@ def rows_of(page: str) -> list[str]:
     return re.findall(r'<div class="row" data-number="(\d+)"', body)
 
 
+#: The shipped tiers under the names these tests call them by, and "" for the
+#: clock no tier colours.
+CLOCK_STYLES = {
+    "": "",
+    "warn": wait_style(timedelta(days=3), DEFAULT_INSIGHTS_TIERS),
+    "bad": wait_style(timedelta(days=21), DEFAULT_INSIGHTS_TIERS),
+}
+
+
 def clocked(area: str, tier: str, text: str) -> bool:
-    """Whether a clock button in `area` wears `tier` and reads `text`."""
-    wanted = rf'<button class="wclock {tier}"[^>]*>{re.escape(text)}</button>'
+    """Whether a clock button in `area` reads `text` in `tier`'s colour."""
+    style = re.escape(CLOCK_STYLES[tier])
+    wanted = rf'<button class="wclock" style="{style}"[^>]*>{re.escape(text)}</button>'
     return bool(re.search(wanted, area))
 
 
@@ -362,6 +373,7 @@ def test_the_default_view_encodes_to_an_empty_query() -> None:
         "state=merged&for=reviewer",
         "waiting=1d",
         "waiting=1m",
+        "waiting=36h",
         "author=write",
         "author=nowrite",
         "author=write&author=nowrite",
@@ -392,7 +404,7 @@ def test_parsing_and_encoding_are_inverses(query: str) -> None:
 
 def test_junk_is_dropped_rather_than_raising() -> None:
     view = parse(
-        "state=sideways&for=nobody&waiting=3y&author=perhaps&rule=vibes"
+        "state=sideways&for=nobody&waiting=3f&author=perhaps&rule=vibes"
         "&sort=alphabetical&cmp=not-a-date&week=2026-13-99&range=last-year"
         "&pct=42&pct=nine&scale=logarithmic"
     )
@@ -404,7 +416,7 @@ def test_a_repeated_single_valued_axis_takes_the_first_value_it_can_read() -> No
     """A threshold and a scalar read the same way: the first value written, and
     junk there is junk rather than a reason to read the next one."""
     assert parse("waiting=1d&waiting=1w").waiting_longer_than == timedelta(days=1)
-    assert parse("waiting=3y&waiting=1d").waiting_longer_than is None
+    assert parse("waiting=3f&waiting=1d").waiting_longer_than is None
     assert parse("waiting=&waiting=1w").waiting_longer_than == timedelta(weeks=1)
     assert parse("sort=newest&sort=oldest").sort is InsightsSort.NEWEST
     assert parse("rule=reviews&rule=write").rule is Rule.REVIEWS
@@ -753,10 +765,10 @@ INSANE_QUERIES: tuple[str, ...] = (
     "for=",
     "for=reviewer&for=author",
     "for=reviewer&for=nobody",
-    "waiting=3y",
+    "waiting=3f",
     "waiting=",
-    "waiting=3y&waiting=1d",
-    "waiting=1d&waiting=3y",
+    "waiting=3f&waiting=1d",
+    "waiting=1d&waiting=3f",
     "author=perhaps",
     "author=",
     "author=write&author=perhaps",
@@ -792,7 +804,7 @@ INSANE_QUERIES: tuple[str, ...] = (
     "pct=99999999999999999999",
     "pct=25&pct=nine",
     # Every axis junk at once, which is what a truly stale bookmark looks like.
-    "repo=nobody%2Fnothing&state=sideways&for=nobody&waiting=3y&author=perhaps"
+    "repo=nobody%2Fnothing&state=sideways&for=nobody&waiting=3f&author=perhaps"
     "&assignee=&approved=maybe&q=&rule=vibes&sort=alphabetical&cmp=0001-01-01"
     "&week=9999-12-31&pct=nope",
 )
@@ -1329,7 +1341,7 @@ async def test_only_an_approval_with_write_access_counts_as_approved(
         ("for=author", ["3"]),
         ("waiting=1d&for=any", ["1", "2", "3"]),
         ("waiting=1w", ["1", "2"]),
-        ("waiting=1m", []),
+        ("waiting=30d", []),
         ("author=write", ["2"]),
         ("author=nowrite&for=any", ["1", "3"]),
         ("assignee=cwfitzgerald", ["2"]),
@@ -2569,7 +2581,7 @@ async def test_a_snapshot_judges_ready_and_draft_at_the_entrys_moment(
         ("state=closed&state=merged", ["20", "29", "21"]),
         ("state=all&for=reviewer", ["26", "28", "25", "20", "29", "24", "21"]),
         ("for=author", ["23"]),
-        ("waiting=1m", ["26"]),
+        ("waiting=30d", ["26"]),
         ("waiting=1w&for=any", ["26", "28", "25", "24", "23"]),
         ("author=write", ["24"]),
         ("author=nowrite&for=any", ["26", "28", "25", "23"]),
@@ -2794,7 +2806,7 @@ def panel_phases(panel: str) -> list[tuple[str, str]]:
     """Each phase block, newest first: the phase it names and its own length."""
     return re.findall(
         r'<div class="phase (\w+)[^"]*"[^>]*>\s*<div class="head">\s*'
-        r'<span class="dur[^"]*">([^<]*)</span>',
+        r'<span class="dur"[^>]*>([^<]*)</span>',
         panel,
     )
 
@@ -2808,7 +2820,7 @@ async def test_the_clock_is_the_control_that_opens_the_panel(web: Harness) -> No
     async with client(web) as http:
         body = list_area((await http.get("/insights?state=all&for=any")).text)
     opens = re.findall(
-        r'<button class="wclock[^"]*" type="button" data-action="wait-history"'
+        r'<button class="wclock"[^>]*data-action="wait-history"'
         r' data-pr="(\d+)"[^>]*>([^<]*)</button>',
         body,
     )
@@ -2841,7 +2853,7 @@ async def test_the_panel_accounts_for_every_state_a_pull_request_reaches(
     assert panel_phases(waiting) == [("reviewer", "24d")]
     assert '<div class="phase reviewer running"' in waiting
     assert '<span class="live">running</span>' in waiting
-    assert '<span class="dur bad">24d</span>' in waiting
+    assert f'<span class="dur" style="{CLOCK_STYLES["bad"]}">24d</span>' in waiting
 
     # A draft waits for no one and runs no clock, so the two sides are dashes.
     assert "waiting for <b>nobody</b> · draft since Jul 26, 2026, 12:00" in draft
@@ -2850,7 +2862,7 @@ async def test_the_panel_accounts_for_every_state_a_pull_request_reaches(
     assert "<span>draft <b>24d</b></span>" in draft
     assert panel_phases(draft) == [("draft", "24d")]
     assert '<div class="phase draft running"' in draft
-    assert '<span class="dur ">24d</span>' in draft
+    assert '<span class="dur" style="">24d</span>' in draft
 
     # Closed: both reviewer waits are kept and add up to the headline. The
     # newest block holds the close, and the bar stops there, so it has no length.
@@ -2868,7 +2880,7 @@ async def test_the_panel_accounts_for_every_state_a_pull_request_reaches(
         ("reviewer", "2d"),
     ]
     assert "closed it" in closed
-    assert '<span class="dur ">8d</span>' in closed
+    assert '<span class="dur" style="">8d</span>' in closed
     assert "running" not in closed
 
     assert "waiting for <b>nobody</b>" in merged

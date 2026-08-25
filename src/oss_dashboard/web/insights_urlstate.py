@@ -20,13 +20,13 @@ from urllib.parse import urlencode
 
 from ..insights.engine import PERCENTILES, Side, week_start
 from ..insights.models import Rule
+from ..lengths import length_text, parse_length
 
 __all__ = [
     "DEFAULT_PERCENTILES",
     "INSIGHTS_PARAM_NAMES",
     "INSIGHTS_RANGE_WINDOWS",
     "INSIGHTS_STATES",
-    "INSIGHTS_WAITING_THRESHOLDS",
     "RANGE_SEPARATOR",
     "SHORTCUTS",
     "UNASSIGNED",
@@ -101,14 +101,6 @@ def _default_waiting_for(states: frozenset[StateFilter]) -> frozenset[Side]:
     to no constraint, because closed and merged PRs wait on nobody.
     """
     return _DEFAULT_WAITING_FOR if states == _DEFAULT_STATES else frozenset()
-
-#: The "waiting longer than" axis offers exactly these. `1m` is 30 days.
-INSIGHTS_WAITING_THRESHOLDS: dict[str, timedelta] = {
-    "1d": timedelta(days=1),
-    "3d": timedelta(days=3),
-    "1w": timedelta(weeks=1),
-    "1m": timedelta(days=30),
-}
 
 #: The Assignee axis value for "nobody shepherds this". A GitHub login may not
 #: hold a `*`, so this can never be read as one.
@@ -322,12 +314,15 @@ def parse_insights_view(params) -> InsightsView:
     """
     get = params.getlist
 
+    # A length, not one of a fixed set of labels: the menu offers the configured
+    # tiers, and anything else here is a length I typed.
     wanted_threshold = _first(get("waiting"))
-    threshold = (
-        INSIGHTS_WAITING_THRESHOLDS.get(wanted_threshold)
-        if wanted_threshold is not None
-        else None
-    )
+    try:
+        threshold = (
+            parse_length(wanted_threshold) if wanted_threshold is not None else None
+        )
+    except ValueError:
+        threshold = None
 
     repo = _first(get("repo"))
     title = _first(get("q"))
@@ -399,13 +394,6 @@ def insights_range_window(
 # --- encoding -----------------------------------------------------------------
 
 
-def _threshold_label(delta: timedelta) -> str | None:
-    for label, threshold in INSIGHTS_WAITING_THRESHOLDS.items():
-        if threshold == delta:
-            return label
-    return None
-
-
 def _week_value(moment: datetime) -> str:
     return f"{moment.astimezone(timezone.utc):%Y-%m-%d}"
 
@@ -428,9 +416,7 @@ def insights_to_params(view: InsightsView) -> list[tuple[str, str]]:
         else:
             out.extend(("for", s.value) for s in Side if s in view.waiting_for)
     if view.waiting_longer_than is not None:
-        label = _threshold_label(view.waiting_longer_than)
-        if label is not None:
-            out.append(("waiting", label))
+        out.append(("waiting", length_text(view.waiting_longer_than)))
     out.extend(("author", w.value) for w in WriteFilter if w in view.author_access)
     out.extend(("assignee", login) for login in sorted(view.assignees))
     if view.approved:

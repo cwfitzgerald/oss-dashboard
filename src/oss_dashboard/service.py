@@ -18,10 +18,13 @@ from typing import NamedTuple
 
 from .bus import Bus, Message
 from .config import (
+    DEFAULT_DASHBOARD_TIERS,
+    DEFAULT_INSIGHTS_TIERS,
     DEFAULT_PRIORITY_SCHEME,
     Config,
     ConfigError,
     PriorityScheme,
+    WaitTier,
 )
 from .evaluate import (
     Projection,
@@ -56,7 +59,6 @@ __all__ = [
     "TOPIC_ITEM",
     "TOPIC_REFRESH",
     "TOPIC_STALE",
-    "WAITING_THRESHOLDS",
     "Filters",
     "GroupKey",
     "ItemGroup",
@@ -92,13 +94,6 @@ TODO_REPOSITORY_LABEL = "TODO"
 #: while nothing was running is noticed on the next boot. Beside the log, not in
 #: it: the log holds what happened to items, this holds what the tool last read.
 REPO_KINDS_KEY = "config:repo_kinds"
-
-#: The "waiting longer than" filter offers exactly these.
-WAITING_THRESHOLDS: dict[str, timedelta] = {
-    "1d": timedelta(days=1),
-    "3d": timedelta(days=3),
-    "1w": timedelta(weeks=1),
-}
 
 
 class SnoozeFilter(StrEnum):
@@ -230,6 +225,22 @@ class Service:
             return self._config.snooze_presets
         except ConfigError:
             return DEFAULT_SNOOZE_PRESETS
+
+    @property
+    def wait_tiers(self) -> tuple[WaitTier, ...]:
+        """The dashboard clock's tiers, or the shipped ones when the file cannot be read."""
+        try:
+            return self._config.wait_tiers
+        except ConfigError:
+            return DEFAULT_DASHBOARD_TIERS
+
+    @property
+    def insights_wait_tiers(self) -> tuple[WaitTier, ...]:
+        """The insights clock's tiers, or the shipped ones when the file cannot be read."""
+        try:
+            return self._config.insights_wait_tiers
+        except ConfigError:
+            return DEFAULT_INSIGHTS_TIERS
 
     def reload_config(self, config: Config) -> None:
         """Swap in a re-read configuration. Projections re-derive on next read.

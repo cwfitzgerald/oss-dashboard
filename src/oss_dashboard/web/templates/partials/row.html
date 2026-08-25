@@ -28,7 +28,7 @@
       {% if item.review_decision == ReviewDecision.APPROVED %}<span class="sep">·</span><span class="approved">approved</span>{% elif item.review_decision == ReviewDecision.CHANGES_REQUESTED %}<span class="sep">·</span><span class="changes">changes requested</span>{% endif %}
     </div>
   </div>
-  {% if waited is not none %}<span class="wait {{ waiting_tier(waited) }}">{{ format_waiting(waited) }}</span>{% endif %}
+  {% if waited is not none %}<span class="wait" style="{{ wait_style(waited, wait_tiers) }}">{{ format_waiting(waited) }}</span>{% endif %}
   <div class="side">
     <details class="dd up">
       <summary class="prio" style="{{ priority_style(level) }}" title="Priority: {{ level.name }}" aria-label="Priority"><span class="dot"></span>{{ level.name }}<span class="caret"></span></summary>

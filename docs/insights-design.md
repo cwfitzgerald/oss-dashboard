@@ -59,7 +59,7 @@ Filters follow the dashboard's grammar — dropdown selectors, axes AND, values 
 - **State** — ready (default) / draft / closed / merged / all.
 - **Waiting for** — exactly one of reviewer / author / any. Defaults to reviewer while State sits on ready alone, so a bare URL opens on what the project owes; any other State choice defaults it to any, because closed and merged PRs wait on nobody. A choice written in the URL always stands.
 - **Approved** — only PRs wearing the badge.
-- **Waiting longer than** — 1d / 3d / 1w / 1m; reads the current wait, which closed and merged rows do not have.
+- **Waiting longer than** — the insights tier thresholds configured in Settings, or a length I type; reads the current wait, which closed and merged rows do not have.
 - **Author** — has write access / does not.
 - **Assignee** — a specific user / unassigned / any; the dropdown offers whoever is assigned now, in snapshots too.
 - **Search** — substring, not fuzzy, over title, author login, assignee logins, and number.

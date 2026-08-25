@@ -111,7 +111,7 @@ Filters are GitHub-style dropdown selectors in a bar above the list. Axes combin
 - **Repo kind** — any repo kind.
 - **Item type** — any item type.
 - **Attention reason** — any attention reason.
-- **Waiting longer than** — 1d / 3d / 1w. These three values are fixed and are not configurable.
+- **Waiting longer than** — the dashboard's configured tier thresholds, or a length I type (see Wait clock tiers). The URL carries the length itself, so a value no longer offered as a chip still selects.
 - **Search** — substring, not fuzzy, over the title, a TODO's text, the repository name, the number, and the author login.
 
 The active filter set is encoded in the URL and is entirely optional; a bare URL means defaults. Filters are not persisted anywhere else, so a bookmark is how I keep one. The repository half of a row's reference is a link that toggles the Repository filter to that repository; the number half stays plain.
@@ -148,7 +148,7 @@ On the item itself it should show the time someone has been waiting on me, and e
 
 ## Settings
 
-The settings page is a pragmatic screen with all the customization points. This is where theme selection goes: light, dark, or follow-system, using GitHub's palettes. There are no other theming options. It also holds the default wake time, which is the time a named-day preset uses in the snooze menu and in the remind menu alike, and the window the Log page collapses entries within. The settings are backed by a TOML file, and everything on this screen is also editable there by hand. The file must be robust to human editing even when the UI changes: unknown keys and comments survive a round trip, missing keys fall back to defaults, and the file carries a schema version with migrations. Round-tripping comments rules out `tomllib`, which cannot write at all — use a format-preserving library.
+The settings page is a pragmatic screen with all the customization points. This is where theme selection goes: light, dark, or follow-system, using GitHub's palettes. The only other colour choice is a wait clock tier's colour (see Wait clock tiers). It also holds the default wake time, which is the time a named-day preset uses in the snooze menu and in the remind menu alike, and the window the Log page collapses entries within. The settings are backed by a TOML file, and everything on this screen is also editable there by hand. The file must be robust to human editing even when the UI changes: unknown keys and comments survive a round trip, missing keys fall back to defaults, and the file carries a schema version with migrations. Round-tripping comments rules out `tomllib`, which cannot write at all — use a format-preserving library.
 
 Anything the UI writes goes through the same path as a hand edit, so a settings change never reformats the file or drops a comment I left.
 
@@ -186,6 +186,14 @@ A named-day preset with no time uses the configured default wake time. "Next Fri
 A preset resolves to an absolute instant at the moment I pick it, in either menu, and that instant is what gets stored. Presets are never re-resolved later, so editing or removing a preset does not move anything already asleep.
 
 Both menus also always offer picking an explicit date and time, which is not a preset and is not configurable away. Both refuse a time that is not in the future, a preset and an explicit date-time alike.
+
+### Wait clock tiers
+
+Two configured lists of tiers, one for the dashboard's waiting clock and one for the insights list's wait clock. They are separate because the two clocks measure different things: how long someone has waited on me, and how long a project has left a pull request. Each tier is a threshold and a single colour, and the list is held in ascending threshold order. A clock takes the colour of the highest tier whose threshold it has reached, and reads muted below the lowest. The colour is derived per theme the way a priority level's colour is (see Priority levels).
+
+The "waiting longer than" filter on each page offers exactly that page's thresholds, each written the way that page writes a clock, and one more slot where I type a length. A typed length is a whole number and one of `m`, `h`, `d`, `w`, `y` — `2h`, `10d`, `3w` — on both pages alike; there is no month unit. An empty tier list colours no clock and leaves that filter with the typed slot and Any alone.
+
+The shipped dashboard list is 3d and 1w. The shipped insights list is 3d and 21d. The settings screen edits both: add, remove, change a threshold, recolor.
 
 ### Data management
 

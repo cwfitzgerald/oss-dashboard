@@ -20,6 +20,7 @@ import tomlkit
 from tomlkit import TOMLDocument
 
 from .events import RepoKind
+from .lengths import length_text, parse_length
 from .snooze import (
     DEFAULT_SNOOZE_PRESETS,
     DEFAULT_WAKE_TIME,
@@ -33,7 +34,9 @@ __all__ = [
     "CONFIG_FILENAME",
     "DATABASE_FILENAME",
     "DEFAULT_HOST",
+    "DEFAULT_DASHBOARD_TIERS",
     "DEFAULT_INSIGHTS_RATE_LIMIT_FLOOR",
+    "DEFAULT_INSIGHTS_TIERS",
     "DEFAULT_LOG_CLUSTER_WINDOW",
     "DEFAULT_PORT",
     "DEFAULT_PRIORITY_ID",
@@ -48,6 +51,7 @@ __all__ = [
     "PriorityScheme",
     "RepositoryConfig",
     "Theme",
+    "WaitTier",
     "colour_or",
     "config_path",
     "data_dir",
@@ -58,7 +62,7 @@ __all__ = [
     "slug_for_level",
 ]
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 CONFIG_FILENAME = "config.toml"
 DATABASE_FILENAME = "data.db"
 DEFAULT_HOST = "127.0.0.1"
@@ -324,6 +328,55 @@ def _default_insights_table() -> Any:
     return table
 
 
+# --- wait clock tiers --------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class WaitTier:
+    """One step of a wait clock's colouring.
+
+    A clock that has reached `threshold` takes `color`, and the highest tier it
+    has reached is the one it takes. Below the lowest it reads muted.
+    """
+
+    threshold: timedelta
+    color: str
+
+
+#: The shipped dashboard tiers: the two the clock has always drawn, at the two
+#: lengths it has always drawn them. Primer mid-tones, like the priority levels,
+#: because those are the ones that survive the mix in both themes.
+DEFAULT_DASHBOARD_TIERS: tuple[WaitTier, ...] = (
+    WaitTier(timedelta(days=3), "#9a6700"),
+    WaitTier(timedelta(weeks=1), "#cf222e"),
+)
+
+#: The shipped insights tiers. Longer than the dashboard's, because a project
+#: leaving a pull request three weeks is not the same as someone waiting on me
+#: for one.
+DEFAULT_INSIGHTS_TIERS: tuple[WaitTier, ...] = (
+    WaitTier(timedelta(days=3), "#9a6700"),
+    WaitTier(timedelta(days=21), "#cf222e"),
+)
+
+
+def _tiers_aot(tiers: Sequence[WaitTier]) -> Any:
+    aot = tomlkit.aot()
+    for tier in tiers:
+        entry = tomlkit.table()
+        entry["threshold"] = length_text(tier.threshold)
+        entry["color"] = tier.color
+        aot.append(entry)
+    return aot
+
+
+def _default_wait_tiers_table() -> Any:
+    table = tomlkit.table()
+    table["dashboard"] = _tiers_aot(DEFAULT_DASHBOARD_TIERS)
+    table["insights"] = _tiers_aot(DEFAULT_INSIGHTS_TIERS)
+    return table
+
+
 # --- configuration -----------------------------------------------------------
 
 
@@ -403,6 +456,7 @@ class Config:
         doc["priorities"] = _default_priorities_table()
         doc["log"] = _default_log_table()
         doc["insights"] = _default_insights_table()
+        doc["wait_tiers"] = _default_wait_tiers_table()
         doc.add(tomlkit.nl())
         doc["repositories"] = tomlkit.aot()
         return doc
@@ -467,7 +521,8 @@ class Config:
         Version 2 introduced configured priority levels. Version 3 introduced
         the Log page's cluster window. Both only write their section out, to put
         it in front of anyone editing the file by hand. Version 4 folds each
-        level's `fg`/`bg` pair into one `color`.
+        level's `fg`/`bg` pair into one `color`. Version 5 writes out the wait
+        clock tiers, which the two clocks and the two filters read.
 
         None of them touches the event log: the shipped priority identifiers are
         the ones the log already stores, and the rest is display.
@@ -487,6 +542,8 @@ class Config:
             self._doc["log"] = _default_log_table()
         if current < 4:
             self._fold_level_colours()
+        if current < 5 and self._doc.get("wait_tiers") is None:
+            self._doc["wait_tiers"] = _default_wait_tiers_table()
         self._doc["schema_version"] = SCHEMA_VERSION
         return True
 
@@ -636,6 +693,73 @@ class Config:
         if value < 0:
             raise ConfigError("insights.rate_limit_floor cannot be negative")
         self._table("insights")["rate_limit_floor"] = value
+
+    # -- wait clock tiers -----------------------------------------------------
+
+    @property
+    def wait_tiers(self) -> tuple[WaitTier, ...]:
+        """The dashboard's tiers, lowest threshold first."""
+        return self._wait_tiers("dashboard", DEFAULT_DASHBOARD_TIERS)
+
+    @property
+    def insights_wait_tiers(self) -> tuple[WaitTier, ...]:
+        """The insights list's tiers, lowest threshold first."""
+        return self._wait_tiers("insights", DEFAULT_INSIGHTS_TIERS)
+
+    def _wait_tiers(
+        self, key: str, fallback: tuple[WaitTier, ...]
+    ) -> tuple[WaitTier, ...]:
+        """The tiers under `key`, or the shipped ones when the key is absent.
+
+        An absent key and an empty list are different answers: a file that says
+        nothing gets the shipped tiers, and a file that says `[]` gets no
+        colouring, which is a thing to ask for.
+        """
+        section = self._doc.get("wait_tiers")
+        if section is None or key not in section:
+            return fallback
+        out: list[WaitTier] = []
+        for raw in section[key] or []:
+            try:
+                threshold = str(raw.get("threshold", "")).strip()
+                colour = str(raw.get("color", "")).strip()
+            except AttributeError as exc:
+                raise ConfigError(
+                    f"wait_tiers.{key} entry must be a table with a threshold "
+                    f"and a color; got {raw!r}"
+                ) from exc
+            try:
+                delta = parse_length(threshold)
+            except ValueError as exc:
+                raise ConfigError(f"wait_tiers.{key}: {exc}") from exc
+            out.append(WaitTier(threshold=delta, color=colour))
+        return tuple(sorted(out, key=lambda tier: tier.threshold))
+
+    def set_wait_tiers(self, tiers: Sequence[WaitTier]) -> None:
+        """Rewrite the dashboard's tier list."""
+        self._set_wait_tiers("dashboard", tiers)
+
+    def set_insights_wait_tiers(self, tiers: Sequence[WaitTier]) -> None:
+        """Rewrite the insights list's tier list."""
+        self._set_wait_tiers("insights", tiers)
+
+    def _set_wait_tiers(self, key: str, tiers: Sequence[WaitTier]) -> None:
+        ordered = sorted(tiers, key=lambda tier: tier.threshold)
+        seen: set[timedelta] = set()
+        for tier in ordered:
+            if tier.threshold in seen:
+                raise ConfigError(
+                    f"two tiers at {length_text(tier.threshold)}: a clock can "
+                    f"only take one colour there"
+                )
+            seen.add(tier.threshold)
+        self._invalidate()
+        section = self._doc.get("wait_tiers")
+        if section is None:
+            section = tomlkit.table()
+            self._doc.add(tomlkit.nl())
+            self._doc["wait_tiers"] = section
+        section[key] = _tiers_aot(ordered)
 
     # -- priority levels ------------------------------------------------------
 
@@ -1012,6 +1136,8 @@ class Config:
             ("priorities.bot_logins", lambda: self.bot_logins),
             ("log.cluster_window_minutes", lambda: self.log_cluster_window),
             ("insights.rate_limit_floor", lambda: self.insights_rate_limit_floor),
+            ("wait_tiers.dashboard", lambda: self.wait_tiers),
+            ("wait_tiers.insights", lambda: self.insights_wait_tiers),
             ("repositories", lambda: self.repositories),
         )
         for label, probe in checks:
@@ -1029,6 +1155,22 @@ class Config:
         except ConfigError:
             pass  # already reported above
         problems.extend(self.priority_pointer_problems())
+
+        for label, probe in (
+            ("wait_tiers.dashboard", lambda: self.wait_tiers),
+            ("wait_tiers.insights", lambda: self.insights_wait_tiers),
+        ):
+            try:
+                seen_thresholds: set[timedelta] = set()
+                for tier in probe():
+                    if tier.threshold in seen_thresholds:
+                        problems.append(
+                            f"{label}: two tiers at "
+                            f"{length_text(tier.threshold)}"
+                        )
+                    seen_thresholds.add(tier.threshold)
+            except ConfigError:
+                pass  # already reported above
 
         try:
             defaults = [repo for repo in self.repositories if repo.is_default]

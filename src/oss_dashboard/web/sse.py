@@ -63,6 +63,7 @@ def item_message(
             now,
             presets=service.snooze_presets,
             priorities=priorities,
+            wait_tiers=service.wait_tiers,
         )
         payload["group"] = {
             "key": group.key,

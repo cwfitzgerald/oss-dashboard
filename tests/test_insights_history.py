@@ -8,6 +8,7 @@ from datetime import datetime, timedelta
 from conftest import at
 from test_insights_engine import AUTHOR, snap, tev, trace
 
+from oss_dashboard.config import DEFAULT_INSIGHTS_TIERS
 from oss_dashboard.insights.engine import PhaseKind
 from oss_dashboard.insights.history import wait_history
 from oss_dashboard.insights.models import EventKind, PrSnapshot, PrState, TimelineEvent
@@ -472,13 +473,17 @@ def test_a_reviewer_length_is_coloured_and_the_others_are_not() -> None:
         review(at(days=50)),
     ]
 
-    panel = display.history_panel(history(pr, events, now=at(days=60)), at(days=60))
+    panel = display.history_panel(
+        history(pr, events, now=at(days=60)), at(days=60), DEFAULT_INSIGHTS_TIERS
+    )
+
+    top = display.wait_style(timedelta(days=21), DEFAULT_INSIGHTS_TIERS)
 
     # Newest first: the author wait that runs now, the 25d reviewer wait before
     # it, the 25d draft, and the day before the draft began.
-    assert [(block.kind, block.length, block.tier) for block in panel.blocks] == [
+    assert [(block.kind, block.length, block.style) for block in panel.blocks] == [
         ("author", "10d", ""),
-        ("reviewer", "25d", "bad"),
+        ("reviewer", "25d", top),
         ("draft", "25d", ""),
         ("reviewer", "1d", ""),
     ]

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from urllib.parse import quote
@@ -20,6 +20,7 @@ from ..config import (
     NEUTRAL_FOREGROUND,
     PriorityLevel,
     PriorityScheme,
+    WaitTier,
     is_colour,
 )
 from ..evaluate import Projection
@@ -50,20 +51,16 @@ from .urlstate import View, default_sort, view_query
 
 __all__ = [
     "ICONS",
-    "INSIGHTS_BAD",
     "ActView",
     "BlockView",
     "HistoryPanel",
     "INSIGHTS_STATE_LABELS",
-    "INSIGHTS_WARN",
     "ITEM_TYPE_LABELS",
     "PILL_BACKGROUND_MIX",
     "PILL_BORDER_MIX",
     "PILL_TEXT_MIX",
     "REASON_LABELS",
     "REMINDER_FILTER_LABELS",
-    "WAITING_BAD",
-    "WAITING_WARN",
     "GroupInfo",
     "avatar_url",
     "change_detail",
@@ -92,7 +89,7 @@ __all__ = [
     "icon_for",
     "insights_state_label",
     "insights_states_label",
-    "insights_wait_tier",
+    "insights_wait_style",
     "item_anchor",
     "item_href",
     "item_list_href",
@@ -110,7 +107,7 @@ __all__ = [
     "search_backfill_note",
     "source_class",
     "source_line",
-    "waiting_tier",
+    "wait_style",
     "history_panel",
     "legend_name",
     "utc_date",
@@ -118,12 +115,6 @@ __all__ = [
     "week_label",
     "write_class",
 ]
-
-#: Waiting-clock display tiers, aligned with the "waiting longer than" filter
-#: thresholds so a row's colour agrees with the filter that would select it.
-WAITING_WARN = timedelta(days=3)
-WAITING_BAD = timedelta(weeks=1)
-
 
 # --- durations and timestamps -------------------------------------------------
 
@@ -152,15 +143,38 @@ def format_waiting(delta: timedelta | None) -> str:
     return f"{days // 365}y"
 
 
-def waiting_tier(delta: timedelta | None) -> str:
-    """`""` / `warn` / `bad`, matching the row layout's three clock styles."""
+def _reached(delta: timedelta | None, tiers: Sequence[WaitTier]) -> int:
+    """Which tier a clock has reached, as an index, or -1 for none.
+
+    The list runs lowest threshold first, so the last one it passes is the one
+    it takes.
+    """
     if delta is None:
+        return -1
+    found = -1
+    for index, tier in enumerate(tiers):
+        if delta >= tier.threshold:
+            found = index
+    return found
+
+
+def wait_style(delta: timedelta | None, tiers: Sequence[WaitTier] = ()) -> str:
+    """A clock's colour, inline, and nothing at all below the lowest tier.
+
+    Mixed against the theme's foreground the way a priority pill's text is, so
+    one configured colour reads in light and dark alike. A value that is not a
+    colour draws nothing: this is a style attribute, and a hand-edited config
+    holding `red;position:fixed;…` would otherwise inject arbitrary CSS.
+
+    The highest tier is also the heavier one, which is how the clock has always
+    drawn the far end of the scale.
+    """
+    index = _reached(delta, tiers)
+    if index < 0 or not is_colour(tiers[index].color):
         return ""
-    if delta >= WAITING_BAD:
-        return "bad"
-    if delta >= WAITING_WARN:
-        return "warn"
-    return ""
+    colour = tiers[index].color.strip()
+    style = f"color:color-mix(in srgb,{colour} {PILL_TEXT_MIX}%,var(--fg))"
+    return f"{style};font-weight:500" if index == len(tiers) - 1 else style
 
 
 def format_when(moment: datetime | None) -> str:
@@ -248,11 +262,6 @@ def rate_limit_label(
 # Durations there read in one unit: days, and hours under a day. Formatting
 # only; every waiting rule lives in `insights.engine`.
 
-#: Wait-clock colour tiers, for a PR waiting on a reviewer.
-INSIGHTS_WARN = timedelta(days=3)
-INSIGHTS_BAD = timedelta(days=21)
-
-
 def _js_round(value: float) -> int:
     """`Math.round`: the nearest whole number, ties rounding up."""
     whole = math.floor(value)
@@ -306,19 +315,17 @@ def delta_days(now: float | None, then: float | None) -> tuple[str, str]:
     return "(±0d)", ""
 
 
-def insights_wait_tier(delta: timedelta | None, side: Side | None) -> str:
-    """`""` / `warn` / `bad`.
+def insights_wait_style(
+    delta: timedelta | None, side: Side | None, tiers: Sequence[WaitTier] = ()
+) -> str:
+    """A wait clock's colour on the insights list.
 
     Only a reviewer wait is coloured: a long author wait is not the project's
     neglect.
     """
-    if delta is None or side is not Side.REVIEWER:
+    if side is not Side.REVIEWER:
         return ""
-    if delta >= INSIGHTS_BAD:
-        return "bad"
-    if delta >= INSIGHTS_WARN:
-        return "warn"
-    return ""
+    return wait_style(delta, tiers)
 
 
 # -- the wait history panel ---------------------------------------------------
@@ -425,7 +432,8 @@ class BlockView:
     #: The state's own length, empty for the closed stretch a pull request ends
     #: in: that stretch is over, and the bar stops at the close.
     length: str
-    tier: str
+    #: The length's colour, inline. Only a reviewer length carries one.
+    style: str
     running: bool
     #: The share of the bar this state takes, as a percentage.
     share: float
@@ -491,7 +499,9 @@ def utc_stamp(moment: datetime | None) -> str:
     return f"{utc_date(utc)}, {utc:%H:%M}"
 
 
-def history_panel(history: WaitHistory, now: datetime) -> HistoryPanel:
+def history_panel(
+    history: WaitHistory, now: datetime, tiers: Sequence[WaitTier] = ()
+) -> HistoryPanel:
     """One wait history as the template draws it, stamps and shares included.
 
     The stamps are assigned oldest first and the blocks are drawn newest first,
@@ -518,9 +528,10 @@ def history_panel(history: WaitHistory, now: datetime) -> HistoryPanel:
                 index=index,
                 kind=_block_kind(block),
                 length="" if block.elapsed is None else format_days(block.elapsed),
-                tier=insights_wait_tier(
+                style=insights_wait_style(
                     block.elapsed,
                     Side.REVIEWER if block.kind is PhaseKind.REVIEWER else None,
+                    tiers,
                 ),
                 running=block.running,
                 share=0.0

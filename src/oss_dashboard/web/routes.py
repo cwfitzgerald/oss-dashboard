@@ -33,7 +33,9 @@ from starlette.staticfiles import StaticFiles
 
 from ..bus import Message
 from ..config import (
+    DEFAULT_DASHBOARD_TIERS,
     DEFAULT_INSIGHTS_RATE_LIMIT_FLOOR,
+    DEFAULT_INSIGHTS_TIERS,
     DEFAULT_LOG_CLUSTER_WINDOW,
     DEFAULT_PRIORITY_SCHEME,
     Config,
@@ -41,6 +43,7 @@ from ..config import (
     PriorityLevel,
     RepositoryConfig,
     Theme,
+    WaitTier,
     is_colour,
 )
 from ..erase import erase_dashboard_data, erase_insights_data
@@ -70,6 +73,7 @@ from ..insights.models import (
 )
 from ..insights.store import InsightsStore
 from ..insights.transfer import TransferError, export_repo, import_repo
+from ..lengths import parse_length
 from ..logbook import build_feed
 from ..routing import GitHubRef, RoutingError, RoutingErrorCode, TodoText, route
 from ..runs import (
@@ -234,6 +238,7 @@ def _list_context(request: Request, view: View) -> dict[str, object]:
         "now": now,
         "presets": service.snooze_presets,
         "priorities": _priorities(config),
+        "wait_tiers": service.wait_tiers,
     }
 
 
@@ -290,6 +295,8 @@ async def settings_page(request: Request) -> Response:
         "settings.html",
         {
             "nav": "settings",
+            "dashboard_tiers": service.wait_tiers,
+            "insights_tiers": service.insights_wait_tiers,
             # What each erasure would take, counted rather than guessed, so the
             # section says what it costs and reads as zero once it has run.
             "event_count": store.event_count(),
@@ -1080,6 +1087,7 @@ async def _insights_context(request: Request) -> dict[str, object]:
     empty = _chart_window((), view)
     context: dict[str, object] = {
         "view": view,
+        "wait_tiers": service.insights_wait_tiers,
         "repositories": _repositories(config),
         "repo_suggestions": _repo_suggestions(config, insights_store),
         "repo": repo,
@@ -1195,7 +1203,11 @@ async def start_insights_refresh(request: Request) -> Response:
 
 
 def _read_history(
-    read: _InsightsRead, number: int, view: InsightsView, now: datetime
+    read: _InsightsRead,
+    number: int,
+    view: InsightsView,
+    now: datetime,
+    tiers: Sequence[WaitTier] = (),
 ) -> tuple[dict[str, object] | None, tuple[PrTrace, ...]]:
     """One pull request's wait history, off the loop: pure, no store in reach.
 
@@ -1220,9 +1232,10 @@ def _read_history(
     author_write, assignees = _people(pr, read.permissions)
     return {
         "pr": pr,
+        "wait_tiers": tiers,
         "waiting": waiting_now((trace,), now)[0],
         "history": history,
-        "panel": display.history_panel(history, now),
+        "panel": display.history_panel(history, now, tiers),
         "author_write": author_write,
         "assignees": assignees,
         "week": None
@@ -1248,7 +1261,12 @@ async def insights_history(request: Request) -> Response:
         InsightsStore(service.store), derivations, repo.full_name, view
     )
     context, traces = await run_in_threadpool(
-        _read_history, read, int(raw), view, service.now()
+        _read_history,
+        read,
+        int(raw),
+        view,
+        service.now(),
+        service.insights_wait_tiers,
     )
     if read.traces is None:
         derivations.put(read.key, traces)
@@ -2162,6 +2180,87 @@ async def remove_priority_level(request: Request) -> Response:
     return _settings_redirect(_persist(request))
 
 
+# --- wait clock tiers ---------------------------------------------------------
+# Two lists, one per page, edited the same way. A tier is a threshold and a
+# colour, and nothing else reads it: removing one removes a colour and a chip.
+
+
+def _tier_page(raw: object) -> str:
+    """Which list a form is editing. Anything unknown edits the dashboard's."""
+    return "insights" if str(raw or "").strip() == "insights" else "dashboard"
+
+
+def _tiers_for(config: Config, page: str) -> tuple[WaitTier, ...]:
+    try:
+        return (
+            config.insights_wait_tiers if page == "insights" else config.wait_tiers
+        )
+    except ConfigError:
+        return (
+            DEFAULT_INSIGHTS_TIERS if page == "insights" else DEFAULT_DASHBOARD_TIERS
+        )
+
+
+def _write_tiers(config: Config, page: str, tiers: Sequence[WaitTier]) -> None:
+    if page == "insights":
+        config.set_insights_wait_tiers(tiers)
+    else:
+        config.set_wait_tiers(tiers)
+
+
+async def save_wait_tiers(request: Request) -> Response:
+    """Rewrite one page's tiers: retime and recolour every row at once."""
+    form = await request.form()
+    config = _config(request)
+    page = _tier_page(form.get("page"))
+    try:
+        rewritten = [
+            WaitTier(
+                threshold=parse_length(raw)
+                if (raw := str(form.get(f"threshold_{index}", "")).strip())
+                else tier.threshold,
+                color=_colour(form.get(f"color_{index}"), tier.color),
+            )
+            for index, tier in enumerate(_tiers_for(config, page))
+        ]
+        _write_tiers(config, page, rewritten)
+    except (ConfigError, ValueError) as exc:
+        return _settings_redirect(str(exc))
+    return _settings_redirect(_persist(request))
+
+
+async def add_wait_tier(request: Request) -> Response:
+    form = await request.form()
+    config = _config(request)
+    page = _tier_page(form.get("page"))
+    try:
+        tier = WaitTier(
+            threshold=parse_length(str(form.get("threshold", ""))),
+            color=_colour(form.get("color"), DEFAULT_DASHBOARD_TIERS[0].color),
+        )
+        _write_tiers(config, page, [*_tiers_for(config, page), tier])
+    except (ConfigError, ValueError) as exc:
+        return _settings_redirect(str(exc))
+    return _settings_redirect(_persist(request))
+
+
+async def remove_wait_tier(request: Request) -> Response:
+    """Drop one tier. A clock that reached it takes the tier below instead."""
+    form = await request.form()
+    config = _config(request)
+    page = _tier_page(form.get("page"))
+    tiers = list(_tiers_for(config, page))
+    raw = str(form.get("index", "")).strip()
+    if not raw.isdigit() or int(raw) >= len(tiers):
+        return _settings_redirect("no such wait clock tier")
+    del tiers[int(raw)]
+    try:
+        _write_tiers(config, page, tiers)
+    except (ConfigError, ValueError) as exc:
+        return _settings_redirect(str(exc))
+    return _settings_redirect(_persist(request))
+
+
 # --- data management ----------------------------------------------------------
 # The two erasures, and the only deletion the tool does. These two handlers are
 # the only callers of the erase module: nothing else may reach it, and nothing
@@ -2292,6 +2391,9 @@ def build_routes() -> list:
         Route("/settings/priorities/move", move_priority_level, methods=["POST"]),
         Route("/settings/priorities/confirm-remove", confirm_remove_priority_level),
         Route("/settings/priorities/remove", remove_priority_level, methods=["POST"]),
+        Route("/settings/tiers", save_wait_tiers, methods=["POST"]),
+        Route("/settings/tiers/add", add_wait_tier, methods=["POST"]),
+        Route("/settings/tiers/remove", remove_wait_tier, methods=["POST"]),
         Route("/settings/erase/insights", settings_erase_insights, methods=["POST"]),
         Route("/settings/erase/dashboard", settings_erase_dashboard, methods=["POST"]),
         Mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static"),

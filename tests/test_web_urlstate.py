@@ -227,3 +227,35 @@ def test_set_query_replaces_a_single_valued_axis() -> None:
         timedelta(weeks=1)
     )
     assert parse(set_query(view, "waiting", None)).filters.waiting_longer_than is None
+
+
+# --- the waiting axis ---------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        ("waiting=36h", timedelta(hours=36)),
+        ("waiting=10d", timedelta(days=10)),
+        ("waiting=2w", timedelta(weeks=2)),
+        ("waiting=1y", timedelta(days=365)),
+    ],
+)
+def test_any_length_selects_not_only_the_ones_the_menu_offers(
+    query: str, expected: timedelta
+) -> None:
+    """The menu offers the configured tiers; the slot beside it takes anything."""
+    assert parse(query).filters.waiting_longer_than == expected
+
+
+def test_a_length_re_encodes_as_itself() -> None:
+    assert view_query(parse("waiting=36h")) == "waiting=36h"
+    # The canonical spelling is the largest unit that divides it exactly, so a
+    # length written the long way comes back short.
+    assert view_query(parse("waiting=14d")) == "waiting=2w"
+
+
+@pytest.mark.parametrize("query", ["waiting=soon", "waiting=1mo", "waiting=", "waiting=0d"])
+def test_a_length_that_does_not_read_selects_nothing(query: str) -> None:
+    assert parse(query).filters.waiting_longer_than is None
+    assert view_query(parse(query)) == ""

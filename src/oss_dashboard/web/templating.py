@@ -12,7 +12,11 @@ from markupsafe import Markup
 from starlette.requests import Request
 from starlette.templating import Jinja2Templates
 
-from ..config import DEFAULT_PRIORITY_SCHEME, is_hex_colour
+from ..config import (
+    DEFAULT_DASHBOARD_TIERS,
+    DEFAULT_PRIORITY_SCHEME,
+    is_hex_colour,
+)
 from ..events import (
     ItemState,
     ItemType,
@@ -24,11 +28,11 @@ from ..github.fetch_state import FetchState, held_search_backfills
 from ..github.sources import SEARCH_SOURCES
 from ..insights.engine import PERCENTILES, Side
 from ..insights.models import PrState, Rule
+from ..lengths import LENGTH_PATTERN, length_text
 from ..logbook import ClusterClass
 from ..service import (
     EXTERNAL_REPOSITORY_BUCKET,
     TODO_REPOSITORY_BUCKET,
-    WAITING_THRESHOLDS,
     GroupKey,
     ReminderFilter,
     SnoozeFilter,
@@ -111,7 +115,7 @@ def build_templates() -> Jinja2Templates:
         icon=_icon,
         format_size=format_size,
         format_waiting=display.format_waiting,
-        waiting_tier=display.waiting_tier,
+        wait_style=display.wait_style,
         format_when=display.format_when,
         format_stamp=display.format_stamp,
         local_form_value=display.local_form_value,
@@ -152,13 +156,15 @@ def build_templates() -> Jinja2Templates:
         format_days=display.format_days,
         insights_state_label=display.insights_state_label,
         insights_states_label=display.insights_states_label,
-        insights_wait_tier=display.insights_wait_tier,
+        insights_wait_style=display.insights_wait_style,
         legend_name=display.legend_name,
         utc_date=display.utc_date,
         utc_stamp=display.utc_stamp,
         total_days=display.total_days,
         write_class=display.write_class,
         avatar_url=display.avatar_url,
+        length_text=length_text,
+        LENGTH_PATTERN=LENGTH_PATTERN,
         # url state
         toggle_query=urlstate.toggle_query,
         set_query=urlstate.set_query,
@@ -188,10 +194,8 @@ def build_templates() -> Jinja2Templates:
         UNASSIGNED=insights_urlstate.UNASSIGNED,
         PERCENTILES=PERCENTILES,
         INSIGHTS_STATES=insights_urlstate.INSIGHTS_STATES,
-        INSIGHTS_WAITING_THRESHOLDS=insights_urlstate.INSIGHTS_WAITING_THRESHOLDS,
         INSIGHTS_RANGE_WINDOWS=insights_urlstate.INSIGHTS_RANGE_WINDOWS,
         REASON_ORDER=REASON_ORDER,
-        WAITING_THRESHOLDS=WAITING_THRESHOLDS,
         EXTERNAL_REPOSITORY_BUCKET=EXTERNAL_REPOSITORY_BUCKET,
         TODO_REPOSITORY_BUCKET=TODO_REPOSITORY_BUCKET,
         NO_REPOSITORY_LABEL=NO_REPOSITORY_LABEL,
@@ -211,6 +215,7 @@ def render_row(
     now,
     presets=(),
     priorities=DEFAULT_PRIORITY_SCHEME,
+    wait_tiers=DEFAULT_DASHBOARD_TIERS,
 ) -> str:
     """Render one row outside a request, for the SSE stream."""
     return templates.get_template(ROW_TEMPLATE).render(
@@ -219,4 +224,5 @@ def render_row(
         now=now,
         presets=presets,
         priorities=priorities,
+        wait_tiers=wait_tiers,
     )

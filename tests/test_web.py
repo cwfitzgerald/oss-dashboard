@@ -20,8 +20,9 @@ import pytest
 import uvicorn
 
 from oss_dashboard.bus import Bus
-from oss_dashboard.config import Config, PriorityLevel
+from oss_dashboard.config import Config, PriorityLevel, WaitTier
 from oss_dashboard.evaluate import Projection
+from oss_dashboard.lengths import LENGTH_PATTERN
 from oss_dashboard.events import (
     AttentionReason,
     Event,
@@ -101,6 +102,14 @@ def form_headers() -> dict[str, str]:
 def rendered_list(page: str) -> str:
     """Just the list, so the topbar's own markup cannot answer for a row."""
     return page[page.index('id="list"') :]
+
+
+def waiting_menu(page: str) -> list[str]:
+    """The lengths the waiting dropdown offers, in order. Not the Any link."""
+    block = page[page.index("Waiting &gt;") :]
+    return re.findall(
+        r'<a class="mi(?: on)?"[^>]*>([^<]+)</a>', block[: block.index("</details>")]
+    )
 
 
 def add_repository_form(page: str) -> str:
@@ -3407,3 +3416,108 @@ async def test_the_top_bar_line_goes_when_the_backfill_drains(web: Harness) -> N
 
     async with client(web) as http:
         assert "reading older matches" not in (await http.get("/")).text
+
+
+# --- wait clock tiers ---------------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_the_waiting_menu_offers_the_configured_tiers(web: Harness) -> None:
+    """The chips are the tiers, spelled the way this page's clock spells them."""
+    async with client(web) as http:
+        assert waiting_menu((await http.get("/")).text) == ["3d", "1w"]
+
+        await http.post(
+            "/settings/tiers/add",
+            data={"page": "dashboard", "threshold": "36h", "color": "#9a6700"},
+        )
+
+        # Spelled the way this page's clock spells a length, so 36 hours reads
+        # `1d` here and `36h` in the settings file that holds it.
+        assert waiting_menu((await http.get("/")).text) == ["1d", "3d", "1w"]
+
+
+@pytest.mark.anyio
+async def test_a_length_i_type_is_not_one_of_the_chips(web: Harness) -> None:
+    """The slot beside the chips takes any length, and the page comes back
+    holding it, so the filter reads as set rather than as nothing."""
+    async with client(web) as http:
+        page = (await http.get("/?waiting=36h")).text
+
+    assert '<input type="text" name="waiting" value="36h"' in page
+    assert "36h" not in waiting_menu(page)
+    # The field refuses a length it cannot read rather than submitting one the
+    # page would then drop without saying anything.
+    assert f'pattern="{LENGTH_PATTERN}"' in page
+
+
+@pytest.mark.anyio
+async def test_tiers_are_added_retimed_recoloured_and_removed(web: Harness) -> None:
+    async with client(web) as http:
+        await http.post(
+            "/settings/tiers/add",
+            data={"page": "insights", "threshold": "2w", "color": "#0969da"},
+        )
+        added = Config.load(web.path).insights_wait_tiers
+        assert [tier.threshold for tier in added] == [
+            timedelta(days=3),
+            timedelta(weeks=2),
+            timedelta(days=21),
+        ]
+
+        await http.post(
+            "/settings/tiers",
+            data={
+                "page": "insights",
+                "threshold_0": "5d",
+                "color_0": "#111111",
+                "threshold_1": "2w",
+                "color_1": "#0969da",
+                "threshold_2": "3w",
+                "color_2": "#cf222e",
+            },
+        )
+        saved = Config.load(web.path).insights_wait_tiers
+        assert saved[0] == WaitTier(timedelta(days=5), "#111111")
+
+        await http.post(
+            "/settings/tiers/remove", data={"page": "insights", "index": "1"}
+        )
+        left = Config.load(web.path).insights_wait_tiers
+
+    assert [tier.threshold for tier in left] == [timedelta(days=5), timedelta(days=21)]
+    # The dashboard's list is its own and never moved.
+    assert [tier.threshold for tier in Config.load(web.path).wait_tiers] == [
+        timedelta(days=3),
+        timedelta(days=7),
+    ]
+
+
+@pytest.mark.anyio
+async def test_a_length_that_does_not_read_is_refused_and_changes_nothing(
+    web: Harness,
+) -> None:
+    before = web.path.read_text(encoding="utf-8")
+
+    async with client(web) as http:
+        response = await http.post(
+            "/settings/tiers/add",
+            data={"page": "dashboard", "threshold": "soon", "color": "#9a6700"},
+        )
+
+    assert response.status_code == 303
+    assert "error=" in response.headers["location"]
+    assert web.path.read_text(encoding="utf-8") == before
+
+
+@pytest.mark.anyio
+async def test_the_settings_screen_draws_a_clock_in_each_tier_colour(
+    web: Harness,
+) -> None:
+    """The preview is the row's own markup, so what it shows is what a row does."""
+    async with client(web) as http:
+        page = (await http.get("/settings")).text
+
+    assert "Wait clock tiers" in page
+    assert '<span class="wait" style="color:color-mix(in srgb,#9a6700 65%,var(--fg))"' in page
+    assert 'name="threshold_0" value="3d"' in page

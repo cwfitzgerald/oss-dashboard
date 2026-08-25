@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from conftest import at, ev, issue, pr
 
-from oss_dashboard.config import Config
+from oss_dashboard.config import Config, WaitTier
 from oss_dashboard.evaluate import Projection, evaluate
+from oss_dashboard.insights.engine import Side
 from oss_dashboard.events import Event, EventKind, ItemIdentity, ItemState
 from oss_dashboard.service import Service, SortKey
 from oss_dashboard.snooze import local_timezone
@@ -382,3 +383,64 @@ def test_two_searches_behind_read_as_one_sentence_from_the_oldest() -> None:
 
     assert note.startswith("assigned to me and review requested from me are reading")
     assert "back to Jul 3, 2026" in note
+
+
+# --- the wait clock's colour --------------------------------------------------
+
+TIERS = (
+    WaitTier(timedelta(days=3), "#9a6700"),
+    WaitTier(timedelta(days=21), "#cf222e"),
+)
+
+
+def test_a_clock_takes_the_highest_tier_it_has_reached() -> None:
+    assert display.wait_style(timedelta(days=2), TIERS) == ""
+    assert "#9a6700" in display.wait_style(timedelta(days=3), TIERS)
+    assert "#9a6700" in display.wait_style(timedelta(days=20), TIERS)
+    assert "#cf222e" in display.wait_style(timedelta(days=21), TIERS)
+
+
+def test_the_highest_tier_is_the_heavier_one() -> None:
+    """Which is how the clock has always drawn the far end of the scale."""
+    assert "font-weight" not in display.wait_style(timedelta(days=3), TIERS)
+    assert display.wait_style(timedelta(days=99), TIERS).endswith("font-weight:500")
+
+
+def test_no_tier_and_no_clock_both_draw_nothing() -> None:
+    assert display.wait_style(timedelta(days=99), ()) == ""
+    assert display.wait_style(None, TIERS) == ""
+
+
+def test_the_colour_is_mixed_against_the_theme_rather_than_fixed() -> None:
+    """One configured colour, read under whichever theme is showing."""
+    assert display.wait_style(timedelta(days=3), TIERS) == (
+        "color:color-mix(in srgb,#9a6700 65%,var(--fg))"
+    )
+
+
+def test_a_value_that_is_css_rather_than_a_colour_draws_nothing() -> None:
+    """The refusal the priority pill makes, for the same reason: this ends up in
+    a style attribute."""
+    hostile = (WaitTier(timedelta(days=1), "red;position:fixed;top:0"),)
+
+    assert display.wait_style(timedelta(days=9), hostile) == ""
+
+
+def test_only_a_reviewer_wait_is_coloured_on_the_insights_list() -> None:
+    """A long author wait is not the project's neglect."""
+    assert display.insights_wait_style(timedelta(days=99), Side.REVIEWER, TIERS) != ""
+    assert display.insights_wait_style(timedelta(days=99), Side.AUTHOR, TIERS) == ""
+    assert display.insights_wait_style(timedelta(days=99), None, TIERS) == ""
+
+
+def test_a_row_wears_its_tier_colour(config: Config) -> None:
+    """The clock a projection carries, drawn under the tiers it is rendered with."""
+    item = pr(1)
+    # Created 30 days before `NOW`, so the clock is past both shipped tiers.
+    waited = project(item, [ev(item, EventKind.MENTIONED, at(days=0))], config)
+
+    coloured = render_row(build_templates(), waited, View(), NOW, wait_tiers=TIERS)
+    plain = render_row(build_templates(), waited, View(), NOW, wait_tiers=())
+
+    assert f'<span class="wait" style="{display.wait_style(timedelta(days=30), TIERS)}"' in coloured
+    assert '<span class="wait" style=""' in plain

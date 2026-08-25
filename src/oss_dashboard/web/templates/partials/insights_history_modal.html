@@ -34,7 +34,7 @@
     <span class="lead">
       {% if waiting.waiting_for %}
       waiting for <b>{{ waiting.waiting_for.value }}</b> ·
-      <b class="{{ insights_wait_tier(waiting.waited, waiting.waiting_for) }}">{{ format_days(waiting.waited) }}</b>
+      <b style="{{ insights_wait_style(waiting.waited, waiting.waiting_for, wait_tiers) }}">{{ format_days(waiting.waited) }}</b>
       · since {{ utc_stamp(waiting.waiting_since) }}
       {% elif pr.state == PrState.MERGED or pr.state == PrState.CLOSED %}
       waiting for <b>nobody</b> ·
@@ -67,7 +67,7 @@
     {% for block in panel.blocks %}
     <div class="phase {{ block.kind }}{{ " running" if block.running }}" data-row="{{ block.index }}">
       <div class="head">
-        <span class="dur {{ block.tier }}">{{ block.length }}</span>
+        <span class="dur" style="{{ block.style }}">{{ block.length }}</span>
         <span class="side {{ block.kind }}">{{ block.kind }}</span>
         {% if block.running %}<span class="live">running</span>{% endif %}
       </div>

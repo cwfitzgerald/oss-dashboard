@@ -6,16 +6,19 @@ from pathlib import Path
 import pytest
 
 from oss_dashboard.config import (
+    DEFAULT_DASHBOARD_TIERS,
     DEFAULT_HOST,
     DEFAULT_INSIGHTS_RATE_LIMIT_FLOOR,
     DEFAULT_LOG_CLUSTER_WINDOW,
     DEFAULT_PORT,
+    DEFAULT_INSIGHTS_TIERS,
     DEFAULT_PRIORITY_LEVELS,
     SCHEMA_VERSION,
     Config,
     ConfigError,
     PriorityLevel,
     Theme,
+    WaitTier,
     colour_or,
     config_path,
     data_dir,
@@ -699,3 +702,114 @@ def test_a_level_listed_twice_is_not_one_of_those_warnings() -> None:
 
     assert config.priority_pointer_problems() == []
     assert any("listed twice" in problem for problem in config.validate())
+
+
+# --- wait clock tiers ---------------------------------------------------------
+
+
+def test_the_shipped_tiers_are_the_two_each_clock_has_always_drawn() -> None:
+    config = Config.defaults()
+
+    assert [tier.threshold for tier in config.wait_tiers] == [
+        timedelta(days=3),
+        timedelta(days=7),
+    ]
+    assert [tier.threshold for tier in config.insights_wait_tiers] == [
+        timedelta(days=3),
+        timedelta(days=21),
+    ]
+
+
+def test_a_file_that_says_nothing_gets_the_shipped_tiers() -> None:
+    """An absent list and an empty one are different answers: nothing said means
+    the shipped tiers, and `[]` means a clock that is never coloured."""
+    silent = Config.from_string("schema_version = 5\n")
+    assert silent.wait_tiers == DEFAULT_DASHBOARD_TIERS
+    assert silent.insights_wait_tiers == DEFAULT_INSIGHTS_TIERS
+
+    empty = Config.from_string("[wait_tiers]\ndashboard = []\n")
+    assert empty.wait_tiers == ()
+    assert empty.insights_wait_tiers == DEFAULT_INSIGHTS_TIERS
+
+
+def test_tiers_read_lowest_first_however_the_file_lists_them() -> None:
+    config = Config.from_string(
+        "[[wait_tiers.dashboard]]\nthreshold = \"2w\"\ncolor = \"#cf222e\"\n\n"
+        "[[wait_tiers.dashboard]]\nthreshold = \"12h\"\ncolor = \"#9a6700\"\n"
+    )
+
+    assert [tier.threshold for tier in config.wait_tiers] == [
+        timedelta(hours=12),
+        timedelta(weeks=2),
+    ]
+
+
+def test_a_threshold_that_is_not_a_length_names_its_section() -> None:
+    config = Config.from_string(
+        '[[wait_tiers.insights]]\nthreshold = "soon"\ncolor = "#cf222e"\n'
+    )
+
+    with pytest.raises(ConfigError) as caught:
+        config.insights_wait_tiers
+    assert "wait_tiers.insights" in str(caught.value)
+    assert any("wait_tiers.insights" in problem for problem in config.validate())
+
+
+def test_two_tiers_at_one_length_cannot_be_written() -> None:
+    """A clock can only take one colour there, so the pair has no meaning."""
+    config = Config.defaults()
+
+    with pytest.raises(ConfigError) as caught:
+        config.set_wait_tiers(
+            [WaitTier(timedelta(days=3), "#9a6700"), WaitTier(timedelta(days=3), "#cf222e")]
+        )
+    assert "3d" in str(caught.value)
+
+
+def test_two_tiers_at_one_length_in_a_hand_edit_are_reported() -> None:
+    config = Config.from_string(
+        '[[wait_tiers.dashboard]]\nthreshold = "3d"\ncolor = "#9a6700"\n\n'
+        '[[wait_tiers.dashboard]]\nthreshold = "3d"\ncolor = "#cf222e"\n'
+    )
+
+    assert any("two tiers at 3d" in problem for problem in config.validate())
+
+
+def test_writing_tiers_keeps_the_file_and_stores_them_in_order(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "config.toml"
+    path.write_text(HAND_WRITTEN, encoding="utf-8")
+    config = Config.load(path)
+
+    config.set_wait_tiers(
+        [WaitTier(timedelta(weeks=2), "#cf222e"), WaitTier(timedelta(hours=36), "#9a6700")]
+    )
+    config.save()
+
+    written = path.read_text(encoding="utf-8")
+    assert "# My settings. Please keep my notes." in written
+    assert [tier.threshold for tier in Config.load(path).wait_tiers] == [
+        timedelta(hours=36),
+        timedelta(weeks=2),
+    ]
+
+
+def test_migrating_writes_the_tiers_out_for_a_hand_editor_to_find() -> None:
+    config = Config.from_string("schema_version = 4\n")
+
+    assert config.migrate() is True
+    assert config.schema_version == SCHEMA_VERSION
+    assert "[[wait_tiers.dashboard]]" in config.dumps()
+    assert config.wait_tiers == DEFAULT_DASHBOARD_TIERS
+
+
+def test_migrating_leaves_tiers_a_file_already_holds() -> None:
+    config = Config.from_string(
+        'schema_version = 1\n\n'
+        '[[wait_tiers.dashboard]]\nthreshold = "2d"\ncolor = "#cf222e"\n'
+    )
+
+    config.migrate()
+
+    assert config.wait_tiers == (WaitTier(timedelta(days=2), "#cf222e"),)

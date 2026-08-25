@@ -23,8 +23,8 @@ from ..events import (
     RepoKind,
 )
 from ..evaluate import reason_order
+from ..lengths import length_text, parse_length
 from ..service import (
-    WAITING_THRESHOLDS,
     Filters,
     GroupKey,
     ReminderFilter,
@@ -145,10 +145,14 @@ def parse_view(params) -> View:
         if raw:
             waking_before = _parse_moment(raw)
 
+    # A length, not one of a fixed set of labels: the menu offers the configured
+    # tiers, and anything else here is a length I typed.
     waiting_longer_than: timedelta | None = None
     for raw in get("waiting"):
-        if raw in WAITING_THRESHOLDS:
-            waiting_longer_than = WAITING_THRESHOLDS[raw]
+        try:
+            waiting_longer_than = parse_length(raw)
+        except ValueError:
+            continue
 
     title = next((t for t in get("q") if t.strip()), None)
 
@@ -195,13 +199,6 @@ def parse_view(params) -> View:
 # --- encoding -----------------------------------------------------------------
 
 
-def _waiting_label(delta: timedelta) -> str | None:
-    for label, threshold in WAITING_THRESHOLDS.items():
-        if threshold == delta:
-            return label
-    return None
-
-
 def view_to_params(view: View) -> list[tuple[str, str]]:
     """The canonical parameter list for `view`, with every default omitted."""
     f = view.filters
@@ -225,9 +222,7 @@ def view_to_params(view: View) -> list[tuple[str, str]]:
     out.extend(("type", t.value) for t in sorted(f.item_types))
     out.extend(("reason", r.value) for r in sorted(f.reasons, key=reason_order))
     if f.waiting_longer_than is not None:
-        label = _waiting_label(f.waiting_longer_than)
-        if label is not None:
-            out.append(("waiting", label))
+        out.append(("waiting", length_text(f.waiting_longer_than)))
     if f.title_contains:
         out.append(("q", f.title_contains))
 
