@@ -9,15 +9,16 @@
      script. A week is one repository's instant, so the form drops it. #}
   <form method="get" class="combo" id="insights-repo-combo">
     {{ insights_hidden_inputs(view, ('repo', 'cmp', 'week')) }}
-    <input type="text" name="repo" id="insights-repo-input" value="{{ repo.full_name }}"
-           autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="Repository">
+    <input type="text" name="repo" id="insights-repo-input" value="{{ repo.full_name if repo else '' }}"
+           placeholder="owner/name" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="Repository">
     <span class="caret"></span>
     <div class="menu" id="insights-repos">
       {% for candidate in repo_suggestions %}
-      <a class="mi{% if candidate|lower == repo.full_name|lower %} on{% endif %}" data-repo="{{ candidate|lower }}" href="?{{ insights_set_query(view, 'repo', candidate|lower) }}">{{ candidate }}</a>
+      <a class="mi{% if repo and candidate|lower == repo.full_name|lower %} on{% endif %}" data-repo="{{ candidate|lower }}" href="?{{ insights_set_query(view, 'repo', candidate|lower) }}">{{ candidate }}</a>
       {% endfor %}
     </div>
   </form>
+  {% if repo %}
   <span class="fetched">{{ pr_count }} PR{{ "" if pr_count == 1 else "s" }} tracked · refreshed {{ format_stamp(last_refreshed) if last_refreshed else "never" }}</span>
   {# The face names the stored bound; the caret's menu rewrites it and fetches
      nothing — the next press reads it from the store. The menu is a form, so
@@ -36,12 +37,17 @@
       </form>
     </details>
   </span>
+  {% else %}
+  <span class="spacer"></span>
+  {% include "partials/insights_import.html" %}
+  {% endif %}
 </div>
 
 {# Three frames on the same stored timeline. Switching recomputes and fetches
    nothing, which is why these are plain links. Import and Export sit on this
    line's right, directly below Refresh: the same act — filling the store — by
    another road. Neither contacts GitHub. #}
+{% if repo %}
 <div class="rulebar">
   <span>Response rule:</span>
   <span class="seg" id="insights-rule">
@@ -50,16 +56,23 @@
     <a href="?{{ insights_set_query(view, 'rule', Rule.REVIEWS.value) }}" aria-pressed="{{ 'true' if view.rule == Rule.REVIEWS else 'false' }}">Reviews only</a>
   </span>
   <span class="spacer"></span>
-  <form method="post" action="/insights/import" enctype="multipart/form-data" id="insights-import">
-    <input type="hidden" name="repo" value="{{ repo.full_name|lower }}">
-    <label class="btn">Import…<input type="file" name="file" accept=".insights" hidden></label>
-  </form>
+  {% include "partials/insights_import.html" %}
   <a class="btn" id="insights-export" href="/insights/export?repo={{ repo.full_name|lower|urlencode }}">Export</a>
 </div>
+{% endif %}
 
 {% if notice %}
 <div class="notice quiet" id="insights-notice">{{ notice }}</div>
 {% endif %}
+
+{% if repo is none %}
+<div class="notice quiet" id="insights-no-repo">
+  No repository selected. Name any <code>owner/name</code> above, or Import a
+  file that names one — either fills this page from the store and contacts
+  nothing. The dashboard's own repositories are added
+  <a href="/settings">in Settings</a>.
+</div>
+{% else %}
 
 {% if no_push_access %}
 <div class="notice warn" id="insights-no-push">
@@ -168,3 +181,4 @@
     </table>
   </details>
 </div>
+{% endif %}

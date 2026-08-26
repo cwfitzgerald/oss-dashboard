@@ -2,23 +2,19 @@
 {% block title %}Insights{% endblock %}
 
 {% block body %}
-{% if repo is none %}
-  <div class="notice warn">
-    No repositories are configured, so there is nothing to measure.
-    <a href="/settings">Add one in Settings</a> and it appears here.
-  </div>
-{% else %}
 {# The chart library, vendored: one static file, no build step and no CDN. It is
    loaded here rather than in the shared head, so only this page carries it, and
-   deferred, so it is ready before app.js mounts the chart. #}
+   deferred, so it is ready before app.js mounts the chart. No repository is no
+   chart, so nothing is loaded for it. #}
+{% if repo is not none %}
 <link rel="stylesheet" href="/static/vendor/uPlot.min.css">
 <script src="/static/vendor/uPlot.iife.min.js" defer></script>
+{% endif %}
 {# The narrow cutover is measured on this block, not on the window, so a split
    pane behaves. The stat block cuts over earlier and on its own width.
 
    Everything inside is the fragment the browser replaces wholesale, so this
    element is what it holds on to: the page's own identity, and nothing that
    reads the URL. #}
-<div class="page" id="insights-page" data-repo="{{ repo.full_name|lower }}">{% include "partials/insights_view.html" %}</div>
-{% endif %}
+<div class="page" id="insights-page" data-repo="{{ repo.full_name|lower if repo else '' }}">{% include "partials/insights_view.html" %}</div>
 {% endblock %}

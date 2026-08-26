@@ -1,0 +1,8 @@
+{# Import, wherever the line that carries it is: below Refresh when a
+   repository is selected, beside the box when none is, because with no Refresh
+   there is no line below. The file names its repository, so the button needs
+   none — the hidden field only says which one the press stood on. #}
+<form method="post" action="/insights/import" enctype="multipart/form-data" id="insights-import">
+  {% if repo %}<input type="hidden" name="repo" value="{{ repo.full_name|lower }}">{% endif %}
+  <label class="btn">Import…<input type="file" name="file" accept=".insights" hidden></label>
+</form>

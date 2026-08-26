@@ -41,6 +41,7 @@ from oss_dashboard.insights.models import (
     TimelineEvent,
 )
 from oss_dashboard.insights.store import InsightsStore
+from oss_dashboard.insights.transfer import export_repo
 from oss_dashboard.service import Service
 from oss_dashboard.store import Store
 from oss_dashboard.web import create_app
@@ -916,22 +917,78 @@ async def test_stored_repositories_join_the_suggestions(web: Harness) -> None:
     )
 
 
-@pytest.mark.anyio
-async def test_no_repositories_configured_points_at_settings(tmp_path: Path) -> None:
+def _bare_harness(tmp_path: Path) -> Harness:
+    """No repositories configured at all."""
     store = Store(tmp_path / "data.db")
     service = Service(store, Config.defaults(), Bus(), clock=lambda: NOW)
-    harness = Harness(
+    return Harness(
         app=create_app(service),
         service=service,
         config=service.config,
         insights=InsightsStore(store),
         presses=[],
     )
-    async with client(harness) as http:
+
+
+@pytest.mark.anyio
+async def test_no_repositories_configured_still_names_and_imports(
+    tmp_path: Path,
+) -> None:
+    """With nothing configured the box and Import stand, so a repository can be
+    named or a file can name one. Everything that needs a repository waits."""
+    async with client(_bare_harness(tmp_path)) as http:
         page = await http.get("/insights")
     assert page.status_code == 200
-    assert "No repositories are configured" in page.text
-    assert 'href="/settings"' in page.text
+    assert 'id="insights-repo-combo"' in page.text
+    assert 'id="insights-import"' in page.text
+    notice = page.text[page.text.index('id="insights-no-repo"') :]
+    assert 'href="/settings"' in notice[: notice.index("</div>")]
+    assert 'id="insights-refresh"' not in page.text
+    assert 'id="insights-export"' not in page.text
+    assert 'id="insights-list"' not in page.text
+    # With no Refresh there is no line below it, so Import stands on the box's
+    # own line rather than on a bar of its own.
+    head = page.text[page.text.index('class="repohead"') :]
+    assert 'id="insights-import"' in head[: head.index("\n</div>")]
+    assert 'class="rulebar"' not in page.text
+
+
+@pytest.mark.anyio
+async def test_a_named_repository_stands_with_nothing_configured(
+    tmp_path: Path,
+) -> None:
+    """The named one is the page's subject, configured or not, so the whole view
+    is there and a refresh can fill it."""
+    async with client(_bare_harness(tmp_path)) as http:
+        page = await http.get("/insights", params={"repo": "bevyengine/bevy"})
+    assert 'value="bevyengine/bevy"' in page.text
+    assert "0 PRs tracked" in page.text
+    assert 'id="insights-refresh"' in page.text
+    assert 'id="insights-no-repo"' not in page.text
+
+
+@pytest.mark.anyio
+async def test_import_with_nothing_configured_lands_on_the_file(
+    tmp_path: Path,
+) -> None:
+    """The file names the repository, so Import pressed with none selected fills
+    the store and the page lands on what it filled."""
+    other = _bare_harness(tmp_path / "source")
+    other.insights.upsert_pr("bevyengine/bevy", snap(1))
+    blob = export_repo(other.service.store, "bevyengine/bevy")
+    harness = _bare_harness(tmp_path / "here")
+    async with client(harness) as http:
+        posted = await http.post(
+            "/insights/import", files={"file": ("bevy.insights", blob)}
+        )
+        assert posted.status_code == 303
+        page = (await http.get(posted.headers["location"])).text
+    assert 'value="bevyengine/bevy"' in page
+    assert "1 PR tracked" in page
+    # The store holds it now, so the box offers it without it being typed.
+    combo = page[page.index('id="insights-repo-combo"') :]
+    combo = combo[: combo.index("</form>")]
+    assert 'data-repo="bevyengine/bevy"' in combo
 
 
 @pytest.mark.anyio

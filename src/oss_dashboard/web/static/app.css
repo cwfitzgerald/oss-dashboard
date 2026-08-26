@@ -433,7 +433,10 @@ input.colour { width:160px; font:inherit; font-size:12px; }
   padding:4px 26px 4px 12px; color:var(--fg); background:var(--canvas);
   border:1px solid var(--border); border-radius:6px; }
 .combo > .caret { position:absolute; right:10px; top:calc(50% - 2px); pointer-events:none; }
-.combo .menu { display:none; width:100%; min-width:0; }
+.combo .menu { display:none; position:absolute; z-index:60; top:calc(100% + 4px);
+  left:0; width:100%; min-width:0; background:var(--canvas);
+  border:1px solid var(--border); border-radius:6px;
+  box-shadow:0 8px 24px var(--overlay); padding:4px; }
 .combo.open .menu { display:block; }
 .rulebar { display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin:10px 0 0;
   font-size:12px; color:var(--muted); }
