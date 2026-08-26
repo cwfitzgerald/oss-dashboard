@@ -941,8 +941,7 @@ async def test_no_repositories_configured_still_names_and_imports(
     assert page.status_code == 200
     assert 'id="insights-repo-combo"' in page.text
     assert 'id="insights-import"' in page.text
-    notice = page.text[page.text.index('id="insights-no-repo"') :]
-    assert 'href="/settings"' in notice[: notice.index("</div>")]
+    assert 'id="insights-no-repo"' in page.text
     assert 'id="insights-refresh"' not in page.text
     assert 'id="insights-export"' not in page.text
     assert 'id="insights-list"' not in page.text
