@@ -31,6 +31,7 @@ __all__ = [
     "Span",
     "TraceInterval",
     "WeekSample",
+    "WeekThroughput",
     "WindowWait",
     "derive_repository",
     "derive_traces",
@@ -43,6 +44,7 @@ __all__ = [
     "waiting_now",
     "week_start",
     "weekly_samples",
+    "weekly_throughput",
 ]
 
 
@@ -299,6 +301,23 @@ class WeekSample:
     sampled_at: datetime
     count: int
     percentiles: Mapping[int, timedelta]
+
+
+@dataclass(frozen=True, slots=True)
+class WeekThroughput:
+    """One week's throughput: what arrived, what left, and the peak backlog.
+
+    `opened` counts pull requests filed in the week, draft or not. `closed`
+    counts pull requests that closed or merged in the week, one each however
+    often they closed. `max_open` is the highest number of open non-draft pull
+    requests the week held at any instant.
+    """
+
+    week_start: datetime
+    sampled_at: datetime
+    opened: int
+    closed: int
+    max_open: int
 
 
 # -- write access -------------------------------------------------------------
@@ -1132,4 +1151,112 @@ def weekly_samples(
             percentiles=_percentiles(seconds),
         )
         for start, instant, seconds in zip(starts, instants, buckets, strict=True)
+    ]
+
+
+def _ready_spans(trace: PrTrace) -> list[Span]:
+    """Every stretch this PR was open and not a draft, oldest first.
+
+    The open stretches with the draft stretches cut out of them. A draft
+    stretch outlives a close, so a PR filed as a draft and closed as one holds
+    no ready stretch at all. `end` is None while the stretch still runs.
+    """
+    out: list[Span] = []
+    for span in trace.open_spans:
+        cursor: datetime | None = span.start
+        for hole in trace.draft_spans:
+            if cursor is None:
+                break
+            if hole.end is not None and hole.end <= cursor:
+                continue
+            if span.end is not None and hole.start >= span.end:
+                break
+            if hole.start > cursor:
+                out.append(Span(cursor, hole.start))
+            if hole.end is None:
+                cursor = None
+            else:
+                cursor = max(cursor, hole.end)
+                if span.end is not None and cursor >= span.end:
+                    cursor = None
+        if cursor is not None and (span.end is None or cursor < span.end):
+            out.append(Span(cursor, span.end))
+    return out
+
+
+def _open_peaks(
+    traces: Sequence[PrTrace], starts: Sequence[datetime], instants: Sequence[datetime]
+) -> list[int]:
+    """The highest open non-draft count each week reached, oldest first.
+
+    The count only changes where a ready stretch begins or ends, so the peak of
+    a half-open week is the count at its start and the count after each change
+    inside it. Changes at one instant are applied together: a PR opening as
+    another closes is not a peak of two.
+    """
+    steps: list[tuple[datetime, int]] = []
+    for trace in traces:
+        for span in _ready_spans(trace):
+            steps.append((span.start, 1))
+            if span.end is not None:
+                steps.append((span.end, -1))
+    steps.sort()
+    at = 0
+    running = 0
+    peaks: list[int] = []
+    for start, instant in zip(starts, instants, strict=True):
+        while at < len(steps) and steps[at][0] <= start:
+            running += steps[at][1]
+            at += 1
+        peak = running
+        while at < len(steps) and steps[at][0] < instant:
+            when = steps[at][0]
+            while at < len(steps) and steps[at][0] == when:
+                running += steps[at][1]
+                at += 1
+            peak = max(peak, running)
+        peaks.append(peak)
+    return peaks
+
+
+def weekly_throughput(
+    prs: Sequence[PrSnapshot],
+    traces: Sequence[PrTrace],
+    now: datetime,
+) -> list[WeekThroughput]:
+    """What each week opened and closed, and its peak open count, oldest first.
+
+    The weeks are the ones `weekly_samples` reads, from the earliest stored PR
+    to now, each half-open from its own start up to the next week's start or
+    `now`. A filing counts in the week that holds it; a close or a merge counts
+    in the week that holds it, once for a PR however often it closed there.
+    """
+    if not prs:
+        return []
+    starts, instants = _weeks(prs, now)
+    index = {start: at for at, start in enumerate(starts)}
+    opened = [0] * len(starts)
+    closed = [0] * len(starts)
+    for pr in prs:
+        at = index.get(week_start(pr.created_at))
+        if at is not None:
+            opened[at] += 1
+    for trace in traces:
+        weeks = {week_start(close.when) for close in trace.closes}
+        for week in weeks:
+            at = index.get(week)
+            if at is not None:
+                closed[at] += 1
+    peaks = _open_peaks(traces, starts, instants)
+    return [
+        WeekThroughput(
+            week_start=start,
+            sampled_at=instant,
+            opened=out,
+            closed=gone,
+            max_open=peak,
+        )
+        for start, instant, out, gone, peak in zip(
+            starts, instants, opened, closed, peaks, strict=True
+        )
     ]

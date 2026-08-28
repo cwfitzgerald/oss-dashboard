@@ -13,6 +13,9 @@
      the window of the ramp that clears its own surface. */
   --chart-p25:#1d1147; --chart-p50:#4f127b; --chart-p90:#872781;
   --chart-p95:#c03a76; --chart-p99:#ed5a5f; --chart-p100:#fb8761;
+  /* Throughput reads in GitHub's own state colours: green for what opened,
+     purple for what closed or merged, blue for the level the two leave behind. */
+  --chart-opened:#1a7f37; --chart-closed:#8250df; --chart-maxopen:#0969da;
 }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
@@ -23,6 +26,7 @@
     --btn-bg:#212830; --btn-hover:#262c36; --row-hover:#151b23; --overlay:rgba(1,4,9,.6);
     --chart-p25:#b73779; --chart-p50:#de4968; --chart-p90:#f7705c;
     --chart-p95:#fe9f6d; --chart-p99:#fecf92; --chart-p100:#fcfdbf;
+    --chart-opened:#3fb950; --chart-closed:#ab7df8; --chart-maxopen:#4493f8;
   }
 }
 :root[data-theme="dark"] {
@@ -33,6 +37,7 @@
   --btn-bg:#212830; --btn-hover:#262c36; --row-hover:#151b23; --overlay:rgba(1,4,9,.6);
   --chart-p25:#b73779; --chart-p50:#de4968; --chart-p90:#f7705c;
   --chart-p95:#fe9f6d; --chart-p99:#fecf92; --chart-p100:#fcfdbf;
+  --chart-opened:#3fb950; --chart-closed:#ab7df8; --chart-maxopen:#4493f8;
 }
 
 * { box-sizing:border-box; }
@@ -523,6 +528,10 @@ input.colour { width:160px; font:inherit; font-size:12px; }
 .pctchips .sw { width:10px; height:3px; border-radius:2px; background:var(--pc); }
 .pctchips .btn[aria-pressed=false] { color:var(--muted); }
 .pctchips .btn[aria-pressed=false] .sw { background:var(--border); }
+.chartlegend { display:flex; gap:10px; margin-left:auto; font-size:12px;
+  color:var(--muted); align-items:center; }
+.chartlegend span { display:flex; align-items:center; gap:5px; }
+.chartlegend .sw { width:10px; height:3px; border-radius:2px; background:var(--pc); }
 /* The range the chart draws, and the way out of one week's snapshot. */
 .chrange { display:flex; flex-wrap:wrap; align-items:center; gap:8px;
   padding:8px 12px 0; }
@@ -579,6 +588,7 @@ details.astable th { background:var(--subtle); }
 .page.is-narrow .rowside .court { margin-left:auto; }
 .page.is-narrow .repohead .fetched { flex-basis:100%; margin-left:0; }
 .page.is-narrow .pctchips { margin-left:0; flex-basis:100%; padding-bottom:4px; }
+.page.is-narrow .chartlegend { margin-left:0; flex-basis:100%; padding-bottom:4px; }
 .page.is-narrow .chrange .weekbtn { margin-left:0; }
 /* The stat block goes to columns at its own, earlier cutover: the width where
    the percentile row would otherwise wrap. */

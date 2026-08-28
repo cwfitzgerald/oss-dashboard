@@ -1952,10 +1952,16 @@ def drawn_weeks(page: str) -> list[str]:
     ]
 
 
-def table_weeks(page: str) -> list[str]:
-    """The weeks the accessible table carries, by the label each row leads with."""
-    body = page[page.index('class="astable"') :]
-    return re.findall(r"<td>([A-Z][a-z]{2} \d+, \d{4})</td>", body)
+def table_weeks(page: str, which: int = 0) -> list[str]:
+    """The weeks one accessible table carries, by the label each row leads with.
+
+    `which` picks the table: the wait chart's first, the throughput chart's
+    second. Each is read alone, so one cannot answer for the other.
+    """
+    body = page
+    for _ in range(which + 1):
+        body = body[body.index('class="astable"') + 1 :]
+    return re.findall(r"<td>([A-Z][a-z]{2} \d+, \d{4})</td>", body[: body.index("</table>")])
 
 
 # The seeded repository holds the ten weeks from Jun 15 to Aug 17, 2026.
@@ -2137,12 +2143,15 @@ def test_a_click_sets_the_baseline_and_opens_that_week_at_once() -> None:
     """One gesture: the week becomes the baseline and the list becomes its
     snapshot, in place. Nothing arms a second step."""
     js = _static("app.js")
-    handler = js[js.index("plot.over.addEventListener('click'") :]
-    handler = handler[: handler.index("\n    });")]
+    handler = js[js.index("function pickWeek(at)") :]
+    handler = handler[: handler.index("\n    }")]
     assert "params.set('cmp', cmpWeek.start);" in handler
     assert "params.set('week', cmpWeek.start);" in handler
     assert handler.count("goInPlace(params)") == 1
     assert "armSnapshot" not in js
+    # Either chart's click is that one gesture; neither has a second road.
+    assert "if (!dragged) pickWeek(plot.cursor.idx);" in js
+    assert "flowPlot.over.addEventListener('click', () => pickWeek(flowPlot.cursor.idx));" in js
 
 
 def test_a_time_period_changes_where_it_stands() -> None:
@@ -2264,10 +2273,10 @@ def test_the_baseline_is_read_from_the_whole_history_not_the_drawn_window() -> N
     base = base[: base.index("\n    }")]
     assert "ALL.findIndex((week) => week.start === start)" in base
     assert "WEEKS" not in base
-    marks = js[js.index("function drawMarks(u)") :]
+    marks = js[js.index("function drawCmpLine(u)") :]
     marks = marks[: marks.index("\n    }")]
     assert "const at = WEEKS.indexOf(cmpWeek);" in marks
-    assert "if (at >= 0) {" in marks
+    assert "if (at < 0) return;" in marks
 
 
 def test_every_in_place_control_is_reached_from_the_element_that_stays() -> None:
@@ -2336,6 +2345,101 @@ async def test_the_table_names_a_window_that_holds_nothing(web: Harness) -> None
         in one
     )
     assert table_weeks(one) == ["Aug 17, 2026"]
+
+
+# --- the throughput chart ------------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_the_throughput_counts_ride_on_the_weeks_the_chart_reads(
+    web: Harness,
+) -> None:
+    """One payload, one set of weeks: what was filed, what left, and the peak
+    open non-draft count the week held."""
+    seed(web)
+    async with client(web) as http:
+        page = (await http.get("/insights")).text
+    weeks = embedded_weeks(page)["weeks"]
+    counts = [(w["start"], w["opened"], w["closed"], w["maxopen"]) for w in weeks]
+    assert counts == [
+        # #5 was filed here, and merged two weeks on.
+        ("2026-06-15", 1, 0, 1),
+        ("2026-06-22", 0, 0, 1),
+        ("2026-06-29", 0, 1, 1),
+        ("2026-07-06", 1, 0, 1),
+        ("2026-07-13", 0, 0, 1),
+        # #1 and the draft #4 were both filed here; only #1 is open non-draft.
+        ("2026-07-20", 2, 0, 2),
+        ("2026-07-27", 1, 0, 3),
+        ("2026-08-03", 0, 0, 3),
+        ("2026-08-10", 0, 0, 3),
+        ("2026-08-17", 0, 0, 3),
+    ]
+    # Every seeded PR is filed exactly once over the history.
+    assert sum(week["opened"] for week in weeks) == 5
+
+
+@pytest.mark.anyio
+async def test_the_throughput_chart_draws_the_window_the_chart_above_draws(
+    web: Harness,
+) -> None:
+    """One range control governs both, so the second chart's table is the same
+    weeks as the first one's, named after itself."""
+    seed(web)
+    async with client(web) as http:
+        page = (await http.get("/insights?range=1m")).text
+    label = "Weekly PR throughput, 5 weeks from Jul 20, 2026 to Aug 17, 2026"
+    assert f"<caption>{label}</caption>" in page
+    assert f'aria-label="{label}"' in page
+    assert table_weeks(page, 1) == table_weeks(page)
+    body = page[page.index('id="flowbox"') :]
+    assert '<th scope="col">Opened</th>' in body
+    assert '<th scope="col">Closed or merged</th>' in body
+    assert '<th scope="col">Max open</th>' in body
+    # The second card carries no window of its own to disagree with the first.
+    assert "data-range" not in body
+
+
+@pytest.mark.anyio
+async def test_the_throughput_table_names_a_window_that_holds_nothing(
+    web: Harness,
+) -> None:
+    seed(web)
+    async with client(web) as http:
+        page = (await http.get("/insights?range=2020-01-01..2020-02-01")).text
+    assert "<caption>Weekly PR throughput, no weeks to draw</caption>" in page
+    assert table_weeks(page, 1) == []
+
+
+@pytest.mark.anyio
+async def test_the_throughput_legend_names_its_three_lines(web: Harness) -> None:
+    """The lines are told apart by colour, so the colours are named in words."""
+    seed(web)
+    async with client(web) as http:
+        page = (await http.get("/insights")).text
+    legend = page[page.index('class="chartlegend"') :]
+    legend = legend[: legend.index("</div>")]
+    for colour, label in (
+        ("opened", "Opened"),
+        ("closed", "Closed or merged"),
+        ("maxopen", "Max open"),
+    ):
+        assert f'--pc:var(--chart-{colour})"><span class="sw"></span>{label}<' in legend
+
+
+def test_the_throughput_chart_is_the_same_weeks_and_the_same_baseline() -> None:
+    """It is mounted from the drawn weeks the chart above reads, and the dashed
+    baseline is one line on two charts: a move on either redraws both."""
+    js = _static("app.js")
+    assert "const flowData = [data[0]].concat(" in js
+    assert "flow.map((s) => WEEKS.map((week, i) => countAt(i, s))));" in js
+    assert "drawCmpLine(u);" in js
+    move = js[js.index("function pickWeek(at)") :]
+    move = move[: move.index("\n    }")]
+    assert "for (const each of plots) each.redraw(false);" in move
+    # Counts are whole PRs from zero, whatever scale the wait chart is on.
+    assert "range: (u, min, max) => [0, max > 0 ? max * 1.15 : 1]," in js
+    assert "incrs: COUNT_INCRS," in js
 
 
 def test_the_percentile_row_is_rewritten_only_when_its_baseline_moves() -> None:
@@ -3688,7 +3792,7 @@ def test_the_linear_scale_is_the_same_axis_without_the_ladder() -> None:
     assert "y: ASINH_Y" in js
     assert "? { distr: 4, asinh: Y_LINEAR_DAYS, range: yRange }" in js
     assert ": { range: yRange }," in js
-    assert "axis(ASINH_Y ? {" in js
+    assert "axis(Object.assign({ size: Y_AXIS_SIZE }, ASINH_Y ? {" in js
     assert "} : { values: dayValues }" in js
     assert js.count("const dayValues = (u, splits) =>") == 1
     assert "if (!ASINH_Y) return [0, max * 1.15];" in js

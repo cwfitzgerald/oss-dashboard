@@ -11,6 +11,7 @@ from oss_dashboard.insights.engine import (
     PERCENTILES,
     AssigneeSpan,
     AuthorWait,
+    Close,
     Note,
     PrTrace,
     PrWaiting,
@@ -21,6 +22,7 @@ from oss_dashboard.insights.engine import (
     Span,
     TraceInterval,
     WeekSample,
+    WeekThroughput,
     WindowWait,
     derive_repository,
     derive_traces,
@@ -31,6 +33,7 @@ from oss_dashboard.insights.engine import (
     snapshot_of,
     week_start,
     weekly_samples,
+    weekly_throughput,
 )
 from oss_dashboard.insights.models import (
     EventKind,
@@ -2609,3 +2612,261 @@ def test_a_week_and_its_snapshot_are_one_reading_of_one_week(seed: int) -> None:
                 for entry in rows
                 if entry.reviewer is not None
             )
+
+
+# -- weekly throughput --------------------------------------------------------
+
+#: The Monday the seeded history's first week starts on.
+MON = week_start(at())
+
+
+def flow(
+    prs: Sequence[PrSnapshot],
+    events: Sequence[TimelineEvent],
+    now: datetime,
+    *,
+    rule: Rule = Rule.ASSIGNEE,
+) -> list[WeekThroughput]:
+    """The throughput of one derivation, the way the page reads it."""
+    return weekly_throughput(prs, derive_traces(prs, events, rule, {}), now)
+
+
+def opened_of(weeks: Sequence[WeekThroughput]) -> list[int]:
+    return [week.opened for week in weeks]
+
+
+def closed_of(weeks: Sequence[WeekThroughput]) -> list[int]:
+    return [week.closed for week in weeks]
+
+
+def peaks_of(weeks: Sequence[WeekThroughput]) -> list[int]:
+    return [week.max_open for week in weeks]
+
+
+def test_throughput_has_nothing_to_say_about_no_pull_requests() -> None:
+    assert weekly_throughput((), (), at(days=30)) == []
+
+
+def test_throughput_reads_the_weeks_the_wait_chart_reads() -> None:
+    """One derivation, one set of weeks: the two charts stand on one x axis."""
+    prs = [snap(1, created_at=MON), snap(2, created_at=MON + timedelta(days=20))]
+    now = MON + timedelta(days=25)
+    samples = weeks(prs, [], now)
+    throughput = flow(prs, [], now)
+    assert [week.week_start for week in throughput] == [
+        sample.week_start for sample in samples
+    ]
+    assert [week.sampled_at for week in throughput] == [
+        sample.sampled_at for sample in samples
+    ]
+
+
+def test_a_filing_counts_in_the_week_that_holds_it() -> None:
+    """Draft or not, a pull request counts once, in the week it was filed."""
+    prs = [
+        snap(1, created_at=MON + timedelta(days=1)),
+        snap(2, created_at=MON + timedelta(days=3), is_draft=True),
+        snap(3, created_at=MON + timedelta(days=9)),
+    ]
+    assert opened_of(flow(prs, [], MON + timedelta(days=17))) == [2, 1, 0]
+
+
+def test_a_filing_on_a_week_start_counts_in_the_week_it_starts() -> None:
+    """The week is half-open, so the boundary belongs to the week it opens."""
+    prs = [snap(1, created_at=MON), snap(2, created_at=MON + timedelta(days=7))]
+    assert opened_of(flow(prs, [], MON + timedelta(days=10))) == [1, 1]
+
+
+def test_a_reopen_is_no_second_filing() -> None:
+    """`opened` counts pull requests filed, not stretches of being open."""
+    pr = snap(1, created_at=MON)
+    events = [
+        tev(EventKind.CLOSED, MON + timedelta(days=1)),
+        tev(EventKind.REOPENED, MON + timedelta(days=8)),
+    ]
+    assert opened_of(flow([pr], events, MON + timedelta(days=10))) == [1, 0]
+
+
+def test_a_close_and_a_merge_count_in_the_week_that_holds_them() -> None:
+    prs = [snap(1, created_at=MON), snap(2, created_at=MON)]
+    events = [
+        tev(EventKind.CLOSED, MON + timedelta(days=2), number=1),
+        tev(EventKind.MERGED, MON + timedelta(days=9), number=2),
+    ]
+    assert closed_of(flow(prs, events, MON + timedelta(days=12))) == [1, 1]
+
+
+def test_a_pull_request_that_closed_twice_in_a_week_counts_once() -> None:
+    """`closed` counts pull requests, so one cannot leave a week twice."""
+    pr = snap(1, created_at=MON)
+    events = [
+        tev(EventKind.CLOSED, MON + timedelta(days=1)),
+        tev(EventKind.REOPENED, MON + timedelta(days=2)),
+        tev(EventKind.CLOSED, MON + timedelta(days=3)),
+        tev(EventKind.REOPENED, MON + timedelta(days=8)),
+        tev(EventKind.MERGED, MON + timedelta(days=9)),
+    ]
+    assert closed_of(flow([pr], events, MON + timedelta(days=12))) == [1, 1]
+
+
+def test_the_open_count_is_the_peak_the_week_reached_not_its_end() -> None:
+    """Two open at once inside the week, one open at its end: the peak is two."""
+    prs = [snap(1, created_at=MON), snap(2, created_at=MON + timedelta(days=3))]
+    events = [tev(EventKind.MERGED, MON + timedelta(days=5), number=1)]
+    assert peaks_of(flow(prs, events, MON + timedelta(days=10))) == [2, 1]
+
+
+def test_a_draft_is_not_open_for_the_open_count() -> None:
+    """The count is of ready pull requests, so draft time does not reach it."""
+    pr = snap(1, created_at=MON, is_draft=True)
+    ready = [tev(EventKind.READY, MON + timedelta(days=9))]
+    assert peaks_of(flow([pr], ready, MON + timedelta(days=10))) == [0, 1]
+    # Back to draft mid-week: that week still peaked at one, the next holds none.
+    back = ready + [tev(EventKind.DRAFT, MON + timedelta(days=15))]
+    assert peaks_of(flow([pr], back, MON + timedelta(days=24))) == [0, 1, 1, 0]
+
+
+def test_a_pull_request_filed_and_closed_as_a_draft_never_counts_open() -> None:
+    pr = snap(1, created_at=MON, is_draft=True)
+    events = [tev(EventKind.CLOSED, MON + timedelta(days=2))]
+    assert peaks_of(flow([pr], events, MON + timedelta(days=10))) == [0, 0]
+
+
+def test_a_close_on_a_week_start_leaves_that_week_empty() -> None:
+    """The open stretch ends where the week begins, so the week holds none of it."""
+    pr = snap(1, created_at=MON)
+    events = [tev(EventKind.MERGED, MON + timedelta(days=7))]
+    assert peaks_of(flow([pr], events, MON + timedelta(days=10))) == [1, 0]
+
+
+def test_the_open_count_holds_across_a_week_that_changed_nothing() -> None:
+    """A PR open all month is one in every week of it, not one in its first."""
+    pr = snap(1, created_at=MON + timedelta(days=1))
+    assert peaks_of(flow([pr], [], MON + timedelta(days=20))) == [1, 1, 1]
+
+
+def test_one_opening_as_another_closes_is_no_peak_of_two() -> None:
+    """Changes at one instant are read together, not one after the other."""
+    when = MON + timedelta(days=3)
+    prs = [snap(1, created_at=MON), snap(2, created_at=when)]
+    events = [tev(EventKind.MERGED, when, number=1)]
+    assert peaks_of(flow(prs, events, MON + timedelta(days=6))) == [1]
+
+
+def test_the_current_week_is_read_at_now() -> None:
+    """A PR filed after the clock cannot be in the week, and none is."""
+    prs = [snap(1, created_at=MON)]
+    now = MON + timedelta(days=2)
+    assert flow(prs, [], now)[-1].sampled_at == now
+    assert peaks_of(flow(prs, [], now)) == [1]
+
+
+def _ready_at(trace: PrTrace, moment: datetime) -> bool:
+    """Whether this PR was open and not a draft at `moment`, read directly.
+
+    A stretch is half-open, so one ending on the moment no longer holds it.
+    """
+
+    def held(spans: Sequence[Span]) -> bool:
+        return any(
+            span.start <= moment and (span.end is None or span.end > moment)
+            for span in spans
+        )
+
+    return held(trace.open_spans) and not held(trace.draft_spans)
+
+
+def _flow_plainly(
+    prs: Sequence[PrSnapshot], traces: Sequence[PrTrace], now: datetime
+) -> list[WeekThroughput]:
+    """`weekly_throughput` written the obvious way: count at every candidate.
+
+    The count can only rise where a PR opens or leaves draft, so the peak of a
+    half-open week is reached at its start or at one of those instants inside
+    it. Each candidate is counted by asking every trace directly.
+    """
+    if not prs:
+        return []
+    running = week_start(min(pr.created_at for pr in prs))
+    final = week_start(now)
+    rises = sorted(
+        {span.start for trace in traces for span in trace.open_spans}
+        | {
+            span.end
+            for trace in traces
+            for span in trace.draft_spans
+            if span.end is not None
+        }
+    )
+    out: list[WeekThroughput] = []
+    while running <= final:
+        instant = now if running == final else running + timedelta(days=7)
+        moments = [running] + [when for when in rises if running < when < instant]
+        out.append(
+            WeekThroughput(
+                week_start=running,
+                sampled_at=instant,
+                opened=sum(
+                    1 for pr in prs if week_start(pr.created_at) == running
+                ),
+                closed=sum(
+                    1
+                    for trace in traces
+                    if any(
+                        week_start(close.when) == running for close in trace.closes
+                    )
+                ),
+                max_open=max(
+                    sum(1 for trace in traces if _ready_at(trace, moment))
+                    for moment in moments
+                ),
+            )
+        )
+        running += timedelta(days=7)
+    return out
+
+
+def _chain(rng: random.Random, span: float, now: datetime) -> tuple[Span, ...]:
+    """A sorted run of non-overlapping stretches, the last sometimes running."""
+    marks = sorted(_moment(rng, span, now) for _ in range(rng.randint(0, 3) * 2))
+    out = [Span(marks[i], marks[i + 1]) for i in range(0, len(marks) - 1, 2)]
+    if out and rng.random() < 0.3:
+        out[-1] = Span(out[-1].start, None)
+    return tuple(out)
+
+
+def _bare_trace(number: int, rng: random.Random, span: float, now: datetime) -> PrTrace:
+    """A trace carrying only what throughput reads: open, draft, and closes."""
+    opens = _chain(rng, span, now)
+    return PrTrace(
+        number=number,
+        side=None,
+        since=None,
+        approved=False,
+        note=None,
+        waits=(),
+        author_waits=(),
+        draft_spans=_chain(rng, span, now),
+        open_spans=opens,
+        closes=tuple(
+            Close(each.end, rng.random() < 0.5)
+            for each in opens
+            if each.end is not None
+        ),
+        approvals=(),
+        assignee_spans=(),
+    )
+
+
+@pytest.mark.parametrize("seed", range(40))
+def test_weekly_throughput_reads_what_the_plain_reading_reads(seed: int) -> None:
+    rng = random.Random(seed)
+    now = at(days=rng.uniform(0, 900), minutes=rng.uniform(0, 1440))
+    span = (now - T0).total_seconds() / 60
+    prs = [
+        snap(number, created_at=now - timedelta(minutes=rng.uniform(0, span)))
+        for number in range(1, rng.randint(1, 12))
+    ]
+    traces = [_bare_trace(pr.number, rng, span, now) for pr in prs]
+
+    assert weekly_throughput(prs, traces, now) == _flow_plainly(prs, traces, now)

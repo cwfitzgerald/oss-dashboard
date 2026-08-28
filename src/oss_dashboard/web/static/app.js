@@ -1178,8 +1178,17 @@
   // ranging from hours to years. The URL may name a plain linear axis instead.
   const Y_LINEAR_DAYS = 1;
   const CHART_HEIGHT = 360;
-  // Room to the right of the plot for the line-end labels.
-  const LABEL_ROOM = 78;
+  // The throughput chart below it: the same weeks, the same window, shorter.
+  const FLOW_HEIGHT = 220;
+  // Fixed, so the two plots' drawing areas start at the same x and a week sits
+  // above its own week.
+  const Y_AXIS_SIZE = 46;
+  // Counts are whole PRs, so the axis must not offer halves of one.
+  const COUNT_INCRS = [1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000];
+  // Room to the right of the plot for the line-end labels, wide enough for the
+  // longest of them ("Max open 1234"). One number for both charts, so their
+  // drawing areas are the same width and a week sits above its own week.
+  const LABEL_ROOM = 88;
   // Under this many pixels a drag is a click that wandered, not a window.
   const DRAG_MIN = 6;
   // 1-3-10 ladder in days; even spacing would crowd the asinh axis's linear
@@ -1212,6 +1221,9 @@
     const holder = $('#insights-chart');
     const tip = $('#insights-tooltip');
     const foot = $('#chartfoot');
+    const flowBox = $('#flowbox');
+    const flowHolder = $('#insights-throughput');
+    const flowTip = $('#insights-throughput-tooltip');
     const FONT = getComputedStyle(document.body).fontFamily;
     const ink = { muted: token('--muted'), grid: token('--border-muted') };
     const series = weekData.percentiles.map((q) => ({
@@ -1284,45 +1296,62 @@
       return ago === 0 ? 'this week' : ago + 'w ago';
     }
 
-    function drawMarks(u) {
+    // The dashed baseline, drawn on both charts, so one week reads across them.
+    function drawCmpLine(u) {
+      const at = WEEKS.indexOf(cmpWeek);
+      if (at < 0) return;
       const dpr = window.devicePixelRatio || 1;
       const ctx = u.ctx;
-      const top = u.bbox.top, bottom = top + u.bbox.height;
       ctx.save();
       ctx.lineWidth = 1;
-      const at = WEEKS.indexOf(cmpWeek);
-      if (at >= 0) {
-        ctx.strokeStyle = ink.muted;
-        ctx.setLineDash([4 * dpr, 3 * dpr]);
-        const cx = Math.round(u.valToPos(u.data[0][at], 'x', true)) + 0.5;
-        ctx.beginPath();
-        ctx.moveTo(cx, top);
-        ctx.lineTo(cx, bottom);
-        ctx.stroke();
-        ctx.setLineDash([]);
-      }
+      ctx.strokeStyle = ink.muted;
+      ctx.setLineDash([4 * dpr, 3 * dpr]);
+      const cx = Math.round(u.valToPos(u.data[0][at], 'x', true)) + 0.5;
+      ctx.beginPath();
+      ctx.moveTo(cx, u.bbox.top);
+      ctx.lineTo(cx, u.bbox.top + u.bbox.height);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // One label a line, in the room the padding left to the right of the plot.
+    // Labels are pushed apart so two lines ending together stay both readable.
+    function drawEndLabels(u, labels) {
+      if (!labels.length) return;
+      const dpr = window.devicePixelRatio || 1;
+      const ctx = u.ctx;
+      ctx.save();
       ctx.font = '600 ' + (11 * dpr) + 'px ' + FONT;
       ctx.textAlign = 'left';
       ctx.textBaseline = 'middle';
-      const labels = [];
-      for (const s of visible()) {
-        const i = lastWithValue(s);
-        if (i >= 0) labels.push({ s, i, y: u.valToPos(valueAt(i, s), 'y', true) });
-      }
       labels.sort((a, b) => b.y - a.y);
       const gap = 13 * dpr;
       for (let i = 1; i < labels.length; i++) {
         labels[i].y = Math.min(labels[i].y, labels[i - 1].y - gap);
       }
-      const over = labels.length ? top + gap / 2 - labels[labels.length - 1].y : 0;
+      const top = u.bbox.top;
+      const over = top + gap / 2 - labels[labels.length - 1].y;
       const x = u.bbox.left + u.bbox.width + 6 * dpr;
       for (const label of labels) {
-        ctx.fillStyle = label.s.colour;
-        ctx.fillText(
-          label.s.key + ' ' + fmtDays(valueAt(label.i, label.s)),
-          x, label.y + Math.max(0, over));
+        ctx.fillStyle = label.colour;
+        ctx.fillText(label.text, x, label.y + Math.max(0, over));
       }
       ctx.restore();
+    }
+
+    function drawMarks(u) {
+      drawCmpLine(u);
+      const labels = [];
+      for (const s of visible()) {
+        const i = lastWithValue(s);
+        if (i < 0) continue;
+        labels.push({
+          colour: s.colour,
+          text: s.key + ' ' + fmtDays(valueAt(i, s)),
+          y: u.valToPos(valueAt(i, s), 'y', true),
+        });
+      }
+      drawEndLabels(u, labels);
     }
 
     function hideHover() {
@@ -1384,6 +1413,17 @@
         '. Hover to preview, click to move it.';
     }
 
+    // One tooltip, placed inside its own card and held clear of both edges.
+    function placeTip(tipEl, boxEl, u, html, left) {
+      tipEl.innerHTML = html;
+      tipEl.style.display = 'block';
+      const bounds = boxEl.getBoundingClientRect();
+      const width = tipEl.getBoundingClientRect().width;
+      const px = left + u.over.getBoundingClientRect().left - bounds.left;
+      tipEl.style.left = Math.min(Math.max(px + 14, 0), bounds.width - width - 4) + 'px';
+      tipEl.style.top = '18px';
+    }
+
     function showAt(i, left) {
       if (!plot) return;
       const week = WEEKS[i];
@@ -1392,15 +1432,11 @@
         const v = valueAt(i, s);
         if (v !== null) parts.push(s.key + ' <b>' + fmtDays(v) + '</b>');
       }
-      tip.innerHTML = '<div class="tt-date">Week of ' + week.label + '</div>' +
+      placeTip(tip, box, plot,
+        '<div class="tt-date">Week of ' + week.label + '</div>' +
         '<div class="tt-line">' + (parts.join(' · ') || 'nothing waiting') + '</div>' +
-        '<div class="tt-line"><b>' + week.count + '</b> PRs waiting for a reviewer</div>';
-      tip.style.display = 'block';
-      const bounds = box.getBoundingClientRect();
-      const width = tip.getBoundingClientRect().width;
-      const px = left + plot.over.getBoundingClientRect().left - bounds.left;
-      tip.style.left = Math.min(Math.max(px + 14, 0), bounds.width - width - 4) + 'px';
-      tip.style.top = '18px';
+        '<div class="tt-line"><b>' + week.count + '</b> PRs waiting for a reviewer</div>',
+        left);
     }
 
     function toggle(button) {
@@ -1469,14 +1505,14 @@
         axis(),
         // The ladder is for the asinh axis alone; a linear one is evenly spaced
         // already, so the library's own ticks are the right ones.
-        axis(ASINH_Y ? {
+        axis(Object.assign({ size: Y_AXIS_SIZE }, ASINH_Y ? {
           splits: (u, ai, min, max) => {
             const kept = Y_TICKS.filter((v) => v >= min && v <= max);
             return kept.length ? kept : [min, max];
           },
           filter: (u, splits) => splits,
           values: dayValues,
-        } : { values: dayValues }),
+        } : { values: dayValues })),
       ],
       series: [{}].concat(series.map((s) => ({
         label: s.key,
@@ -1502,18 +1538,23 @@
     syncChips();
     plot = new uPlot(opts, data, holder);
 
-    // A click is one week: it becomes the baseline and the list becomes that
-    // week's snapshot in the same move.
-    plot.over.addEventListener('click', () => {
-      const at = plot.cursor.idx;
-      if (dragged || at === null || at === undefined) return;
+    // Both plots draw the one comparison week, so a move on either redraws both.
+    const plots = [plot];
+    function pickWeek(at) {
+      if (at === null || at === undefined) return;
       cmpWeek = WEEKS[at];
-      plot.redraw(false);
+      for (const each of plots) each.redraw(false);
       refreshCmp();
       const params = searchNow();
       params.set('cmp', cmpWeek.start);
       params.set('week', cmpWeek.start);
       goInPlace(params);
+    }
+
+    // A click is one week: it becomes the baseline and the list becomes that
+    // week's snapshot in the same move.
+    plot.over.addEventListener('click', () => {
+      if (!dragged) pickWeek(plot.cursor.idx);
     });
 
     // A drag is a window. Both ends fall back to the Monday of the week they
@@ -1542,21 +1583,111 @@
       goInPlace(withRange(from + '..' + to));
     }
     window.addEventListener('mouseup', onUp);
+    // ---- throughput -------------------------------------------------------
+    // The same weeks and the same window, counted rather than measured: what
+    // was filed, what closed or merged, and the highest open non-draft count
+    // the week held. Counts are whole numbers from zero, so this axis is
+    // linear whatever scale the wait chart is mounted on.
+    const flow = [
+      { key: 'opened', field: 'opened', label: 'Opened' },
+      { key: 'closed', field: 'closed', label: 'Closed' },
+      { key: 'maxopen', field: 'maxopen', label: 'Max open' },
+    ].map((s) => Object.assign(s, { colour: token('--chart-' + s.key) }));
+
+    function countAt(i, s) {
+      const value = WEEKS[i][s.field];
+      return typeof value === 'number' ? value : 0;
+    }
+
+    function drawFlowMarks(u) {
+      drawCmpLine(u);
+      drawEndLabels(u, flow.map((s) => ({
+        colour: s.colour,
+        text: s.label + ' ' + countAt(LAST, s),
+        y: u.valToPos(countAt(LAST, s), 'y', true),
+      })));
+    }
+
+    function showFlowAt(i, left) {
+      if (!flowPlot) return;
+      const week = WEEKS[i];
+      const parts = flow.map(
+        (s) => s.label + ' <b>' + countAt(i, s) + '</b>');
+      placeTip(flowTip, flowBox, flowPlot,
+        '<div class="tt-date">Week of ' + week.label + '</div>' +
+        '<div class="tt-line">' + parts.join(' · ') + '</div>',
+        left);
+    }
+
+    let flowPlot = null;
+    if (flowHolder && LAST >= 0) {
+      const flowOpts = {
+        width: Math.max(320, flowHolder.clientWidth),
+        height: FLOW_HEIGHT,
+        padding: [12, LABEL_ROOM, 0, 0],
+        tzDate: (ts) => uPlot.tzDate(new Date(ts * 1000), 'Etc/UTC'),
+        legend: { show: false },
+        cursor: { y: false, drag: { x: false, y: false } },
+        scales: {
+          y: {
+            range: (u, min, max) => [0, max > 0 ? max * 1.15 : 1],
+          },
+        },
+        axes: [
+          axis(),
+          axis({
+            size: Y_AXIS_SIZE,
+            incrs: COUNT_INCRS,
+            values: (u, splits) => splits.map((v) => String(v)),
+          }),
+        ],
+        series: [{}].concat(flow.map((s) => ({
+          label: s.label,
+          stroke: s.colour,
+          width: 2,
+          points: { show: false },
+        }))),
+        hooks: {
+          draw: [drawFlowMarks],
+          setCursor: [(u) => {
+            const at = u.cursor.idx;
+            hoverIdx = at === null || at === undefined ? null : at;
+            if (hoverIdx === null) flowTip.style.display = 'none';
+            else showFlowAt(hoverIdx, u.cursor.left);
+            refreshCmp();
+          }],
+        },
+      };
+      const flowData = [data[0]].concat(
+        flow.map((s) => WEEKS.map((week, i) => countAt(i, s))));
+      flowPlot = new uPlot(flowOpts, flowData, flowHolder);
+      flowPlot.over.addEventListener('click', () => pickWeek(flowPlot.cursor.idx));
+      plots.push(flowPlot);
+    }
+
     let drawn = opts.width;
+    let flowDrawn = flowPlot ? flowPlot.width : 0;
     const watcher = new ResizeObserver(() => {
       const width = Math.max(320, holder.clientWidth);
-      if (width === drawn) return;
-      drawn = width;
-      plot.setSize({ width, height: CHART_HEIGHT });
+      if (width !== drawn) {
+        drawn = width;
+        plot.setSize({ width, height: CHART_HEIGHT });
+      }
+      if (!flowPlot) return;
+      const flowWidth = Math.max(320, flowHolder.clientWidth);
+      if (flowWidth === flowDrawn) return;
+      flowDrawn = flowWidth;
+      flowPlot.setSize({ width: flowWidth, height: FLOW_HEIGHT });
     });
     watcher.observe(holder);
+    if (flowHolder) watcher.observe(flowHolder);
     refreshCmp();
     chart = {
       toggle,
       destroy: () => {
         window.removeEventListener('mouseup', onUp);
         watcher.disconnect();
-        plot.destroy();
+        for (const each of plots) each.destroy();
       },
     };
   }

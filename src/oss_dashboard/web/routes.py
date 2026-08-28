@@ -57,12 +57,14 @@ from ..insights.engine import (
     Side,
     SnapshotEntry,
     WeekSample,
+    WeekThroughput,
     WindowWait,
     derive_traces,
     has_write,
     snapshot_of,
     waiting_now,
     weekly_samples,
+    weekly_throughput,
 )
 from ..insights.history import wait_history
 from ..insights.models import (
@@ -826,9 +828,10 @@ def _pct_days(sample: WeekSample, q: int) -> float | None:
     return None if delta is None else round(delta.total_seconds() / 86400, 3)
 
 
-#: What the chart is, in words. The drawn window is named after it, on the
+#: What each chart is, in words. The drawn window is named after it, on the
 #: chart's own label and on the caption of the table that carries the same data.
 _CHART_LABEL = "Weekly percentiles of reviewer wait"
+_THROUGHPUT_LABEL = "Weekly PR throughput"
 
 
 @dataclass(frozen=True, slots=True)
@@ -846,14 +849,14 @@ class ChartWindow:
     label: str
 
 
-def _window_label(weeks: Sequence[WeekSample]) -> str:
-    if not weeks:
-        return f"{_CHART_LABEL}, no weeks to draw"
-    first = display.week_label(weeks[0].week_start)
-    if len(weeks) == 1:
-        return f"{_CHART_LABEL}, the week of {first}"
-    last = display.week_label(weeks[-1].week_start)
-    return f"{_CHART_LABEL}, {len(weeks)} weeks from {first} to {last}"
+def _window_label(starts: Sequence[datetime], what: str = _CHART_LABEL) -> str:
+    if not starts:
+        return f"{what}, no weeks to draw"
+    first = display.week_label(starts[0])
+    if len(starts) == 1:
+        return f"{what}, the week of {first}"
+    last = display.week_label(starts[-1])
+    return f"{what}, {len(starts)} weeks from {first} to {last}"
 
 
 def _chart_window(samples: Sequence[WeekSample], view: InsightsView) -> ChartWindow:
@@ -874,7 +877,9 @@ def _chart_window(samples: Sequence[WeekSample], view: InsightsView) -> ChartWin
         }
         for sample in weeks
     )
-    return ChartWindow(drawn, rows, _window_label(weeks))
+    return ChartWindow(
+        drawn, rows, _window_label([sample.week_start for sample in weeks])
+    )
 
 
 def _pct_text(sample: WeekSample, q: int) -> str:
@@ -882,19 +887,48 @@ def _pct_text(sample: WeekSample, q: int) -> str:
     return "—" if days is None else display.days_text(days)
 
 
+def _throughput_window(
+    throughput: Sequence[WeekThroughput], drawn: Sequence[bool]
+) -> ChartWindow:
+    """The throughput chart's own table and label, on the shared drawn window.
+
+    The two charts read the same weeks from the same derivation, so the mask the
+    wait chart's range produced is the mask this one draws under: one range
+    axis, one window, two readings of the weeks inside it.
+    """
+    weeks = [week for week, shown in zip(throughput, drawn, strict=True) if shown]
+    rows = tuple(
+        {
+            "label": display.week_label(week.week_start),
+            "cells": (str(week.opened), str(week.closed), str(week.max_open)),
+        }
+        for week in weeks
+    )
+    return ChartWindow(
+        tuple(drawn),
+        rows,
+        _window_label([week.week_start for week in weeks], _THROUGHPUT_LABEL),
+    )
+
+
 def _weeks_payload(
     samples: Sequence[WeekSample],
     view: InsightsView,
     comparison: datetime | None,
     drawn: tuple[bool, ...] = (),
+    throughput: Sequence[WeekThroughput] = (),
 ) -> dict[str, object]:
-    """What the chart draws from. Percentiles are fractional days.
+    """What both charts draw from. Percentiles are fractional days.
 
     A week nothing was waiting in carries no percentiles, so the chart can draw
     the gap as a gap rather than as a fall to zero. Every week travels, each one
     saying whether the drawn window holds it: the whole history is what the
     baseline is found in, and the window is the server's reading, not a second
     one the script makes of the query.
+
+    Throughput counts ride on the same weeks, because both charts read one
+    derivation over one set of weeks and share the window and the comparison
+    week drawn on them.
     """
     return {
         "weeks": [
@@ -904,8 +938,13 @@ def _weeks_payload(
                 "count": sample.count,
                 "win": bool(shown),
                 "p": {str(q): _pct_days(sample, q) for q in sample.percentiles},
+                "opened": through.opened,
+                "closed": through.closed,
+                "maxopen": through.max_open,
             }
-            for sample, shown in zip(samples, drawn, strict=True)
+            for sample, shown, through in zip(
+                samples, drawn, throughput, strict=True
+            )
         ],
         "percentiles": list(PERCENTILES),
         "visible": list(view.percentiles),
@@ -1062,8 +1101,10 @@ def _derive_insights(
         for pr, derived in zip(read.prs, waiting, strict=True)
     ]
     samples = weekly_samples(read.prs, waiting, now)
+    throughput = weekly_throughput(read.prs, traces, now)
     comparison = _comparison_week(view, samples)
     window = _chart_window(samples, view)
+    flow = _throughput_window(throughput, window.drawn)
     state = read.state
     derived = {
         "pr_count": len(read.prs),
@@ -1092,8 +1133,10 @@ def _derive_insights(
         "pct_stats": _pct_stats(samples, comparison, view),
         "chart_table": window.rows,
         "chart_label": window.label,
+        "throughput_table": flow.rows,
+        "throughput_label": flow.label,
         "weeks_json": display.embed_json(
-            _weeks_payload(samples, view, comparison, window.drawn)
+            _weeks_payload(samples, view, comparison, window.drawn, throughput)
         ),
         **_chart_range_state(view),
         "snapshot": None
@@ -1143,6 +1186,8 @@ async def _insights_context(request: Request) -> dict[str, object]:
         "snapshot": None,
         "chart_table": empty.rows,
         "chart_label": empty.label,
+        "throughput_table": (),
+        "throughput_label": _window_label((), _THROUGHPUT_LABEL),
         "weeks_json": display.embed_json(_weeks_payload((), view, None)),
         # The button belongs to the fragment, so both routes have to say whether
         # a fetch is wired up.

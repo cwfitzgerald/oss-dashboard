@@ -179,4 +179,42 @@
     </table>
   </details>
 </div>
+
+{# Throughput, on the weeks and the window the chart above already read. It
+   carries no range control of its own: one window governs both, and clicking a
+   week here moves the same comparison week and the same snapshot. #}
+<div class="chartcard">
+  <div class="chead">
+    <h3>Throughput, weekly</h3>
+    <span class="sub">what opened, what closed, and the peak open non-draft count</span>
+    <div class="chartlegend">
+      <span style="--pc:var(--chart-opened)"><span class="sw"></span>Opened</span>
+      <span style="--pc:var(--chart-closed)"><span class="sw"></span>Closed or merged</span>
+      <span style="--pc:var(--chart-maxopen)"><span class="sw"></span>Max open</span>
+    </div>
+  </div>
+  <div class="chartbox" id="flowbox">
+    <div id="insights-throughput" role="img" aria-label="{{ throughput_label }}"></div>
+    <div class="tooltip" id="insights-throughput-tooltip"></div>
+  </div>
+  <details class="astable"><summary>As table</summary>
+    <table>
+      <caption>{{ throughput_label }}</caption>
+      <tr>
+        <th scope="col">Week</th>
+        <th scope="col">Opened</th>
+        <th scope="col">Closed or merged</th>
+        <th scope="col">Max open</th>
+      </tr>
+      {% for week in throughput_table %}
+      <tr>
+        <td>{{ week.label }}</td>
+        {% for cell in week.cells %}
+        <td>{{ cell }}</td>
+        {% endfor %}
+      </tr>
+      {% endfor %}
+    </table>
+  </details>
+</div>
 {% endif %}
