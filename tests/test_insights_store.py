@@ -235,6 +235,41 @@ def test_an_unreadable_pr_leaves_every_read_a_derivation_makes(store: Store) -> 
     assert insights.unreadable_numbers(REPO) == (2,)
 
 
+def test_an_excluded_author_leaves_every_read_a_derivation_makes(
+    store: Store,
+) -> None:
+    insights = InsightsStore(store)
+    insights.upsert_pr(REPO, snap(1))
+    insights.upsert_pr(REPO, snap(2, author="Mergify"))
+    insights.upsert_pr(REPO, snap(3, author="mergify"))
+    insights.upsert_pr(REPO, snap(4))
+    for number in (1, 2):
+        insights.replace_events(REPO, number, [tev(f"k{number}", number=number)])
+    insights.mark_unreadable(REPO, 3)
+    insights.mark_unreadable(REPO, 4)
+
+    assert [pr.number for pr in insights.prs(REPO, ["MERGIFY"])] == [1]
+    assert insights.skipped_count(REPO, ["mergify"]) == 1
+    # The store still holds them: only the reads that pass the list skip them.
+    assert [pr.number for pr in insights.prs(REPO)] == [1, 2]
+    assert insights.skipped_count(REPO) == 2
+
+
+def test_author_counts_cover_every_repository_and_every_row(store: Store) -> None:
+    insights = InsightsStore(store)
+    insights.upsert_pr(REPO, snap(1, author="mergify"))
+    insights.upsert_pr(REPO, snap(2, author="Mergify"))
+    insights.upsert_pr("bevyengine/bevy", snap(1, author="mergify"))
+    insights.upsert_pr(REPO, snap(3))
+    insights.mark_unreadable(REPO, 2)
+
+    assert insights.author_counts(["Mergify", "nobody"]) == {
+        "Mergify": 3,
+        "nobody": 0,
+    }
+    assert insights.author_counts([]) == {}
+
+
 def test_a_whole_timeline_clears_the_unreadable_mark(store: Store) -> None:
     insights = InsightsStore(store)
     insights.upsert_pr(REPO, snap(2))

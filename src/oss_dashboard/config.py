@@ -35,6 +35,7 @@ __all__ = [
     "DATABASE_FILENAME",
     "DEFAULT_HOST",
     "DEFAULT_DASHBOARD_TIERS",
+    "DEFAULT_INSIGHTS_EXCLUDED_AUTHORS",
     "DEFAULT_INSIGHTS_RATE_LIMIT_FLOOR",
     "DEFAULT_INSIGHTS_TIERS",
     "DEFAULT_LOG_CLUSTER_WINDOW",
@@ -74,6 +75,10 @@ DEFAULT_LOG_CLUSTER_WINDOW = timedelta(minutes=10)
 
 #: The remaining rate-limit points an insights press stops at, as shipped.
 DEFAULT_INSIGHTS_RATE_LIMIT_FLOOR = 1000
+
+#: The authors whose pull requests Insights excludes, as shipped. Mergify's merge
+#: queue opens a draft PR to test each merge and closes it within the hour.
+DEFAULT_INSIGHTS_EXCLUDED_AUTHORS: tuple[str, ...] = ("mergify",)
 
 
 class ConfigError(Exception):
@@ -325,6 +330,9 @@ def _default_log_table() -> Any:
 def _default_insights_table() -> Any:
     table = tomlkit.table()
     table["rate_limit_floor"] = DEFAULT_INSIGHTS_RATE_LIMIT_FLOOR
+    table["excluded_authors"] = tomlkit.array(
+        list(DEFAULT_INSIGHTS_EXCLUDED_AUTHORS)
+    )
     return table
 
 
@@ -693,6 +701,32 @@ class Config:
         if value < 0:
             raise ConfigError("insights.rate_limit_floor cannot be negative")
         self._table("insights")["rate_limit_floor"] = value
+
+    @property
+    def insights_excluded_authors(self) -> tuple[str, ...]:
+        """Logins whose pull requests Insights excludes, in the order written.
+
+        A missing key is the shipped list; an empty list excludes nothing.
+        """
+        raw = self._doc.get("insights", {}).get("excluded_authors")
+        if raw is None:
+            return DEFAULT_INSIGHTS_EXCLUDED_AUTHORS
+        if isinstance(raw, str) or not isinstance(raw, Iterable):
+            raise ConfigError(
+                f"insights.excluded_authors must be a list; got {raw!r}"
+            )
+        return tuple(text for value in raw if (text := str(value).strip()))
+
+    def set_insights_excluded_authors(self, logins: Iterable[str]) -> None:
+        """Write the list, each login once, ignoring case."""
+        array = tomlkit.array()
+        seen: set[str] = set()
+        for login in logins:
+            text = str(login).strip().lstrip("@")
+            if text and text.lower() not in seen:
+                seen.add(text.lower())
+                array.append(text)
+        self._table("insights")["excluded_authors"] = array
 
     # -- wait clock tiers -----------------------------------------------------
 
@@ -1136,6 +1170,7 @@ class Config:
             ("priorities.bot_logins", lambda: self.bot_logins),
             ("log.cluster_window_minutes", lambda: self.log_cluster_window),
             ("insights.rate_limit_floor", lambda: self.insights_rate_limit_floor),
+            ("insights.excluded_authors", lambda: self.insights_excluded_authors),
             ("wait_tiers.dashboard", lambda: self.wait_tiers),
             ("wait_tiers.insights", lambda: self.insights_wait_tiers),
             ("repositories", lambda: self.repositories),

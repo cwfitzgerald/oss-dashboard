@@ -1018,6 +1018,66 @@ async def test_an_unreadable_pull_request_is_left_out_of_the_page(
     assert "4 PRs tracked" in page
 
 
+def seed_merge_queue(harness: Harness) -> None:
+    """Two merge queue drafts beside `seed`'s rows: one whole, one unreadable."""
+    for number, title in ((6, "merge queue: checking #2"), (7, "merge queue: checking #3")):
+        harness.insights.upsert_pr(
+            REPO,
+            snap(
+                number,
+                title=title,
+                author="mergify",
+                author_association="NONE",
+                is_draft=True,
+                state=PrState.CLOSED,
+                created_at=ago(days=3),
+                closed_at=ago(days=3) + timedelta(minutes=40),
+            ),
+        )
+    harness.insights.replace_events(
+        REPO,
+        6,
+        [tev("c6", 6, EventKind.CLOSED, ago(days=3) + timedelta(minutes=40))],
+    )
+    harness.insights.mark_unreadable(REPO, 7)
+
+
+@pytest.mark.anyio
+async def test_an_excluded_author_is_left_out_of_the_page(web: Harness) -> None:
+    seed(web)
+    seed_merge_queue(web)
+
+    async with client(web) as http:
+        page = (await http.get("/insights?state=all&q=merge")).text
+        everything = (await http.get("/insights?state=all")).text
+        panel = await http.get("/insights/history?number=6")
+
+    assert rows_of(page) == []
+    assert "merge queue" not in everything
+    assert "mergify" not in everything
+    # Neither the tracked count nor the skipped count names them.
+    assert "5 PRs tracked" in everything
+    assert 'id="insights-unreadable"' not in everything
+    assert panel.status_code == 404
+
+
+@pytest.mark.anyio
+async def test_a_change_to_the_excluded_list_recomputes_the_page(
+    web: Harness,
+) -> None:
+    seed(web)
+    seed_merge_queue(web)
+
+    async with client(web) as http:
+        before = (await http.get("/insights?state=all")).text
+        web.config.set_insights_excluded_authors([])
+        after = (await http.get("/insights?state=all")).text
+
+    assert "6" not in rows_of(before)
+    assert "6" in rows_of(after)
+    assert "6 PRs tracked" in after
+
+
 @pytest.mark.anyio
 async def test_a_repository_never_refreshed_says_so(web: Harness) -> None:
     async with client(web) as http:

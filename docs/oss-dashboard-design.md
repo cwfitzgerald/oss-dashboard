@@ -197,6 +197,10 @@ The "waiting longer than" filter on each page offers exactly that page's thresho
 
 The shipped dashboard list is 3d and 1w. The shipped insights list is 3d and 21d. The settings screen edits both: add, remove, change a threshold, recolor.
 
+### Insights excluded authors
+
+A list of logins whose pull requests Insights excludes (see Excluded authors in the Insights design). The settings screen adds and removes logins. Next to each login it shows how many stored pull requests that login matches, over all repositories in the insights store. This count comes from the stored rows when the page loads and after each change to the list; it is local and contacts GitHub for nothing. This list is separate from the bot list under Priority levels: that list sets where a dashboard item enters, and this one removes a PR from Insights.
+
 ### Data management
 
 Two erase buttons, each behind a confirmation that requires typing what it erases. **Erase insights data** drops the insights store; it is a rebuildable cache, so the only cost is the backfill that restores it. **Erase dashboard data** deletes the event log, the run records, and everything derived from them — items, states, clocks, watermarks. That log is the record of my actions and cannot be rebuilt: dones, snoozes, reminders, and history go with it, and the next refresh starts over as a first refresh does. The settings file survives both. Neither button erases while the refresh that writes into it is running; the press is refused and says to wait, because a half-erased store is the one thing an erase must not produce.

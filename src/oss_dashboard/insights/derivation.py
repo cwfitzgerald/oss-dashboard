@@ -32,6 +32,8 @@ class DerivationKey(NamedTuple):
     repo: str
     rule: Rule
     version: int
+    #: The excluded author logins, lowercased and sorted.
+    excluded: tuple[str, ...] = ()
 
 
 class Derivations:

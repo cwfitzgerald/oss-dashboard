@@ -13,7 +13,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -35,6 +35,7 @@ from starlette.staticfiles import StaticFiles
 from ..bus import Message
 from ..config import (
     DEFAULT_DASHBOARD_TIERS,
+    DEFAULT_INSIGHTS_EXCLUDED_AUTHORS,
     DEFAULT_INSIGHTS_RATE_LIMIT_FLOOR,
     DEFAULT_INSIGHTS_TIERS,
     DEFAULT_LOG_CLUSTER_WINDOW,
@@ -191,6 +192,13 @@ def _rate_limit_floor(config: Config) -> int:
         return DEFAULT_INSIGHTS_RATE_LIMIT_FLOOR
 
 
+def _excluded_authors(config: Config) -> tuple[str, ...]:
+    try:
+        return config.insights_excluded_authors
+    except ConfigError:
+        return DEFAULT_INSIGHTS_EXCLUDED_AUTHORS
+
+
 def _item_id(request: Request, form: FormData | None = None) -> str:
     if form is not None and form.get("item_id"):
         return str(form["item_id"])
@@ -345,6 +353,10 @@ def _settings_context(
                 _cluster_window(config).total_seconds() // 60
             ),
             "rate_limit_floor": _rate_limit_floor(config),
+            # Local counts over the stored rows, so a mistyped login reads 0.
+            "excluded_authors": InsightsStore(store).author_counts(
+                _excluded_authors(config)
+            ),
             "theme_attr": _theme_attr(config),
             "repositories": _repositories(config),
             "presets": service.snooze_presets,
@@ -1066,25 +1078,30 @@ class _InsightsRead:
 
 
 def _read_insights(
-    store: InsightsStore, derivations: Derivations, name: str, view: InsightsView
+    store: InsightsStore,
+    derivations: Derivations,
+    name: str,
+    view: InsightsView,
+    excluded: Iterable[str],
 ) -> _InsightsRead:
     """Every query one render makes, on the thread that owns the connection.
 
     The version is read with the rows and nothing awaits between them, so it
     names the rows read. A write landing while the render computes moves the
     version on; the entry this render stores under the old version is never
-    read again.
+    read again. A pull request by an `excluded` author is not read at all.
     """
-    key = DerivationKey(name, view.rule, store.data_version(name))
+    logins = tuple(sorted({login.lower() for login in excluded}))
+    key = DerivationKey(name, view.rule, store.data_version(name), logins)
     traces = derivations.get(key)
     return _InsightsRead(
-        prs=store.prs(name),
+        prs=store.prs(name, logins),
         permissions=store.permissions(name),
         state=store.repo_state(name),
         key=key,
         traces=traces,
         events=() if traces is not None else store.events(name),
-        unreadable=store.skipped_count(name),
+        unreadable=store.skipped_count(name, logins),
     )
 
 
@@ -1203,7 +1220,13 @@ async def _insights_context(request: Request) -> dict[str, object]:
         return context
 
     derivations = _derivations(request)
-    read = _read_insights(insights_store, derivations, repo.full_name, view)
+    read = _read_insights(
+        insights_store,
+        derivations,
+        repo.full_name,
+        view,
+        _excluded_authors(service.config),
+    )
     derived, traces = await run_in_threadpool(_derive_insights, read, view, now)
     if read.traces is None:
         derivations.put(read.key, traces)
@@ -1340,7 +1363,11 @@ async def insights_history(request: Request) -> Response:
         return Response(status_code=404)
     derivations = _derivations(request)
     read = _read_insights(
-        InsightsStore(service.store), derivations, repo.full_name, view
+        InsightsStore(service.store),
+        derivations,
+        repo.full_name,
+        view,
+        _excluded_authors(service.config),
     )
     context, traces = await run_in_threadpool(
         _read_history,
@@ -1977,6 +2004,39 @@ async def set_insights_settings(request: Request) -> Response:
     return _settings_redirect(_persist(request))
 
 
+async def add_excluded_author(request: Request) -> Response:
+    """Exclude one more author's pull requests from Insights."""
+    form = await request.form()
+    config = _config(request)
+    login = str(form.get("login", "")).strip().lstrip("@")
+    if not login:
+        return _settings_redirect("an excluded author needs a login")
+    current = _excluded_authors(config)
+    if login.lower() in {entry.lower() for entry in current}:
+        return _settings_redirect(f"{login} is already excluded")
+    try:
+        config.set_insights_excluded_authors([*current, login])
+    except ConfigError as exc:
+        return _settings_redirect(str(exc))
+    return _settings_redirect(_persist(request))
+
+
+async def remove_excluded_author(request: Request) -> Response:
+    """Stop excluding one author's pull requests from Insights."""
+    form = await request.form()
+    config = _config(request)
+    login = str(form.get("login", "")).strip().lower()
+    current = _excluded_authors(config)
+    kept = [entry for entry in current if entry.lower() != login]
+    if len(kept) == len(current):
+        return _settings_redirect("no such excluded author")
+    try:
+        config.set_insights_excluded_authors(kept)
+    except ConfigError as exc:
+        return _settings_redirect(str(exc))
+    return _settings_redirect(_persist(request))
+
+
 def _split_full_name(raw: str) -> tuple[str, str] | None:
     owner, _, name = raw.strip().partition("/")
     if not owner or not name or "/" in name:
@@ -2550,6 +2610,16 @@ def build_routes() -> list:
         Route("/settings/snooze", _settings_json(save_snooze_settings), methods=["POST"]),
         Route("/settings/log", _settings_json(set_log_settings), methods=["POST"]),
         Route("/settings/insights", _settings_json(set_insights_settings), methods=["POST"]),
+        Route(
+            "/settings/insights/excluded/add",
+            _settings_json(add_excluded_author),
+            methods=["POST"],
+        ),
+        Route(
+            "/settings/insights/excluded/remove",
+            _settings_json(remove_excluded_author),
+            methods=["POST"],
+        ),
         Route("/settings/priorities", _settings_json(save_priority_levels), methods=["POST"]),
         Route("/settings/priorities/add", _settings_json(add_priority_level), methods=["POST"]),
         Route("/settings/priorities/move", _settings_json(move_priority_level), methods=["POST"]),

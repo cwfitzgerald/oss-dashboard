@@ -3142,6 +3142,88 @@ async def test_a_bad_rate_limit_floor_is_refused(web: Harness) -> None:
     assert "rate_limit_floor" not in web.path.read_text(encoding="utf-8")
 
 
+def _seed_authors(web: Harness, *authors: str) -> None:
+    """One stored pull request per author, each in wgpu."""
+    from oss_dashboard.insights.models import PrSnapshot, PrState
+    from oss_dashboard.insights.store import InsightsStore
+
+    now = datetime.now(timezone.utc)
+    store = InsightsStore(web.service.store)
+    for number, author in enumerate(authors, start=1):
+        store.upsert_pr(
+            "gfx-rs/wgpu",
+            PrSnapshot(
+                number=number,
+                node_id=f"PR_{number}",
+                title=f"pull request {number}",
+                author=author,
+                author_association="NONE",
+                state=PrState.CLOSED,
+                is_draft=True,
+                created_at=now - timedelta(days=1),
+                updated_at=now - timedelta(days=1),
+                closed_at=now - timedelta(days=1),
+                merged_at=None,
+                assignees=(),
+            ),
+        )
+
+
+def _excluded_rows(page: str) -> list[tuple[str, str]]:
+    """Each excluded login and the count drawn next to it."""
+    return re.findall(r"<td><code>([^<]+)</code></td>\s*<td>(\d+)</td>", page)
+
+
+@pytest.mark.anyio
+async def test_the_excluded_authors_show_how_many_stored_prs_each_matches(
+    web: Harness,
+) -> None:
+    _seed_authors(web, "mergify", "Mergify", "quartzvale")
+    async with client(web) as http:
+        page = (await http.get("/settings")).text
+    assert _excluded_rows(page) == [("mergify", "2")]
+
+
+@pytest.mark.anyio
+async def test_an_excluded_author_is_added_and_removed_from_the_settings_page(
+    web: Harness,
+) -> None:
+    _seed_authors(web, "mergify", "quartzvale")
+    async with client(web) as http:
+        added = await http.post(
+            "/settings/insights/excluded/add", data={"login": "@QuartzVale"}
+        )
+        assert added.status_code == 303
+        assert "error=" not in added.headers["location"]
+        assert _excluded_rows((await http.get("/settings")).text) == [
+            ("mergify", "1"),
+            ("QuartzVale", "1"),
+        ]
+
+        removed = await http.post(
+            "/settings/insights/excluded/remove", data={"login": "mergify"}
+        )
+        assert removed.status_code == 303
+        assert _excluded_rows((await http.get("/settings")).text) == [
+            ("QuartzVale", "1"),
+        ]
+
+    written = web.path.read_text(encoding="utf-8")
+    assert 'excluded_authors = ["QuartzVale"]' in written
+    assert "# Kept by hand. This comment must survive every settings write." in written
+
+
+@pytest.mark.anyio
+async def test_a_login_already_excluded_is_refused(web: Harness) -> None:
+    async with client(web) as http:
+        response = await http.post(
+            "/settings/insights/excluded/add", data={"login": "MERGIFY"}
+        )
+    assert response.status_code == 303
+    assert "error=" in response.headers["location"]
+    assert "excluded_authors" not in web.path.read_text(encoding="utf-8")
+
+
 def test_the_log_page_replaces_its_feed_when_a_run_ends() -> None:
     """No polling and no second SSE topic: one fetch of the fragment."""
     js = _app_js()

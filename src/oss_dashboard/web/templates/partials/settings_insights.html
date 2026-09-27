@@ -8,4 +8,30 @@
     </label>
     <button class="btn primary nojs" type="submit">Save</button>
   </form>
+
+  <h3 class="sub">Excluded authors</h3>
+  <p class="note">Insights leaves out every pull request by these authors. The count is the stored pull requests each login matches, over every repository.</p>
+  <table class="tbl">
+    <thead><tr><th>Login</th><th>Pull requests</th><th></th></tr></thead>
+    <tbody>
+      {% for login, count in excluded_authors.items() %}
+      <tr>
+        <td><code>{{ login }}</code></td>
+        <td>{{ count }}</td>
+        <td>
+          <form method="post" action="/settings/insights/excluded/remove" class="inline">
+            <input type="hidden" name="login" value="{{ login }}">
+            <button class="btn" type="submit">Remove</button>
+          </form>
+        </td>
+      </tr>
+      {% else %}
+      <tr><td colspan="3" class="note">No excluded authors, so Insights reads every pull request.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  <form method="post" action="/settings/insights/excluded/add" class="inline">
+    <input type="text" name="login" placeholder="mergify" aria-label="Login to exclude" required>
+    <button class="btn primary" type="submit">Exclude</button>
+  </form>
 </section>

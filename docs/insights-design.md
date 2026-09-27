@@ -34,6 +34,10 @@ Draft time waits for no one and runs no clock.
 
 A close or a merge ends the current interval. Nothing is lost by it: every completed reviewer-wait interval is kept, so a closed PR still reports its total time waiting for a reviewer, and history keeps feeding the graph.
 
+## Excluded authors
+
+Some pull requests are machinery, not work: a merge queue opens a draft PR to test each merge and closes it within the hour. A configured list of excluded authors removes these PRs from the page. A PR whose author login matches an entry, ignoring case, derives nothing: it is not in the list, the counts, the snapshots, the stat block, the graph, or the weekly table, and no search or filter finds it. The page does not count or mention excluded PRs. The store still holds them, because the store is a cache of GitHub. Export carries them, and a change to the list recomputes locally and fetches nothing. The list excludes PRs by their author only. An excluded author's reviews and comments on other PRs count as the response rule says. The shipped list is `mergify`.
+
 ## The graph
 
 One chart shows how long PRs wait for a reviewer. It shows a weekly distribution from the earliest stored PR to now. A week starts at Monday 00:00 UTC. A week counts each PR that was ready and waiting for a reviewer at any time in the week. Each PR contributes the longest wait that it reached in that week. A PR that still waits at the sample time contributes its wait at that time. The sample time is the end of the week, or now for the current week. Percentiles use linear interpolation between adjacent ranked values. A vendored uPlot draws the chart. It uses one static file, no build step, and no CDN.

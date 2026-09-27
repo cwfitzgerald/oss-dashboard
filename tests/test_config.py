@@ -8,6 +8,7 @@ import pytest
 from oss_dashboard.config import (
     DEFAULT_DASHBOARD_TIERS,
     DEFAULT_HOST,
+    DEFAULT_INSIGHTS_EXCLUDED_AUTHORS,
     DEFAULT_INSIGHTS_RATE_LIMIT_FLOOR,
     DEFAULT_LOG_CLUSTER_WINDOW,
     DEFAULT_PORT,
@@ -530,6 +531,44 @@ def test_a_hand_written_comment_survives_a_rate_limit_floor_write(
     written = path.read_text(encoding="utf-8")
     assert "# mine, by hand" in written
     assert "rate_limit_floor = 600" in written
+
+
+# --- the insights excluded authors --------------------------------------------
+
+
+def test_the_excluded_authors_default_to_mergify() -> None:
+    assert DEFAULT_INSIGHTS_EXCLUDED_AUTHORS == ("mergify",)
+    assert Config.defaults().insights_excluded_authors == ("mergify",)
+
+
+def test_a_file_without_the_key_excludes_the_shipped_list() -> None:
+    config = Config.from_string("[insights]\nrate_limit_floor = 400\n")
+    assert config.insights_excluded_authors == ("mergify",)
+
+
+def test_an_empty_excluded_list_excludes_nothing() -> None:
+    config = Config.from_string("[insights]\nexcluded_authors = []\n")
+    assert config.insights_excluded_authors == ()
+    assert config.validate() == []
+
+
+def test_the_excluded_authors_round_trip_through_the_file(tmp_path: Path) -> None:
+    path = tmp_path / "config.toml"
+    config = Config.defaults(path)
+    config.set_insights_excluded_authors(["mergify", "@queue-bot", "Mergify", " "])
+    config.save()
+
+    assert Config.load(path).insights_excluded_authors == ("mergify", "queue-bot")
+
+
+def test_an_excluded_authors_value_that_is_not_a_list_is_a_problem() -> None:
+    config = Config.from_string('[insights]\nexcluded_authors = "mergify"\n')
+    with pytest.raises(ConfigError):
+        config.insights_excluded_authors
+    assert any(
+        problem.startswith("insights.excluded_authors")
+        for problem in config.validate()
+    )
 
 
 def test_a_zero_rate_limit_floor_is_allowed() -> None:

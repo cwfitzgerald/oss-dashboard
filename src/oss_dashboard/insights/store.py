@@ -44,6 +44,15 @@ _VERSIONS: MutableMapping[Store, dict[str, int]] = WeakKeyDictionary()
 _DERIVABLE = "unreadable = 0 AND timeline_pending = 0"
 
 
+def _not_authored_by(excluded: Iterable[str]) -> tuple[str, tuple[str, ...]]:
+    """An SQL condition and its parameters: no author in `excluded`, ignoring case."""
+    logins = tuple(sorted({login.lower() for login in excluded}))
+    if not logins:
+        return "", ()
+    marks = ", ".join("?" for _ in logins)
+    return f" AND lower(author) NOT IN ({marks})", logins
+
+
 class StoredTotals(NamedTuple):
     """How much the insights store holds, over every repository."""
 
@@ -232,32 +241,55 @@ class InsightsStore:
             ),
         )
 
-    def prs(self, repo: str) -> list[PrSnapshot]:
+    def prs(self, repo: str, excluded: Iterable[str] = ()) -> list[PrSnapshot]:
         """Every pull request a timeline can be derived from.
 
         An unreadable one is left out, and so is one whose timeline a press still
         owes: nothing on the page may rest on a timeline we do not hold whole. A
-        snapshot on its own would derive a lifetime the events never showed.
+        snapshot on its own would derive a lifetime the events never showed. A
+        pull request whose author is in `excluded` is left out too.
         """
+        authored, logins = _not_authored_by(excluded)
         rows = self._store.connection.execute(
-            f"SELECT * FROM insights_prs WHERE repo = ? AND {_DERIVABLE}"
+            f"SELECT * FROM insights_prs WHERE repo = ? AND {_DERIVABLE}{authored}"
             " ORDER BY number",
-            (_repo_key(repo),),
+            (_repo_key(repo), *logins),
         ).fetchall()
         return [pr for row in rows if (pr := _row_to_pr(row)) is not None]
 
-    def skipped_count(self, repo: str) -> int:
+    def skipped_count(self, repo: str, excluded: Iterable[str] = ()) -> int:
         """Pull requests no derivation may read, so the page can say how many.
 
         Unreadable and timeline-pending both: either way the store holds no whole
-        timeline, and either way a later press tries again.
+        timeline, and either way a later press tries again. A pull request whose
+        author is in `excluded` is not counted.
         """
+        authored, logins = _not_authored_by(excluded)
         row = self._store.connection.execute(
             "SELECT COUNT(*) AS n FROM insights_prs WHERE repo = ?"
-            f" AND NOT ({_DERIVABLE})",
-            (_repo_key(repo),),
+            f" AND NOT ({_DERIVABLE}){authored}",
+            (_repo_key(repo), *logins),
         ).fetchone()
         return int(row["n"])
+
+    def author_counts(self, logins: Iterable[str]) -> dict[str, int]:
+        """How many stored pull requests each login authored, over every repository.
+
+        Every stored row counts, unreadable ones included. Keys are the logins
+        as given; the match ignores case.
+        """
+        given = tuple(logins)
+        counts = {login.lower(): 0 for login in given}
+        if counts:
+            marks = ", ".join("?" for _ in counts)
+            rows = self._store.connection.execute(
+                "SELECT lower(author) AS login, COUNT(*) AS n FROM insights_prs"
+                f" WHERE lower(author) IN ({marks}) GROUP BY lower(author)",
+                tuple(counts),
+            ).fetchall()
+            for row in rows:
+                counts[row["login"]] = int(row["n"])
+        return {login: counts[login.lower()] for login in given}
 
     def has_current_timeline(
         self, repo: str, number: int, updated_at: datetime
